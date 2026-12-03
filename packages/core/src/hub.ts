@@ -410,7 +410,8 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     'providers.uninstall': (p: { id: string }) => registry.uninstall(p.id),
     'providers.save': (p: { spec: ProviderSpec }) => {
       registry.upsert(p.spec);
-      void registry.checkAuth(p.spec.id);
+      // A background check: its failure is the provider's state, never an unhandled rejection that ends the hub.
+      void registry.checkAuth(p.spec.id).catch(() => undefined);
       return registry.list();
     },
     'providers.delete': (p: { id: string }) => registry.remove(p.id),
@@ -421,7 +422,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     'providers.removeAccount': (p: { id: string; deleteData?: boolean }) => registry.removeAccount(p.id, !!p.deleteData),
     'providers.reset': (p: { id: string }) => {
       registry.reset(p.id);
-      void registry.checkAuth(p.id);
+      void registry.checkAuth(p.id).catch(() => undefined);
     },
     'providers.test': (p: { id: string }) => orchestrator.testProvider(p.id),
     'providers.setAuthMode': (p: { id: string; mode: 'subscription' | 'api'; baseUrl?: string }) => registry.setAuthMode(p.id, p.mode, p.baseUrl),

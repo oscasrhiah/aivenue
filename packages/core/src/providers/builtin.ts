@@ -363,6 +363,9 @@ export const PROVIDER_TEMPLATES: { id: string; label: string; spec: ProviderSpec
         common: [['-p', 'Follow the task instructions provided above.'], ['-o', 'stream-json'], ['-m', '{model}']],
         resume: [['--resume', '{sessionId}']],
         prompt: 'stdin',
+        // Headless Gemini CLI refuses a folder not trusted before (exit 55); a variable, not --skip-trust, so a fork or an
+        // older version that does not know it still runs.
+        env: { GEMINI_CLI_TRUST_WORKSPACE: 'true' },
       },
       modes: { write: [['--yolo']], readonly: [['--yolo']] },
       output: 'gemini-stream',

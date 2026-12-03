@@ -8,7 +8,7 @@ import { build } from 'esbuild';
 
 // 模型清單不能因為 CLI 讀取失敗就變成空的：先重試，再用上一次成功的清單，最後用內建的免費模型。
 const bundled = await build({
-  stdin: { contents: `export { ProviderRegistry, tomlSetting } from './packages/core/src/providers/registry';`, resolveDir: process.cwd() },
+  stdin: { contents: `export { ProviderRegistry, tomlSetting } from './packages/core/src/providers/registry'; export { PROVIDER_TEMPLATES } from './packages/core/src/providers/builtin';`, resolveDir: process.cwd() },
   bundle: true,
   platform: 'node',
   format: 'cjs',
@@ -17,7 +17,7 @@ const bundled = await build({
 });
 const mod = { exports: {} };
 new Function('require', 'module', 'exports', bundled.outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
-const { ProviderRegistry, tomlSetting } = mod.exports;
+const { ProviderRegistry, tomlSetting, PROVIDER_TEMPLATES } = mod.exports;
 
 const node = process.execPath;
 const ok = (...ids) => ['-e', `console.log(${JSON.stringify(ids.join('\n'))})`];
@@ -227,4 +227,21 @@ test('額外的 Codex 帳號第一次用 elevated 沙箱前會先提醒（Window
     else process.env.CODEX_HOME = before;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('自訂供應商不能用已停用的內建 id（例如 gemini）：存檔前就說明，不會存了卻找不到、讓背景服務當掉', async () => {
+  const r = registry();
+  const gemini = PROVIDER_TEMPLATES.find((t) => t.id === 'gemini-like').spec;
+  assert.throws(() => r.upsert({ ...gemini, id: 'gemini', name: 'Gemini CLI', command: 'gemini' }), /已停用的內建供應商.*my-gemini/);
+  // Another id is saved and found.
+  r.upsert({ ...gemini, id: 'my-gemini', name: 'Gemini CLI', command: 'gemini' });
+  assert.ok(r.get('my-gemini'));
+  // The check a save starts in the background fails as a rejection the caller can catch, not a throw that ends it.
+  await assert.rejects(r.checkAuth('gemini'));
+});
+
+test('Gemini 範本在沒信任過的資料夾也能無頭執行（用環境變數，舊版或分支不認得也不會失敗）', () => {
+  const gemini = PROVIDER_TEMPLATES.find((t) => t.id === 'gemini-like').spec;
+  assert.equal(gemini.run.env?.GEMINI_CLI_TRUST_WORKSPACE, 'true');
+  assert.ok(!JSON.stringify(gemini.run.common).includes('--skip-trust'));
 });

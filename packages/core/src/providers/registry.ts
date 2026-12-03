@@ -129,6 +129,8 @@ function getPath(obj: unknown, dotted: string): unknown {
 export function validateSpec(spec: ProviderSpec): string | undefined {
   if (!spec || typeof spec !== 'object') return L('設定必須是 JSON 物件', 'The spec must be a JSON object');
   if (!/^[a-z0-9][a-z0-9_-]*$/i.test(spec.id ?? '')) return L('id 只能包含英數字、- 和 _', 'id may only contain letters, digits, - and _');
+  // A retired built-in's id is skipped when the providers are listed: saved under it, the provider would be lost.
+  if (RETIRED_BUILTINS.includes(spec.id)) return L(`id「${spec.id}」是已停用的內建供應商，請換一個名稱（例如 my-${spec.id}）`, `${spec.id} is a retired built-in provider: pick another id (e.g. my-${spec.id})`);
   if (!spec.name) return L('缺少 name', 'name is required');
   if (!spec.command) return L('缺少 command', 'command is required');
   if (!spec.run || !Array.isArray(spec.run.common)) return L('run.common 必須是參數群組陣列，例如 [["-p"], ["--model", "{model}"]]', 'run.common must be an array of arg groups, e.g. [["-p"], ["--model", "{model}"]]');

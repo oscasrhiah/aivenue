@@ -495,23 +495,23 @@ function AddProvider({ onClose, returnFocus }: { onClose: () => void; returnFocu
 }
 
 /**
- * Google's terms forbid reaching Antigravity through third-party tools: said wherever it can be set up, as one line on
- * the first layer with the full wording one click away.
+ * What Google's Antigravity terms allow since their December 2026 revision, and what they still forbid: said wherever it
+ * can be set up, as one line on the first layer with the full wording one click away.
  */
 export function AgyWarning() {
   const t = useT();
   const [open, setOpen] = useState(false);
   return (
     <div className="warn-text small agy-warning">
-      <Ico i={TriangleAlert} size={14} /> <span>{t('Google 條款禁止第三方工具存取 Antigravity，帳號可能被停用。', 'Google’s terms forbid third-party access to Antigravity; the account may be suspended.')}</span>{' '}
+      <Ico i={TriangleAlert} size={14} /> <span>{t('Google 已允許在其他工具裡執行原版 Antigravity CLI；它的登入仍不能拿去別的軟體用。', 'Google now allows running the unmodified Antigravity CLI in other tools; its sign-in still may not be used by other software.')}</span>{' '}
       <button type="button" className="hint-more" aria-expanded={open} onClick={() => setOpen(!open)}>
         {open ? t('收起', 'Less') : t('說明', 'More')}
       </button>
       {open && (
         <div className="agy-full">
           {t(
-            'Google 的 Antigravity 服務條款明確禁止透過第三方軟體、工具或服務存取，包括代理伺服器；在 Aivenue 中使用 Antigravity 可能導致你的 Google 帳號被停用或封鎖。功能保留，是否使用請自行評估。',
-            "Google's Antigravity terms explicitly prohibit access through third-party software, tools or services, proxies included; using Antigravity through Aivenue may get your Google account suspended or blocked. The feature stays available; use it at your own risk.",
+            'Google 在 2026 年 12 月修改了 Antigravity 的條款：在第三方介面、當子 agent 或用無頭模式執行「未修改的」Antigravity CLI 是允許的，Aivenue 就是這樣使用它。仍然禁止的是把 Antigravity 的登入（OAuth 權杖）拿到其他軟體使用、修改或繞過它的執行環境、把它當成轉接模型的代理伺服器（例如在 OmniRoute 裡連接 Antigravity），以及共用帳號額度。違反條款時，Google 會停用你的 Antigravity 存取（可以申訴），不會影響整個 Google 帳號。以上依報導整理，實際條款以 Google 公布的為準。',
+            "Google revised the Antigravity terms in December 2026: running the unmodified Antigravity CLI through a third-party interface, as a subagent or headless is allowed, which is how Aivenue uses it. Still forbidden: using Antigravity's sign-in (its OAuth tokens) in other software, modifying or bypassing its runtime, using it as a model proxy (connecting Antigravity in OmniRoute, for one) and sharing an account's entitlements. A violation suspends your Antigravity access (with an appeal), not your whole Google account. Summarized from news reports; Google's published terms are what count.",
           )}
         </div>
       )}

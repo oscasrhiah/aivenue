@@ -19,7 +19,7 @@ https://github.com/user-attachments/assets/52121552-f158-4b92-a55a-004743efcdad
 
 ---
 
-> ⚠️ 使用 Antigravity（`agy`）前請先看[這段風險說明](#支援的-ai-工具)：Google 的服務條款禁止透過第三方工具存取，可能導致帳號被停用或封鎖。
+> ⚠️ 使用 Antigravity（`agy`）前請先看[這段說明](#支援的-ai-工具)：Google 已允許在其他工具裡執行原版 Antigravity CLI，但它的登入仍不能拿去別的軟體用（例如 OmniRoute）。
 
 ## 目錄
 
@@ -65,7 +65,7 @@ Aivenue 把這些 CLI 串成一個工作流：
 | OpenCode | 內建免費模型，另可接上百家 API 與訂閱方案（Kimi、通義、GLM、MiniMax…） | ✓ | `npm install -g opencode-ai` |
 | Qwen Code | QwenCloud Token Plan | 任何 OpenAI 相容 API | `npm install -g @qwen-code/qwen-code` |
 
-> ⚠️ **Antigravity（`agy`）使用風險**：Google 的 Antigravity 服務條款明確禁止透過第三方軟體、工具或服務（包括代理伺服器）存取 Antigravity。在 Aivenue 中使用 Antigravity 屬於這種情況，**可能導致你的 Google 帳號被停用或封鎖**。Aivenue 保留這項功能，是否使用請自行評估風險。
+> ⚠️ **Antigravity（`agy`）的使用條款**：Google 在 2026 年 12 月修改了 Antigravity 的條款，在第三方介面、當子 agent 或用無頭模式執行**未修改的** Antigravity CLI 是允許的，Aivenue 就是這樣使用它。**仍然禁止**的是：把 Antigravity 的登入（OAuth 權杖）拿到其他軟體使用、修改或繞過它的執行環境、把它當成轉接模型的代理伺服器（例如在 OmniRoute 裡連接 Antigravity），以及共用帳號額度。違反條款時，Google 會停用你的 Antigravity 存取（可以申訴），不會影響整個 Google 帳號。以上依報導整理，實際條款以 Google 公布的為準。
 
 - Antigravity 是 Google 的訂閱版本，取代已停止個人登入的 Gemini CLI。需要 Google AI Studio 金鑰的話，可在「新增 → 按量 API」加入 Google。
 - 也可以在「設定 → 供應商與帳號 → 新增」從清單加入其他 API／訂閱方案，或自訂任何有命令列模式的 CLI（例如 Kimi、Grok 等）。
