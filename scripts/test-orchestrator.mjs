@@ -4188,3 +4188,68 @@ test('獨立審查：受審提交就是 HEAD，但有未提交的修改或未追
   assert.equal(k.status, 'completed', k.error);
   assert.doesNotMatch(prompts[2], /NOT the reviewed commit/);
 });
+
+test('agent 已回應後被使用者插話停下：恢復那一輪只送新的共用上下文，不重送整段（含專案報告）', async () => {
+  const { orch, cwd } = setup({ resumable: true });
+  // A Graphify report in the folder: the shared context's project structure, sent in full only on a first turn.
+  fs.mkdirSync(path.join(cwd, 'graphify-out'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'graphify-out', 'graph.json'), '{"nodes":[],"links":[]}');
+  fs.writeFileSync(path.join(cwd, 'graphify-out', 'GRAPH_REPORT.md'), `# Report\n${'REPORT-LINE '.repeat(400)}`);
+  const prompts = [];
+  const untilStopped = (o) => new Promise((res) => (o.signal.aborted ? res() : o.signal.addEventListener('abort', () => res(), { once: true })));
+  let runId;
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => {
+        prompts.push(a.prompt);
+        // The model has the prompt and is working when the user steps in.
+        a.onEvent({ seq: (a.seqStart ?? 0) + 1, ts: Date.now(), kind: 'message', text: 'working on it' }, false);
+        setTimeout(() => o.interject(runId, 'Look things up in the graph'), 50);
+        await untilStopped(a);
+        return { lastSeq: (a.seqStart ?? 0) + 1, exitCode: 1, resumed: false, finalText: '', error: 'aborted', sessionId: 'sess-1', answered: true };
+      },
+      async (o, secret, a) => {
+        prompts.push(a.prompt);
+        assert.equal(a.resumeSessionId, 'sess-1');
+        await o.callTool(secret, 'reply_user', { text: 'Will do.', changes_plan: false });
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+        return { lastSeq: (a.seqStart ?? 0) + 1, exitCode: 0, resumed: true, finalText: 'done', sessionId: 'sess-1' };
+      },
+    ],
+  });
+  runId = orch.start(config(cwd, { ...noPlan, verify: undefined })).id;
+  const r = await settle(orch, runId);
+  assert.equal(r.status, 'completed', r.error);
+  const [first, resumed] = prompts;
+  assert.match(first, /SHARED CONTEXT: You work together/);
+  assert.match(first, /PROJECT STRUCTURE[\s\S]*REPORT-LINE/);
+  assert.match(resumed, /Look things up in the graph/);
+  // Only what is new: the report and the opening shared context are already in this conversation.
+  assert.doesNotMatch(resumed, /REPORT-LINE/);
+  assert.doesNotMatch(resumed, /SHARED CONTEXT: You work together/);
+});
+
+test('共用上下文每輪有固定上限：模型能放 100 萬 token 時，專案報告和共用上下文也只放約 4 萬字，其餘讓 agent 用工具查', async () => {
+  // The model holds 1M tokens (Opus 5.5, Sonnet 5.5): the share of it used to be 2M characters a turn.
+  const { orch, cwd } = setup({ registry: { listModels: async () => [{ context: 1_000_000 }] } });
+  fs.mkdirSync(path.join(cwd, 'graphify-out'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'graphify-out', 'graph.json'), '{"nodes":[],"links":[]}');
+  // A whole home folder's report: about 300,000 characters.
+  fs.writeFileSync(path.join(cwd, 'graphify-out', 'GRAPH_REPORT.md'), `# Report\n${'REPORT-LINE '.repeat(25000)}`);
+  const prompts = [];
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => {
+        prompts.push(a.prompt);
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const r = await settle(orch, orch.start(config(cwd, { ...noPlan, verify: undefined })).id);
+  assert.equal(r.status, 'completed', r.error);
+  const shared = prompts[0].slice(prompts[0].indexOf('SHARED CONTEXT'));
+  assert.match(shared, /PROJECT STRUCTURE[\s\S]*REPORT-LINE/);
+  assert.ok(shared.length <= 42_000, `shared context of ${shared.length} characters`);
+  // What did not fit stays reachable.
+  assert.match(shared, /read_context/);
+});

@@ -798,8 +798,8 @@ function ContextSizeSection({ value, onChange, providers, disabled, summaryOnly 
             "The shared context holds notes and the agents' results and hand-offs; the pie next to the message box shows how full it is. A bigger size compacts less often, but agents reading all of it spend more tokens.",
           ),
           t(
-            '每個 agent 依自己模型能容納的大小讀入共用上下文。目標、狀態與交接一律放最前面，其餘由新到舊放到這個比例為止，放不下的仍可查到；如果某個 CLI 曾在比模型上限更低的大小自己壓縮對話，就以那個大小計算。',
-            'Each agent reads the shared context in proportion to what its model holds. The goal, status and hand-offs always come first, the rest goes in newest first up to this share, and what does not fit can still be looked up; when a CLI has compacted its conversation below its model limit, that size counts instead.',
+            '每個 agent 依自己模型能容納的大小讀入共用上下文。目標、狀態與交接一律放最前面，其餘由新到舊放到這個比例為止，但每輪最多約 4 萬字（約 1 萬 token），模型再大也一樣；放不下的，agent 需要時自己用工具查。如果某個 CLI 曾在比模型上限更低的大小自己壓縮對話，就以那個大小計算。',
+            'Each agent reads the shared context in proportion to what its model holds. The goal, status and hand-offs always come first, the rest goes in newest first up to this share, but never more than about 40,000 characters (about 10K tokens) a turn, however large the model; what does not fit the agent looks up with its tools when it needs it. When a CLI has compacted its conversation below its model limit, that size counts instead.',
           ),
           t(
             '整理共用知識：壓縮者模型把新的筆記與發現依主題整理成一份文件，主題有環境、資料、程式結構、已知問題、決策、不可行的做法與進度，每一條附出處，原本的筆記不變。',

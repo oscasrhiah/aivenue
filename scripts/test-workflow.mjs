@@ -275,6 +275,22 @@ test('匯出：產生可追溯的檔案並寫明保存期限', () => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('匯出：遮罩不弄壞 JSON（換行後接 @ 不會被當成信箱吃掉跳脫）；名稱是密碼類的欄位整個遮住', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-exp-'));
+  const code = ['import pytest', '', '', "@pytest.mark.parametrize('a', [1])", 'def test_x(a):', '    assert a', 'mail me: x@y.io'].join('\n');
+  const events = () => [{ seq: 1, ts: 0, kind: 'tool', text: 'cat t.py', output: code, input: { password: 'hunter22', note: 'password: abcdef12' } }];
+  const out = W.exportBundle(dir, runWith(), events, true);
+  // Before the fix the masked text was no longer JSON (a backslash left in front of [email]).
+  const b = JSON.parse(fs.readFileSync(out.path, 'utf8'));
+  const e = b.events.e1[0];
+  assert.ok(e.output.includes('\n\n\n@pytest.mark.parametrize'), e.output);
+  assert.ok(!e.output.includes('x@y.io'));
+  assert.equal(e.input.password, '[masked]');
+  assert.ok(!e.input.note.includes('abcdef12'));
+  assert.ok(out.masked >= 3);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('提煉專案 Skill：只收已驗證的內容，重複不加', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-skill-'));
   const run = runWith({ plan: { summary: '', markdown: '', steps: [], goal: { statement: 's', metrics: [{ id: 'M1', name: 'tests', target: 'all pass', how: 'npm test' }] } } });
@@ -1303,6 +1319,8 @@ test('解碼：CLI 的 JSON 輸出把多位元字元切在 chunk 中間，保存
   const events = [];
   const res = await W.runAgent({ spec, prompt: 'read known.txt', cwd: dir, mode: 'write', tmpDir: dir, signal: new AbortController().signal, onEvent: (e) => events.push(e) });
   assert.equal(res.exitCode, 0, res.error);
+  // The model answered (a command and a message): its conversation holds the prompt, also if the turn is stopped later.
+  assert.equal(res.answered, true);
   const toolEvent = events.find((e) => e.kind === 'tool' && e.tool?.id === 'c1');
   assert.equal(toolEvent.tool.output, KNOWN, '保存的工具輸出');
   assert.equal(events.find((e) => e.kind === 'message').text, `I read it: ${KNOWN}`, '保存的訊息');

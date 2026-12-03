@@ -96,6 +96,8 @@ export interface RunAgentResult {
   error?: string;
   /** The CLI is still running for later turns (its bridge session must stay valid). */
   keptAlive?: boolean;
+  /** The model answered this turn (a message, thought, tool call or result): its conversation holds the prompt. */
+  answered?: boolean;
 }
 
 export function renderGroups(groups: ArgGroup[] | undefined, tokens: Record<string, string | undefined>): string[] {
@@ -208,7 +210,9 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
   const resolved = resolveCommand(specCommand(spec));
   let seq = o.seqStart ?? 0;
   const events: AgentEvent[] = [];
+  let answered = false;
   const emit = (d: EventDraft): number => {
+    if (d.kind === 'message' || d.kind === 'thinking' || d.kind === 'tool' || d.kind === 'result') answered = true;
     const e: AgentEvent = { ...d, seq: ++seq, ts: Date.now() };
     events.push(e);
     o.onEvent(e, false);
@@ -477,7 +481,7 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
       killTree(entry.child);
       entry.cleanup();
     }
-    return { lastSeq: seq, exitCode: outcome.exited ? outcome.code : null, sessionId, resumed: canResume, finalText: parser.finalText(), error, keptAlive: alive };
+    return { lastSeq: seq, exitCode: outcome.exited ? outcome.code : null, sessionId, resumed: canResume, finalText: parser.finalText(), error, keptAlive: alive, answered };
   }
 
   const child = spawnResolved(resolved, args, { cwd: o.cwd, env: cliEnv(o.cwd, extraEnv), stdio: ['pipe', 'pipe', 'pipe'] });
@@ -526,5 +530,5 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
   if (o.signal.aborted) error = L('已停止', 'Stopped');
   else if (exitCode !== 0 && !error) error = `${L('結束代碼', 'Exit code')} ${exitCode}${stderrTail ? `: ${stderrTail.trim().split('\n').slice(-3).join(' / ')}` : ''}`;
   const presetSession = canResume ? o.resumeSessionId : JSON.stringify(spec.run.fresh ?? []).includes('{newSessionId}') ? tokens.newSessionId : undefined;
-  return { lastSeq: seq, exitCode, sessionId: parser.sessionId ?? presetSession, resumed: canResume, finalText: parser.finalText(), error };
+  return { lastSeq: seq, exitCode, sessionId: parser.sessionId ?? presetSession, resumed: canResume, finalText: parser.finalText(), error, answered };
 }

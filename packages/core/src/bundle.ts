@@ -18,6 +18,9 @@ const MASKS: [RegExp, string][] = [
   [/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[email]'],
 ];
 
+/** A field whose whole value is a secret (its name says so). */
+const SECRET_KEY = /^(?:password|passwd|secret|token|api[_-]?key|authorization)$/i;
+
 export function maskText(text: string): { text: string; count: number } {
   let count = 0;
   let out = text;
@@ -48,9 +51,23 @@ export function exportBundle(dataDir: string, run: WorkflowRun, eventsOf: (agent
     run,
     events,
   };
-  let text = JSON.stringify(bundle, null, 1);
+  // Masked value by value, before escaping: masking the serialized text could eat an escape (`\n@pytest` read as an
+  // e-mail address took the backslash with it) and leave a file JSON.parse rejects. A secret-named key's value is
+  // masked whole, which the serialized text did by its "password": "…" pattern.
   let masked = 0;
-  if (mask) ({ text, count: masked } = maskText(text));
+  const text = JSON.stringify(
+    bundle,
+    mask
+      ? (key, value) => {
+          if (typeof value !== 'string') return value;
+          if (SECRET_KEY.test(key) && value.length >= 4) return (masked++, '[masked]');
+          const m = maskText(value);
+          masked += m.count;
+          return m.text;
+        }
+      : undefined,
+    1,
+  );
   const file = path.join(dir, `${run.id}-${new Date(at).toISOString().replace(/[-:]/g, '').slice(0, 15)}.json`);
   fs.writeFileSync(file, text);
   return { path: file, bytes: Buffer.byteLength(text), masked };

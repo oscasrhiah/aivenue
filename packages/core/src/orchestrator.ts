@@ -365,6 +365,12 @@ const SUBAGENT_RESULT_PAGE = 20000;
  */
 const DEFAULT_CAPACITY = 256_000;
 const SHARE_OF_WINDOW = 0.5;
+/**
+ * The most of the shared context a prompt carries, whatever the model holds (about 10K tokens): the goal, status and
+ * hand-offs first, the rest newest first; everything else the agent pulls with read_context / search_records / the
+ * graph tools, as Claude Code and Codex agents do. A share of a 1M window was 2M characters a turn.
+ */
+const SHARED_PROMPT_CHARS = 40_000;
 /** New shared notes that make the librarian organize them into the knowledge document (the user can change it). */
 const ORGANIZE_EVERY = 30;
 /** Below this (tokens of material) a summary is not worth it. */
@@ -3610,7 +3616,7 @@ export class Orchestrator {
         : contextBlock(run, info, ev, {
             measure: sharedParts,
             since: seenKey ? this.sharedSeen.get(seenKey) : undefined,
-            maxChars: usable ? Math.floor(usable * share * 4) : undefined,
+            maxChars: usable ? Math.floor(Math.min(usable * share * 4, SHARED_PROMPT_CHARS)) : undefined,
             recap: recapIds ? (budget) => [ownWorkBlock(run, ev, recapIds, this.findingsOf(run, recapIds), budget), P.checkpointRequest()].filter(Boolean).join('\n') : undefined,
           });
       if (recapIds) this.recapDue.delete(resume!);
@@ -3724,10 +3730,13 @@ export class Orchestrator {
       });
       keptAlive = !!res.keptAlive;
       if (res.sessionId) info.sessionId = res.sessionId;
-      if (res.sessionId && !plain && !res.error) this.sharedSeen.set(`${run.id}|${res.sessionId}`, sharedAt);
+      // The conversation holds what this turn sent once the model answered, also when the turn was stopped (the user
+      // stepping in) or failed later: its next turn gets only what is new, not the shared context again.
+      const delivered = !res.error || !!res.answered;
+      if (res.sessionId && !plain && delivered) this.sharedSeen.set(`${run.id}|${res.sessionId}`, sharedAt);
       // What this conversation now holds of the user's earlier words.
       const wordsSid = res.sessionId ?? resume;
-      if (earlierWords && wordsSid && !res.error) (run.wordsSeen ??= {})[wordsSid] = earlierIds;
+      if (earlierWords && wordsSid && delivered) (run.wordsSeen ??= {})[wordsSid] = earlierIds;
       await this.readAgentContext(info, spec, res.sessionId, run.config.cwd);
       const served = await this.d.servedBy?.(spec.accountOf ?? spec.id, this.requestedModel.get(info.id) ?? info.model, turnStart, now()).catch(() => undefined);
       if (served) info.servedBy = [...new Set([...(info.servedBy ?? []), ...served])];
