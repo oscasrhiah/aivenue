@@ -278,7 +278,7 @@ test('匯出：產生可追溯的檔案並寫明保存期限', () => {
 test('匯出：遮罩不弄壞 JSON（換行後接 @ 不會被當成信箱吃掉跳脫）；名稱是密碼類的欄位整個遮住', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-exp-'));
   const code = ['import pytest', '', '', "@pytest.mark.parametrize('a', [1])", 'def test_x(a):', '    assert a', 'mail me: x@y.io'].join('\n');
-  const events = () => [{ seq: 1, ts: 0, kind: 'tool', text: 'cat t.py', output: code, input: { password: 'hunter22', note: 'password: abcdef12' } }];
+  const events = () => [{ seq: 1, ts: 0, kind: 'tool', text: 'cat t.py', output: code, input: { password: 'hunter22', access_token: 'ya29.abcdefgh', OPENAI_API_KEY: 'opaque-value-1', note: 'password: abcdef12', tokens: 'keep this text' } }];
   const out = W.exportBundle(dir, runWith(), events, true);
   // Before the fix the masked text was no longer JSON (a backslash left in front of [email]).
   const b = JSON.parse(fs.readFileSync(out.path, 'utf8'));
@@ -286,6 +286,10 @@ test('匯出：遮罩不弄壞 JSON（換行後接 @ 不會被當成信箱吃掉
   assert.ok(e.output.includes('\n\n\n@pytest.mark.parametrize'), e.output);
   assert.ok(!e.output.includes('x@y.io'));
   assert.equal(e.input.password, '[masked]');
+  // A key that ends in a secret's name, as the masking of the serialized text did.
+  assert.equal(e.input.access_token, '[masked]');
+  assert.equal(e.input.OPENAI_API_KEY, '[masked]');
+  assert.equal(e.input.tokens, 'keep this text');
   assert.ok(!e.input.note.includes('abcdef12'));
   assert.ok(out.masked >= 3);
   fs.rmSync(dir, { recursive: true, force: true });

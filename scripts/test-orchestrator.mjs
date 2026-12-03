@@ -4250,6 +4250,31 @@ test('共用上下文每輪有固定上限：模型能放 100 萬 token 時，�
   const shared = prompts[0].slice(prompts[0].indexOf('SHARED CONTEXT'));
   assert.match(shared, /PROJECT STRUCTURE[\s\S]*REPORT-LINE/);
   assert.ok(shared.length <= 42_000, `shared context of ${shared.length} characters`);
+  const report = (shared.match(/REPORT-LINE/g) ?? []).length;
+  assert.ok(report > 300 && report < 1000, `${report} report lines`);
   // What did not fit stays reachable.
   assert.match(shared, /read_context/);
+});
+
+test('共用上下文的上限跟著「每個 agent 讀入」的比例：20% 時每輪約 1.6 萬字', async () => {
+  const { orch, cwd } = setup({ registry: { listModels: async () => [{ context: 1_000_000 }] } });
+  fs.mkdirSync(path.join(cwd, 'graphify-out'), { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'graphify-out', 'graph.json'), '{"nodes":[],"links":[]}');
+  fs.writeFileSync(path.join(cwd, 'graphify-out', 'GRAPH_REPORT.md'), `# Report\n${'REPORT-LINE '.repeat(25000)}`);
+  const prompts = [];
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => {
+        prompts.push(a.prompt);
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const r = await settle(orch, orch.start(config(cwd, { ...noPlan, verify: undefined, context: { shareOfWindow: 0.2 } })).id);
+  assert.equal(r.status, 'completed', r.error);
+  const shared = prompts[0].slice(prompts[0].indexOf('SHARED CONTEXT'));
+  assert.ok(shared.length <= 17_000, `shared context of ${shared.length} characters`);
+  // Less of the report than at the default share (where it gets about 4,900 characters).
+  const report = (shared.match(/REPORT-LINE/g) ?? []).length;
+  assert.ok(report > 50 && report < 300, `${report} report lines`);
 });

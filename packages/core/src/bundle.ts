@@ -19,7 +19,7 @@ const MASKS: [RegExp, string][] = [
 ];
 
 /** A field whose whole value is a secret (its name says so). */
-const SECRET_KEY = /^(?:password|passwd|secret|token|api[_-]?key|authorization)$/i;
+const SECRET_KEY = /(?:password|passwd|secret|token|api[_-]?key|authorization)$/i;
 
 export function maskText(text: string): { text: string; count: number } {
   let count = 0;

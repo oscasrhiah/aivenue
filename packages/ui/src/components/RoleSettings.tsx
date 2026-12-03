@@ -798,8 +798,8 @@ function ContextSizeSection({ value, onChange, providers, disabled, summaryOnly 
             "The shared context holds notes and the agents' results and hand-offs; the pie next to the message box shows how full it is. A bigger size compacts less often, but agents reading all of it spend more tokens.",
           ),
           t(
-            '每個 agent 依自己模型能容納的大小讀入共用上下文。目標、狀態與交接一律放最前面，其餘由新到舊放到這個比例為止，但每輪最多約 4 萬字（約 1 萬 token），模型再大也一樣；放不下的，agent 需要時自己用工具查。如果某個 CLI 曾在比模型上限更低的大小自己壓縮對話，就以那個大小計算。',
-            'Each agent reads the shared context in proportion to what its model holds. The goal, status and hand-offs always come first, the rest goes in newest first up to this share, but never more than about 40,000 characters (about 10K tokens) a turn, however large the model; what does not fit the agent looks up with its tools when it needs it. When a CLI has compacted its conversation below its model limit, that size counts instead.',
+            '每個 agent 依自己模型能容納的大小讀入共用上下文。目標、狀態與交接一律放最前面，其餘由新到舊放到這個比例為止，而且每輪有上限，模型再大也一樣：預設 50% 時最多約 4 萬字（英文約 1 萬 token、中文約 1.8 萬 token），比例加倍上限也加倍。放不下的，agent 需要時自己用工具查。如果某個 CLI 曾在比模型上限更低的大小自己壓縮對話，就以那個大小計算。',
+            'Each agent reads the shared context in proportion to what its model holds. The goal, status and hand-offs always come first, the rest goes in newest first up to this share, with a ceiling a turn however large the model: at the default 50%, about 40,000 characters (about 10K tokens of English, 18K of Chinese), twice that at twice the share. What does not fit the agent looks up with its tools when it needs it. When a CLI has compacted its conversation below its model limit, that size counts instead.',
           ),
           t(
             '整理共用知識：壓縮者模型把新的筆記與發現依主題整理成一份文件，主題有環境、資料、程式結構、已知問題、決策、不可行的做法與進度，每一條附出處，原本的筆記不變。',
@@ -883,7 +883,7 @@ function ContextSizeSection({ value, onChange, providers, disabled, summaryOnly 
         <select aria-label={t('每個 agent 讀入', 'Each agent reads')} disabled={disabled} value={value.shareOfWindow ?? 0.5} onChange={(e) => onChange({ ...value, shareOfWindow: Number(e.target.value) })}>
           {withCurrent([0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], value.shareOfWindow ?? 0.5).map((n) => (
             <option key={n} value={n}>
-              {t(`最多佔它上下文的 ${pct(n)}`, `Up to ${pct(n)} of its context`)}
+              {t(`最多佔它上下文的 ${pct(n)}，每輪最多約 ${(n * 8).toFixed(1)} 萬字`, `Up to ${pct(n)} of its context, at most about ${Math.round(n * 80)},000 characters a turn`)}
               {n === 0.5 ? t(' · 預設', ' · default') : ''}
             </option>
           ))}

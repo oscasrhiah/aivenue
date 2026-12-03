@@ -366,9 +366,10 @@ const SUBAGENT_RESULT_PAGE = 20000;
 const DEFAULT_CAPACITY = 256_000;
 const SHARE_OF_WINDOW = 0.5;
 /**
- * The most of the shared context a prompt carries, whatever the model holds (about 10K tokens): the goal, status and
- * hand-offs first, the rest newest first; everything else the agent pulls with read_context / search_records / the
- * graph tools, as Claude Code and Codex agents do. A share of a 1M window was 2M characters a turn.
+ * The most of the shared context a prompt carries at the default share, whatever the model holds (about 10K tokens of
+ * English, 18K of Chinese): the goal, status and hand-offs first, the rest newest first; everything else the agent pulls
+ * with read_context / search_records / the graph tools, as Claude Code and Codex agents do. The user's share scales it
+ * (0.8 → 64,000). A share of a 1M window alone was 2M characters a turn.
  */
 const SHARED_PROMPT_CHARS = 40_000;
 /** New shared notes that make the librarian organize them into the knowledge document (the user can change it). */
@@ -3616,7 +3617,7 @@ export class Orchestrator {
         : contextBlock(run, info, ev, {
             measure: sharedParts,
             since: seenKey ? this.sharedSeen.get(seenKey) : undefined,
-            maxChars: usable ? Math.floor(Math.min(usable * share * 4, SHARED_PROMPT_CHARS)) : undefined,
+            maxChars: usable ? Math.floor(Math.min(usable * share * 4, (SHARED_PROMPT_CHARS * share) / SHARE_OF_WINDOW)) : undefined,
             recap: recapIds ? (budget) => [ownWorkBlock(run, ev, recapIds, this.findingsOf(run, recapIds), budget), P.checkpointRequest()].filter(Boolean).join('\n') : undefined,
           });
       if (recapIds) this.recapDue.delete(resume!);
