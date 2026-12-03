@@ -113,9 +113,12 @@ export interface RunAuth {
   settingsExtra?: Record<string, unknown>;
   /** To tell the user before the CLI starts (see sharedAccountSettings). */
   notices?: string[];
+  /** Variables of Aivenue's own environment the CLI must not see (an API key in subscription mode). */
+  unset?: string[];
 }
 
 const keyName = (id: string) => `apikey:${id}`;
+const envValue = (k: string) => (process.platform === 'win32' ? Object.entries(process.env).find(([n]) => n.toLowerCase() === k.toLowerCase())?.[1] : process.env[k]);
 const unknownProvider = (id: string) => L(`未知的供應商：${id}`, `Unknown provider: ${id}`);
 
 function expandHome(p: string): string {
@@ -531,7 +534,15 @@ export class ProviderRegistry {
   async runAuth(id: string): Promise<RunAuth> {
     const spec = this.get(id);
     const shared = spec ? sharedAccountSettings(spec) : { args: [], notices: [] };
-    if (!spec || this.authMode(id) !== 'api' || !spec.apiKey) return { env: {}, args: shared.args, notices: shared.notices };
+    if (!spec || this.authMode(id) !== 'api' || !spec.apiKey) {
+      // Subscription: an API key in Aivenue's own environment (the shell or system that started it) would make the CLI
+      // bill that key instead of the plan, and the usage caps, read from the plan, would then never trip.
+      const unset = spec?.apiKey ? [spec.apiKey.env, spec.apiKey.baseUrlEnv].filter((k): k is string => !!k && !!envValue(k)) : [];
+      const notice = unset.length
+        ? [L(`${spec!.name} 設定為訂閱方式：已忽略環境變數 ${unset.join('、')}，用訂閱帳號登入與計費。要用 API 金鑰計費，請在「供應商」改成 API 方式。`, `${spec!.name} is set to its subscription: ${unset.join(', ')} in the environment is ignored, so the plan's sign-in and billing are used. To bill an API key, switch it to API on the Providers page.`)]
+        : [];
+      return { env: {}, args: shared.args, notices: [...(shared.notices ?? []), ...notice], unset };
+    }
     const key = await this.secrets.get(keyName(id));
     if (!key) throw new Error(L(`${spec.name} 設定為 API 模式，但尚未輸入 API 金鑰`, `${spec.name} is in API mode but no API key has been entered`));
     const env: Record<string, string> = { ...(spec.apiKey.extraEnv ?? {}), [spec.apiKey.env]: key };

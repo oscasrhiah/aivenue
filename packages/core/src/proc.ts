@@ -142,9 +142,11 @@ export function decodeShellOutput(buf: Buffer, cp: number | null = consoleCodePa
  * The environment of an agent CLI working in `cwd`: PWD and INIT_CWD say the same folder as the working directory
  * (inherited ones point wherever Aivenue was started from; OpenCode sessions were seen placed there), OLDPWD dropped.
  */
-export function cliEnv(cwd: string, extra?: Record<string, string>): NodeJS.ProcessEnv {
+export function cliEnv(cwd: string, extra?: Record<string, string>, unset: string[] = []): NodeJS.ProcessEnv {
   const env = childEnv(extra);
   delete env.OLDPWD;
+  // Names compared without case: on Windows ANTHROPIC_API_KEY and Anthropic_Api_Key are the same variable.
+  for (const k of Object.keys(env)) if (unset.some((u) => u.toLowerCase() === k.toLowerCase())) delete env[k];
   return { ...env, PWD: cwd, INIT_CWD: cwd };
 }
 

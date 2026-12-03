@@ -33,7 +33,7 @@ export interface RunAgentOptions {
   /** Continue event numbering (when one agent node spans several CLI invocations). */
   seqStart?: number;
   /** API-key mode: extra environment / args / settings for this run. */
-  auth?: { env: Record<string, string>; args: ArgGroup[]; settingsExtra?: Record<string, unknown> };
+  auth?: { env: Record<string, string>; args: ArgGroup[]; settingsExtra?: Record<string, unknown>; unset?: string[] };
   /** Environment for the commands the agent runs (built-in extensions' tool settings, e.g. usage statistics off); the CLI's own settings win. */
   toolEnv?: Record<string, string>;
   /** Shared MCP servers configured in Aivenue. */
@@ -419,7 +419,7 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
       ({
         fingerprint,
         sessionId: '',
-        child: spawnResolved(resolved, args, { cwd: o.cwd, env: cliEnv(o.cwd, extraEnv), stdio: ['pipe', 'pipe', 'pipe'] }),
+        child: spawnResolved(resolved, args, { cwd: o.cwd, env: cliEnv(o.cwd, extraEnv, o.auth?.unset), stdio: ['pipe', 'pipe', 'pipe'] }),
         secret: keep.secret,
         owner: keep.owner,
         busy: true,
@@ -484,7 +484,7 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
     return { lastSeq: seq, exitCode: outcome.exited ? outcome.code : null, sessionId, resumed: canResume, finalText: parser.finalText(), error, keptAlive: alive, answered };
   }
 
-  const child = spawnResolved(resolved, args, { cwd: o.cwd, env: cliEnv(o.cwd, extraEnv), stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawnResolved(resolved, args, { cwd: o.cwd, env: cliEnv(o.cwd, extraEnv, o.auth?.unset), stdio: ['pipe', 'pipe', 'pipe'] });
   const onAbort = () => killTree(child);
   o.signal.addEventListener('abort', onAbort);
 

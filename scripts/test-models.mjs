@@ -8,7 +8,7 @@ import { build } from 'esbuild';
 
 // 模型清單不能因為 CLI 讀取失敗就變成空的：先重試，再用上一次成功的清單，最後用內建的免費模型。
 const bundled = await build({
-  stdin: { contents: `export { ProviderRegistry, tomlSetting } from './packages/core/src/providers/registry'; export { PROVIDER_TEMPLATES } from './packages/core/src/providers/builtin';`, resolveDir: process.cwd() },
+  stdin: { contents: `export { ProviderRegistry, tomlSetting } from './packages/core/src/providers/registry'; export { PROVIDER_TEMPLATES } from './packages/core/src/providers/builtin'; export { cliEnv } from './packages/core/src/proc';`, resolveDir: process.cwd() },
   bundle: true,
   platform: 'node',
   format: 'cjs',
@@ -17,7 +17,7 @@ const bundled = await build({
 });
 const mod = { exports: {} };
 new Function('require', 'module', 'exports', bundled.outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
-const { ProviderRegistry, tomlSetting, PROVIDER_TEMPLATES } = mod.exports;
+const { ProviderRegistry, tomlSetting, PROVIDER_TEMPLATES, cliEnv } = mod.exports;
 
 const node = process.execPath;
 const ok = (...ids) => ['-e', `console.log(${JSON.stringify(ids.join('\n'))})`];
@@ -244,4 +244,27 @@ test('Gemini 範本在沒信任過的資料夾也能無頭執行（用環境變�
   const gemini = PROVIDER_TEMPLATES.find((t) => t.id === 'gemini-like').spec;
   assert.equal(gemini.run.env?.GEMINI_CLI_TRUST_WORKSPACE, 'true');
   assert.ok(!JSON.stringify(gemini.run.common).includes('--skip-trust'));
+});
+
+test('訂閱方式：Aivenue 環境裡的 ANTHROPIC_API_KEY 不會傳給 Claude Code（否則改用金鑰計費，用量上限也不會觸發）；API 方式照常帶金鑰', async () => {
+  const before = { key: process.env.ANTHROPIC_API_KEY, url: process.env.ANTHROPIC_BASE_URL };
+  process.env.ANTHROPIC_API_KEY = 'sk-ant-from-the-shell';
+  process.env.ANTHROPIC_BASE_URL = 'https://example.invalid';
+  try {
+    const r = registry();
+    const sub = await r.runAuth('claude');
+    assert.deepEqual(sub.unset.sort(), ['ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL']);
+    assert.match(sub.notices.join('\n'), /已忽略環境變數 ANTHROPIC_API_KEY/);
+    const env = cliEnv(process.cwd(), sub.env, sub.unset);
+    assert.ok(!Object.keys(env).some((k) => /^anthropic_(api_key|base_url)$/i.test(k)), 'the CLI does not see the key');
+    // API mode with a key entered in Aivenue: that key goes in, nothing is taken out.
+    const keyed = registry();
+    keyed.secrets = { ...keyed.secrets, get: async () => 'sk-ant-entered-in-aivenue' };
+    keyed.setAuthMode('claude', 'api');
+    const api = await keyed.runAuth('claude');
+    assert.equal(api.env.ANTHROPIC_API_KEY, 'sk-ant-entered-in-aivenue');
+    assert.ok(!api.unset?.length);
+  } finally {
+    for (const [k, v] of [['ANTHROPIC_API_KEY', before.key], ['ANTHROPIC_BASE_URL', before.url]]) v === undefined ? delete process.env[k] : (process.env[k] = v);
+  }
 });

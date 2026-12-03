@@ -25,6 +25,10 @@
 - **Gemini CLI 範本在沒信任過的資料夾也能執行**：新版 Gemini CLI 在沒信任過的資料夾不肯無頭執行（結束代碼 55）。範本現在帶環境變數 `GEMINI_CLI_TRUST_WORKSPACE=true`；用環境變數而不是 `--skip-trust`，舊版或分支不認得也不會失敗。
 - **Antigravity 的說明改成 Google 2026 年 12 月修改後的條款**：執行原版的 Antigravity CLI（Aivenue 就是這樣用的）已經允許，違規只會停用 Antigravity，不影響整個 Google 帳號；仍然禁止把它的登入拿到其他軟體使用，或把它當成轉接模型的代理伺服器（例如在 OmniRoute 裡連接）。說明裡也寫明這是依報導整理，以 Google 公布的條款為準。
 
+- **設定為訂閱方式時，不會再被環境裡的 API 金鑰改成用金鑰計費（用量上限因此不會觸發）**：
+  - **原本的問題**：供應商設為訂閱方式時，Aivenue 不會清掉自己環境裡的 `ANTHROPIC_API_KEY`。如果啟動 Aivenue 的終端機或系統設了這個變數，Claude Code 會優先用它，改成用 API 金鑰計費；訂閱方案的 5 小時、每週用量都沒有變，你在「用量」頁設的上限是看這些百分比，所以永遠不會觸發。
+  - **現在**：訂閱方式下，這家供應商的 API 金鑰變數（Claude Code 是 `ANTHROPIC_API_KEY` 與 `ANTHROPIC_BASE_URL`）不會傳給 CLI，並在開始前記一行說明。要用金鑰計費，請在「供應商」改成 API 方式。
+
 ## 0.4.3 - 2026-11-21
 
 - **發布的套件**：四份發布套件（Windows 安裝版、Windows 免安裝版、VS Code 插件、Linux x64）都由 GitHub Actions 從標籤 `v0.4.3` 所在的提交重新建置，取代 2026-11-21 最初從 `9432555` 建置、發布的四份檔案。重建是為了加入下面 OmniRoute 的各項改進、「重新送出」和 PDF 匯出（這些項目列在本段最前面），以及 VS Code 窄側欄的排版修正、接續對話的圖譜提醒。版號仍是 0.4.3。
