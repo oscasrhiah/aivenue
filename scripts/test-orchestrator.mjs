@@ -4227,6 +4227,9 @@ test('agent 已回應後被使用者插話停下：恢復那一輪只送新的�
   // Only what is new: the report and the opening shared context are already in this conversation.
   assert.doesNotMatch(resumed, /REPORT-LINE/);
   assert.doesNotMatch(resumed, /SHARED CONTEXT: You work together/);
+  // Nor how to use the shared records: this conversation was told on its first turn.
+  assert.match(first, /CHECK HERE FIRST[\s\S]*for the full overview/);
+  assert.doesNotMatch(resumed, /CHECK HERE FIRST|for the full overview/);
 });
 
 test('共用上下文每輪有固定上限：模型能放 100 萬 token 時，專案報告和共用上下文也只放約 4 萬字，其餘讓 agent 用工具查', async () => {

@@ -353,13 +353,19 @@ export function contextBlock(run: WorkflowRun, self: AgentRunInfo, transcriptOf:
   // Always first: where things stand and what was handed over.
   const status = statusBlock(run, { openIssues: !handoff?.listsOpenIssues });
   const handoffs = handoff ? '' : handoffsBlock(run, since);
-  const footer =
+  // A conversation that already has them (a later turn of the same session, no compaction since) is not told again how
+  // to use the shared records: only what is new goes in.
+  const told = !!since && !o.recap;
+  const footer = told
+    ? ''
+    :
     "Call the Aivenue tool `read_context` {} for the full overview (complete plan, every review and verification, all summaries), `read_context` {agent_id} for any agent's conversation (its messages, commands and their output; part \"messages\" or \"tools\", page 2 for older parts), or `search_records` {q, role, file, issue_id…} to find something specific. Use `post_note` {text, kind: fact|inference|decision} to tell all later agents about a decision, a gotcha or where something lives. When you submit, list what you learned in `findings` and write your `handoff` for the agent who takes over: the state, what is open, what to do next and where to look.";
   const progress = progressBlock(run);
   const head = [
     since ? 'SHARED CONTEXT (only what is new since your last turn, plus the current status):' : 'SHARED CONTEXT: You work together with other agents on this workflow.',
     progress,
-    'CHECK HERE FIRST: before running a command, reading a file or investigating something, look for it below and call `search_records` {q: "a few keywords"} — another agent may already have done it. Re-run only when files changed since or you need more than what is recorded.',
+    !told &&
+      'CHECK HERE FIRST: before running a command, reading a file or investigating something, look for it below and call `search_records` {q: "a few keywords"} — another agent may already have done it. Re-run only when files changed since or you need more than what is recorded.',
     status,
     handoffs,
   ]
