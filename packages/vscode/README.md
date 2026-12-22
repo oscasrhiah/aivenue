@@ -200,7 +200,7 @@ agent 之間預設會交接計畫、審查意見與摘要，並看得到其他 a
 | Aivenue: 在瀏覽器中開啟 Aivenue | 在瀏覽器中使用同一個工作階段 |
 
 - 對話紀錄、設定、用量統計存在這台電腦的 `~/.aivenue/`（可用環境變數 `AIVENUE_HOME` 改位置）。
-- API 金鑰存在 VS Code 的 SecretStorage（作業系統加密），不會寫進設定檔。
+- API 金鑰存在 VS Code 的 SecretStorage（作業系統加密），不會寫進設定檔。共用 MCP 伺服器的金鑰在 agent 執行時會寫進 `~/.aivenue/tmp-vscode/` 的暫存檔給 CLI 讀，結束就刪除。
 - Aivenue 只在本機的 127.0.0.1 開服務，並用隨機權杖保護。
 - 為了讓 agent 回報結果，Aivenue 會在部分工具的設定中加入自己的 MCP 項目（例如 Antigravity 的 `~/.gemini/config/mcp_config.json`，以及只允許 Aivenue 自己工具的 `mcp(aivenue/*)` 規則）；不會改動其他設定。
 
