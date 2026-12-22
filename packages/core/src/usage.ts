@@ -5,6 +5,7 @@ import type { ProviderSpec, ProviderUsage, TokenUsage, UsageTotals } from './typ
 import { childEnv, resolveCommand, spawnResolved, specCommand } from './proc';
 import { accountEnv } from './providers/registry';
 import type { AntigravityQuota } from './antigravityQuota';
+import { classifyFailure } from './failures';
 import { L } from './i18n';
 import { readClaudeQuota } from './claudeQuota';
 import { readCopilotQuota } from './copilotQuota';
@@ -175,7 +176,8 @@ export class UsageTracker {
 
   recordError(provider: string, message: string) {
     this.bucket(provider).errors++;
-    if (LIMIT_PATTERN.test(message)) this.added.limits[provider] = { at: Date.now(), message: message.slice(0, 400) };
+    // (Claude Code names the plan's window: "You've hit your 5-hour limit".)
+    if (LIMIT_PATTERN.test(message) || classifyFailure(message) === 'quota') this.added.limits[provider] = { at: Date.now(), message: message.slice(0, 400) };
     this.changed();
   }
 

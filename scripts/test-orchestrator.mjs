@@ -354,6 +354,36 @@ test('子 agent 的提問：選「停止工作流」會停掉整個工作流，�
   assert.deepEqual(Object.values(r.agents).map((a) => [a.role, a.status]), [['executor', 'cancelled'], ['subagent', 'cancelled']]);
 });
 
+test('子 agent 在等你回答時，上層的 wait_subagent 不會把它當成做完了：說它在等你，之後拿到的是真正的結果', async () => {
+  const { orch, cwd } = setup();
+  const got = [];
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret) => {
+        const { subagent_id } = JSON.parse(await o.callTool(secret, 'spawn_subagent', { provider: 'fake2', task: 'clean up the disk' }));
+        await until(() => orch.runs.get(id).pending);
+        got.push(JSON.parse(await o.callTool(secret, 'wait_subagent', { subagent_id, timeout_sec: 1 })));
+        const wait = o.callTool(secret, 'wait_subagent', { subagent_id });
+        orch.decide(id, orch.runs.get(id).pending.id, 'answer:0');
+        got.push(JSON.parse(await wait));
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+    subagent: [
+      async (o, secret, a) => {
+        await o.callTool(secret, 'ask_user', { question: '要刪哪個快取？', options: ['刪 pip 快取'] });
+        return cutOff(a, 's1');
+      },
+      async () => ({ lastSeq: 2, exitCode: 0, resumed: false, finalText: 'cache deleted' }),
+    ],
+  });
+  const id = orch.start(config(cwd, { ...noPlan, subagents: { enabled: true, allowed: ['fake2'], maxDepth: 1, maxConcurrent: 1 } })).id;
+  assert.equal((await finished(orch, id)).status, 'completed');
+  assert.deepEqual(got.map((g) => [g.status, 'result' in g]), [['paused', false], ['completed', true]]);
+  assert.match(got[0].hint, /waits for the user/);
+  assert.match(JSON.stringify(got[1].result), /cache deleted/);
+});
+
 test('agent 的提問：選「其他」自己寫，agent 知道沒有選它列的選項；「其他」一定要寫內容', async () => {
   const { orch, id, prompts, pending } = asking({ question: '磁碟不夠，要刪哪個快取？', options: ['刪 pip 快取', '刪 uv 快取'] });
   const p = await pending();
@@ -599,6 +629,57 @@ test('停止一個 agent，它還在結束時又按一次：只停一次，紀�
   const r = await settle(orch, id);
   assert.deepEqual([pressed, r.log.filter((l) => /^(你停止了 |You stopped )/.test(l.text)).length], [['stop'], 1]);
   orch.cancel(id);
+  await finished(orch, id);
+});
+
+test('等你核准時不算沒有進展：不會再問「要怎麼處理」，也不會跟上層說子 agent 卡住；電腦睡眠的時間不算進時間上限與等待時間，醒來也不會馬上問', async () => {
+  const { orch, cwd } = setup();
+  let subId;
+  let ask;
+  let told;
+  fakeAgents(orch, {
+    subagent: [async (o, secret) => void (await o.callTool(secret, 'confirm_external_action', PUSH))],
+    executor: [
+      async (o, secret, a) => {
+        subId = JSON.parse(await o.callTool(secret, 'spawn_subagent', { provider: 'fake2', task: 'push it' })).subagent_id;
+        ask = async () => (told = await o.callTool(secret, 'list_agents', {}));
+        return cutOff(a, 's1');
+      },
+    ],
+  });
+  const id = orch.start(config(cwd, { ...noPlan, subagents: { enabled: true, allowed: ['fake2'], maxDepth: 1, maxConcurrent: 3 }, limits: { enabled: true, maxMinutes: 60, noProgressMinutes: 5 } })).id;
+  const r = orch.runs.get(id);
+  const card = await until(() => ask && r.approvals?.[0]);
+  const quiet = (min) => {
+    r.lastProgressAt = Date.now() - min * 60_000;
+    r.agents[subId].lastEventAt = Date.now() - min * 60_000;
+    orch.watch(r);
+  };
+  quiet(12);
+  await ask();
+  assert.equal(r.pending, undefined);
+  assert.doesNotMatch(told, /no activity for/);
+  // Asleep for eight hours while the card waits: neither work nor waiting for the user.
+  const clock = Date.now;
+  try {
+    Date.now = () => clock() + 8 * 3600_000;
+    orch.watch(r);
+    assert.deepEqual([r.status, r.pending, orch.incompleteWhy.get(id)], ['running', undefined, undefined]);
+    orch.approve(id, card.id, 'allow');
+    await until(() => !r.approvals?.length);
+    // ...and for eight more while it works.
+    Date.now = () => clock() + 16 * 3600_000;
+    orch.watch(r);
+    assert.deepEqual([r.status, r.pending, orch.incompleteWhy.get(id)], ['running', undefined, undefined]);
+    orch.touch(r);
+    assert.ok(Math.abs(r.timing.idleMs - 16 * 3600_000) < 60_000 && r.timing.waitingMs < 60_000, JSON.stringify(r.timing));
+    // Without a card and awake it still asks.
+    quiet(6);
+    assert.match((await waitPending(orch, id)).pending.message, /5 分鐘沒有進展|No progress for 5 minutes/);
+  } finally {
+    Date.now = clock;
+    orch.cancel(id);
+  }
   await finished(orch, id);
 });
 
@@ -912,6 +993,7 @@ test('背景啟動找不到 PID：登記無關或已結束的程序不能抵銷�
   const ended = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
   await new Promise((res) => ended.on('exit', res));
   let bgRun;
+  let other;
   const seen = {};
   fakeAgents(orch, {
     executor: [
@@ -922,10 +1004,11 @@ test('背景啟動找不到 PID：登記無關或已結束的程序不能抵銷�
         // L2: it printed its PID, and that job has ended.
         launch(2, 'nohup node aivenue-short-job.js > short.log 2>&1 & echo $!', String(ended.pid));
         const run = o.runs.get(bgRun);
+        other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
         seen.first = await o.callTool(secret, 'submit_work', { summary: 'done' }).then(() => '', (e) => e.message);
-        // Unrelated processes: a running one (this test's own) named for L1, an ended one, one with no launch named.
-        seen.unrelated = await o.callTool(secret, 'track_process', { pid: process.pid, purpose: 'unrelated, only to pass', cleanup: 'keep', launch: 'L1' });
-        seen.noLaunch = await o.callTool(secret, 'track_process', { pid: process.pid, purpose: 'unrelated again', cleanup: 'keep' });
+        // Unrelated processes: a running one named for L1, an ended one, one with no launch named.
+        seen.unrelated = await o.callTool(secret, 'track_process', { pid: other.pid, purpose: 'unrelated, only to pass', cleanup: 'keep', launch: 'L1' });
+        seen.noLaunch = await o.callTool(secret, 'track_process', { pid: other.pid, purpose: 'unrelated again', cleanup: 'keep' });
         seen.wrongId = await o.callTool(secret, 'dismiss_launch', { launch: 'L9', reason: 'foreground', note: 'x' }).then(() => '', (e) => e.message);
         seen.noNote = await o.callTool(secret, 'dismiss_launch', { launch: 'L1', reason: 'foreground' }).then(() => '', (e) => e.message);
         seen.second = await o.callTool(secret, 'submit_work', { summary: 'done' }).then(() => '', (e) => e.message);
@@ -939,6 +1022,7 @@ test('背景啟動找不到 PID：登記無關或已結束的程序不能抵銷�
   });
   bgRun = orch.start(config(cwd, { verify: undefined, plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id;
   const r = await settle(orch, bgRun, 60000);
+  other?.kill();
   assert.equal(r.status, 'completed', r.error);
   assert.match(seen.first, /L1: started `nohup node aivenue-ghost-job\.js[\s\S]*L2: started[\s\S]*dismiss_launch[\s\S]*Never register an unrelated process/);
   assert.match(seen.unrelated, /does not close launch L1: process \d+ runs `/);
@@ -958,11 +1042,55 @@ test('背景啟動找不到 PID：登記無關或已結束的程序不能抵銷�
   assert.ok(!r.log.some((l) => /still unregistered|沒有登記/.test(l.text)));
 });
 
+// Git for Windows' bash, where the product looks for it.
+const gitBash = process.platform === 'win32' ? [process.env.CLAUDE_CODE_GIT_BASH_PATH, path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git', 'bin', 'bash.exe')].find((f) => f && fs.existsSync(f)) : undefined;
+test('Windows：Git Bash 的 $! 是它自己的編號，登記時換成真正的 PID：列出來的是那個工作，停得掉；比這段對話還早開始的程式不會被當成它的工作', { exclusive: true, skip: !gitBash }, async () => {
+  const { orch, cwd } = setup();
+  const tick = path.join(cwd, 'tick.txt');
+  fs.writeFileSync(path.join(cwd, 'aivenue-tick-job.js'), "setInterval(() => require('fs').writeFileSync('tick.txt', String(Date.now())), 100); setTimeout(() => process.exit(), 60000);");
+  const works = () => fs.existsSync(tick) && Date.now() - Number(fs.readFileSync(tick, 'utf8')) < 1000;
+  const before = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const seen = {};
+  let id;
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => {
+        const line = 'nohup node aivenue-tick-job.js > job.log 2>&1 & echo $!';
+        seen.printed = Number(execFileSync(gitBash, ['-c', line], { cwd, encoding: 'utf8' }));
+        a.onEvent({ seq: 1, ts: Date.now(), kind: 'tool', tool: { id: 'bg1', name: 'Bash', category: 'command', title: line, output: String(seen.printed), status: 'ok' } }, false);
+        // Aivenue finds it by the number that was printed; registering that number then names the same process.
+        seen.found = await until(() => o.runs.get(id).processes?.[0]);
+        seen.answer = await o.callTool(secret, 'track_process', { pid: seen.printed, purpose: 'ticks', cleanup: 'keep' });
+        seen.older = await o.callTool(secret, 'track_process', { pid: before.pid, purpose: 'not mine', cleanup: 'aivenue' }).then(() => '', (e) => e.message);
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  try {
+    id = orch.start(config(cwd, noPlan)).id;
+    const r = await finished(orch, id);
+    assert.equal(r.status, 'completed', r.error);
+    assert.equal(r.processes.length, 1);
+    const [p] = r.processes;
+    assert.deepEqual([p.pid, p.purpose, p.alive, p.pid === seen.printed], [seen.found.pid, 'ticks', true, false]);
+    assert.match(seen.answer, new RegExp(`Tracking process ${p.pid}\\.`));
+    assert.match(seen.older, /started before this conversation did/);
+    assert.equal(before.exitCode, null);
+    await until(works);
+    await orch.stopProcess(id, p.pid);
+    await new Promise((res) => setTimeout(res, 1200));
+    assert.equal(works(), false, 'the job itself was stopped');
+  } finally {
+    before.kill();
+    for (const p of orch.runs.get(id)?.processes ?? []) try { process.kill(p.pid); } catch {}
+  }
+});
+
 test('背景啟動只由真的執行它的程序抵銷：命令列只是提到腳本名稱的無關程序不算；比啟動早很多的程序不算；真的跑那個腳本的才算', { exclusive: true }, async () => {
   const { orch, cwd } = setup();
   fs.writeFileSync(path.join(cwd, 'aivenue-real-job.js'), 'setTimeout(() => {}, 60000);');
   // Not the job: inline code whose arguments only mention the script's name (the case from the review of c3e41d7).
-  const unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'unrelated-aivenue-review-job.js'], { stdio: 'ignore' });
+  let unrelated;
   let real;
   let bgRun;
   const seen = {};
@@ -970,6 +1098,7 @@ test('背景啟動只由真的執行它的程序抵銷：命令列只是提到�
     executor: [
       async (o, secret, a) => {
         const launch = (n, title, ts = Date.now()) => a.onEvent({ seq: n, ts, kind: 'tool', tool: { id: `bg${n}`, name: 'bash', category: 'command', title, output: '', status: 'ok' } }, false);
+        unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'unrelated-aivenue-review-job.js'], { stdio: 'ignore' });
         launch(1, 'nohup node aivenue-review-job.js > r.log 2>&1 &');
         seen.unrelated = await o.callTool(secret, 'track_process', { pid: unrelated.pid, purpose: 'mentions the name', cleanup: 'keep', launch: 'L1' });
         // A launch reported as 11 minutes from now: every running process started long before it.
@@ -1862,8 +1991,71 @@ test('重新規劃的計畫剛通過就重新啟動：實作者知道這是改�
   let top;
   fakeAgents(second.orch, { executor: [async (o, secret, a) => ((top = topOf(a.prompt)), await o.callTool(secret, 'submit_work', { summary: 'done' }), undefined)] });
   second.orch.autoResume();
+  const again = await waitPending(second.orch, id);
+  second.orch.decide(id, again.pending.id, 'continue');
   assert.equal((await settle(second.orch, id)).status, 'completed');
-  assert.match(top, /already implemented this[\s\S]*The PLAN WAS REVISED[\s\S]*AIVENUE WAS RESTARTED/);
+  assert.match(top, /already implemented this[\s\S]*The PLAN WAS REVISED/);
+});
+
+test('「審查通過後先問我」還在等你時關閉 Aivenue：重新啟動後同一題還在，不會當成你同意；退回時寫的意見照樣交給作者；沒有審查者、停止後接續也一樣', async () => {
+  const r0 = { provider: 'fake' };
+  const cases = [
+    { over: { verify: undefined, plan: { enabled: true, author: r0, reviewer: { provider: 'fake2' }, maxRounds: 3, humanGate: true }, implement: { enabled: true, author: r0, reviewer: null, maxRounds: 3, humanGate: false } }, who: 'planner' },
+    { over: { ...noPlan, implement: { enabled: true, author: r0, reviewer: { provider: 'fake2' }, maxRounds: 1, humanGate: true } }, who: 'executor' },
+    { over: { ...noPlan, implement: { enabled: true, author: r0, reviewer: null, maxRounds: 3, humanGate: true } }, who: 'executor' },
+  ];
+  for (const { over, who } of cases) {
+    const first = setup();
+    fakeAgents(first.orch, {});
+    const id = first.orch.start(config(first.cwd, over)).id;
+    const asked = (await waitPending(first.orch, id)).pending.message;
+    first.orch.d.store.saveNow(first.orch.runs.get(id));
+    const { orch } = setup({ dir: first.dir });
+    const tops = [];
+    const calls = fakeAgents(orch, { [who]: [async (o, secret, a) => (tops.push(topOf(a.prompt)), await o.callTool(secret, defaults[who].tool, defaults[who].args), undefined)] });
+    assert.deepEqual(orch.autoResume(), [id]);
+    assert.equal((await waitPending(orch, id)).pending.message, asked);
+    assert.deepEqual(calls, [], 'nobody works before the answer');
+    // Stopped at the question, and gone on with: it comes again.
+    orch.cancel(id);
+    await finished(orch, id);
+    orch.resumeInterrupted(id);
+    const p = await waitPending(orch, id);
+    assert.deepEqual([p.pending.message, calls], [asked, []]);
+    orch.decide(id, p.pending.id, 'revise', 'use tabs, not spaces');
+    await until(() => tops.length);
+    const q = await until(() => orch.runs.get(id).pending && orch.runs.get(id));
+    assert.match(tops[0], /The user requested changes[\s\S]*use tabs, not spaces/);
+    assert.equal(q.pending.message, asked);
+    orch.decide(id, q.pending.id, 'continue');
+    const r = await finished(orch, id);
+    assert.equal(r.status, 'completed', r.error);
+    assert.equal(r.stages[who === 'planner' ? 'plan' : 'implement'].rounds.length, 2);
+  }
+});
+
+test('每 10 輪問一次的那題，你寫的話作者一定收得到：驗收剛退回來的那一輪也是；選「暫停」時寫的、按「繼續」時寫的，由接下來工作的 agent 收到', async () => {
+  const { orch, cwd } = setup();
+  let n = 0;
+  const tops = [];
+  fakeAgents(orch, {
+    executor: [async (o, secret, a) => (tops.push(a.prompt), await o.callTool(secret, 'submit_work', { summary: 'done' }), undefined)],
+    code_reviewer: [async (o, secret) => (++n, await o.callTool(secret, 'submit_review', n < 10 ? { verdict: 'revise', summary: 'fix it', issues: [{ id: `R${n}`, severity: 'major', title: `problem ${n}` }] } : defaults.code_reviewer.args), undefined)],
+    verifier: verify(verdict('defect', false, [{ id: 'V1', severity: 'major', title: 'crash on empty input' }]), verdict('met', true)),
+  });
+  const r0 = { provider: 'fake' };
+  const id = orch.start(config(cwd, { memory: { mode: 'off' }, plan: noPlan.plan, implement: { enabled: true, author: r0, reviewer: { provider: 'fake2' }, maxRounds: 0, humanGate: false } })).id;
+  const p = await until(() => orch.runs.get(id).pending && orch.runs.get(id));
+  assert.match(p.pending.message, /10 輪|10 rounds/);
+  orch.decide(id, p.pending.id, 'pause', 'written with the pause');
+  await until(() => orch.runs.get(id).status === 'paused');
+  orch.resume(id, 'written with going on');
+  const q = await until(() => orch.runs.get(id).pending && orch.runs.get(id));
+  orch.decide(id, q.pending.id, 'more', 'use tabs, not spaces');
+  assert.equal((await finished(orch, id)).status, 'completed');
+  assert.equal(tops.length, 11);
+  assert.match(topOf(tops[10]), /V1 \[major\] crash on empty input[\s\S]*use tabs, not spaces/);
+  assert.deepEqual(['written with the pause', 'written with going on'].map((s) => tops[10].includes(s)), [true, true]);
 });
 
 test('暫停的工作流在重新啟動後不會自動接續，按「繼續」才接著做', async () => {
@@ -4313,6 +4505,21 @@ test('「立即重新派發」也算獨立審查的審查者與驗收者：用�
   assert.equal(r.status, 'completed', r.error);
   assert.deepEqual(checks.map((a) => [a.spec.id, a.model]), [['fake2', 'v1'], ['fake', 'fake-std'], ['fake', 'v2']]);
   assert.deepEqual([r.stages.verify.rounds.length, routes(r)], [1, ['done']]);
+});
+
+test('接著說或編輯訊息時，這段對話之前加的額外資料夾已經不在了：照樣送得出去；新加的資料夾不在就說是哪一個', async () => {
+  const { orch, cwd, dir } = setup();
+  const lib = path.join(dir, 'lib');
+  const missing = path.join(dir, 'not-there');
+  fs.mkdirSync(lib);
+  fakeAgents(orch, {});
+  const first = await finished(orch, orch.start(config(cwd, { ...noPlan, extraDirs: [lib] })).id);
+  fs.rmSync(lib, { recursive: true });
+  const next = await finished(orch, orch.start(config(cwd, { ...noPlan, extraDirs: [lib], continueFrom: first.id })).id);
+  const edited = await finished(orch, orch.start(config(cwd, { ...noPlan, extraDirs: [lib], replaces: next.id })).id);
+  assert.deepEqual([next.status, edited.status], ['completed', 'completed']);
+  assert.throws(() => orch.start(config(cwd, { ...noPlan, extraDirs: [lib, missing], continueFrom: edited.id })), (e) => e.message.includes(missing));
+  assert.throws(() => orch.start(config(cwd, { ...noPlan, extraDirs: [lib] })), (e) => e.message.includes(lib), 'a new chat');
 });
 
 test('執行中改設定：有一個額外資料夾不能用就整次都不改，說出是哪一個，也不會先停下 agent；之前加的資料夾後來不在了，不擋其他改動', async () => {
@@ -7901,6 +8108,99 @@ test('隔離副本停止後先套用、再接續：之後看差異和還原都�
   assert.deepEqual(['a.txt', 'b.txt', 'n.txt'].map((f) => fs.existsSync(path.join(cwd, f)) && fs.readFileSync(path.join(cwd, f), 'utf8')), ['a\n', 'b\n', false]);
 });
 
+test('隔離副本捨棄或保留之後接續：在新的副本裡做，不會直接動專案；捨棄後會告訴 agent 先前的改動不在了，保留的分支不會被動到；正在套用時不能接續', async () => {
+  for (const action of ['discard', 'keep']) {
+    const { orch, cwd } = setup();
+    const git = gitProject(cwd);
+    const where = [];
+    let wrote;
+    const ready = new Promise((res) => (wrote = res));
+    fakeAgents(orch, {
+      executor: [
+        async (_o, _s, a) => {
+          fs.writeFileSync(path.join(a.cwd, 'one.txt'), '1');
+          wrote();
+          return cutOff(a, 's1');
+        },
+        async (o, secret, a) => {
+          where.push({ cwd: a.cwd, one: fs.existsSync(path.join(a.cwd, 'one.txt')), told: /discarded the isolated copy/.test(a.prompt) });
+          fs.writeFileSync(path.join(a.cwd, 'two.txt'), '2');
+          await o.callTool(secret, 'submit_work', { summary: 'done' });
+        },
+      ],
+    });
+    const id = orch.start(config(cwd, { ...withoutPlan, isolation: 'worktree' })).id;
+    await ready;
+    orch.cancel(id);
+    const kept = { ...(await finished(orch, id)).worktree };
+    const handled = orch.worktreeAction(id, action);
+    assert.throws(() => orch.resumeInterrupted(id), /正在處理|being handled/);
+    await handled;
+    orch.resumeInterrupted(id);
+    const r = await finished(orch, id);
+    assert.equal(r.status, 'completed', r.error);
+    assert.equal(r.worktree.state, 'active');
+    assert.deepEqual([fs.existsSync(path.join(cwd, 'one.txt')), fs.existsSync(path.join(cwd, 'two.txt'))], [false, false], action);
+    assert.deepEqual(where, [{ cwd: r.worktree.cwd, one: action === 'keep', told: action === 'discard' }]);
+    // What 「看差異」 and 「套用」 bring: with a kept result all of it, with a discarded one only the new work.
+    assert.deepEqual((await orch.copyChanges(id)).map((f) => f.path).sort(), action === 'keep' ? ['one.txt', 'two.txt'] : ['two.txt']);
+    assert.deepEqual(r.outputs.map((f) => f.path), ['two.txt']);
+    await orch.worktreeAction(id, 'discard');
+    assert.equal(git('branch', '--list', kept.branch).trim() !== '', action === 'keep', 'the kept branch stays');
+  }
+  // Kept, gone on with, then that one discarded: once more a new copy, and what was kept stays.
+  {
+    const { orch, cwd } = setup();
+    const git = gitProject(cwd);
+    const seen = [];
+    let wrote;
+    const write = (name) => async (_o, _s, a) => {
+      seen.push([fs.existsSync(path.join(a.cwd, 'one.txt')), /discarded the isolated copy/.test(a.prompt)]);
+      fs.writeFileSync(path.join(a.cwd, name), '1');
+      wrote();
+      return cutOff(a, 's1');
+    };
+    const finish = async (o, secret, a) => {
+      seen.push([fs.existsSync(path.join(a.cwd, 'one.txt')), /discarded the isolated copy/.test(a.prompt)]);
+      await o.callTool(secret, 'submit_work', { summary: 'done' });
+    };
+    fakeAgents(orch, { executor: [write('one.txt'), write('two.txt'), finish] });
+    let id;
+    let kept;
+    for (const action of ['keep', 'discard']) {
+      const ready = new Promise((res) => (wrote = res));
+      if (id) orch.resumeInterrupted(id);
+      else id = orch.start(config(cwd, { ...withoutPlan, isolation: 'worktree' })).id;
+      await ready;
+      orch.cancel(id);
+      kept ??= (await finished(orch, id)).worktree.branch;
+      await finished(orch, id);
+      await orch.worktreeAction(id, action);
+    }
+    orch.resumeInterrupted(id);
+    const r = await finished(orch, id);
+    assert.equal(r.status, 'completed', r.error);
+    assert.deepEqual(seen, [[false, false], [true, false], [false, true]]);
+    assert.equal(git('show', `${kept}:one.txt`), '1');
+    assert.deepEqual(fs.readdirSync(cwd).filter((f) => /^(one|two)/.test(f)), []);
+  }
+  // No copy can be made any more: it says so, and works nowhere.
+  const { orch, cwd } = setup();
+  gitProject(cwd);
+  let ran = 0;
+  fakeAgents(orch, { executor: [async (_o, _s, a) => (ran++, cutOff(a, 's1'))] });
+  const id = orch.start(config(cwd, { ...withoutPlan, isolation: 'worktree' })).id;
+  await until(() => ran);
+  orch.cancel(id);
+  await finished(orch, id);
+  await orch.worktreeAction(id, 'discard');
+  fs.rmSync(path.join(cwd, '.git'), { recursive: true, force: true });
+  orch.resumeInterrupted(id);
+  const r = await finished(orch, id);
+  assert.deepEqual([r.status, ran], ['failed', 1]);
+  assert.match(r.error, /git/);
+});
+
 test('Aivenue 關閉時中斷的工作流也能還原，並說明不確定之後有沒有再改過；還原後接續，檔案清單照算；同一段時間在同一個資料夾工作的另一個對話會說出來', async () => {
   const first = setup();
   gitFolder(first.cwd, { 'a.txt': 'a\n' });
@@ -8370,11 +8670,13 @@ test('停止前先確認 PID 還是登記的那個程式：已經換成別的就
 
 test('電腦重新開機後，登記的 PID 已經是別的程式：重新開啟 Aivenue 時改成已結束，不會還寫執行中；真的還在跑的照舊；接續的工作流裡，在等它的 agent 會被告知', async () => {
   const { orch, cwd, dir } = setup();
-  const [kept, taken] = [await longJob(cwd, 'kept'), await longJob(cwd, 'taken')];
+  const kept = [], taken = [];
   const got = {};
   fakeAgents(orch, {
     executor: [
       async (o, secret, a) => {
+        kept.push(...(await longJob(cwd, 'kept')));
+        taken.push(...(await longJob(cwd, 'taken')));
         await o.callTool(secret, 'track_process', { pid: kept[0], purpose: 'dev server', cleanup: 'keep' });
         await o.callTool(secret, 'track_process', { pid: taken[0], purpose: 'train', cleanup: 'keep', notify_when_done: true });
         got.ready = true;

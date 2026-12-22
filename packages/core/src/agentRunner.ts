@@ -219,6 +219,8 @@ async function dropUnsupported(spec: ProviderSpec, raw: string[]): Promise<strin
   const key = `${resolveCommand(cmd)?.display ?? cmd} ${sub.join(' ')}`;
   if (!helpCache.has(key)) helpCache.set(key, capture(cmd, [...sub, '--help'], { timeoutMs: 20000 }).then((r) => r.stdout + r.stderr));
   const help = await helpCache.get(key)!;
+  // It said nothing (a slow computer ran into the time limit): asked again next time.
+  if (!help.trim()) helpCache.delete(key);
   const out: string[] = [];
   for (const a of args) {
     if (!a.startsWith('?--')) out.push(a);

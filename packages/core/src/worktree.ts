@@ -164,6 +164,22 @@ export async function createWorktree(cwd: string, dataDir: string, runId: string
   }
 }
 
+/** A free name for one more copy of a workflow (the first has its id): a branch of an earlier one may hold a result that was kept. */
+export async function nextCopy(cwd: string, dataDir: string, runId: string): Promise<string> {
+  for (let n = 2; ; n++) {
+    const name = `${runId}-${n}`;
+    if (!fs.existsSync(copyPath(dataDir, name)) && !(await git(cwd, ['branch', '--list', branchOf(name)]).catch(() => ''))) return name;
+  }
+}
+
+/** A copy that goes on from the result kept on a branch, under a name of its own: discarding it leaves that branch alone. */
+export async function fromKept(wt: Worktree, name: string): Promise<Worktree> {
+  const wtPath = path.join(path.dirname(wt.path), name);
+  const branch = branchOf(name);
+  await git(wt.repo, [...(await lineEnds(wt.repo)), 'worktree', 'add', '-b', branch, wtPath, wt.branch]);
+  return { ...wt, path: wtPath, branch, cwd: path.join(wtPath, path.relative(wt.path, wt.cwd)), filters: await filtersOf(wtPath) };
+}
+
 /**
  * The worktree's `.git` link must still point into the user's repository; an agent could otherwise
  * redirect it to a planted git folder whose config runs programs when Aivenue calls git there.

@@ -428,7 +428,8 @@ export async function processInfo(pid: number): Promise<{ command: string; start
       const { stdout } = await run('powershell', ['-NoProfile', '-Command', `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${id}"; if ($p) { "$($p.CreationDate.ToUniversalTime().ToString('o'))\`t$($p.CommandLine)" }`], { encoding: 'utf8', timeout: 15000, windowsHide: true });
       const [when, ...rest] = stdout.trim().split('\t');
       const command = rest.join('\t').trim();
-      return command ? { command, startedAt: Date.parse(when) || undefined } : undefined;
+      // (Another account's program does not show its command line, only when it started.)
+      return when ? { command, startedAt: Date.parse(when) || undefined } : undefined;
     }
     const { stdout } = await run('ps', ['-o', 'lstart=,args=', '-p', String(id)], { encoding: 'utf8', timeout: 15000 });
     const m = /^\s*(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$/.exec(stdout.trim());
