@@ -369,7 +369,7 @@ export class RunStore {
     this.waiting.delete(runId);
     // The copy first: should the rest fail half way (a file in use), what is left does not open as this workflow again.
     fs.rmSync(path.join(this.runDir(runId), 'run.prev.json'), { force: true });
-    fs.rmSync(this.runDir(runId), { recursive: true, force: true });
+    fs.rmSync(this.runDir(runId), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
     this.lastStage.delete(runId);
     this.damaged.delete(runId);
   }

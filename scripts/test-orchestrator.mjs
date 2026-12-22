@@ -4597,7 +4597,7 @@ test('存檔失敗也不會弄丟對話：run.json 不見了但備份還在，�
       rmSync(first.file);
       throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
     };
-    assert.throws(() => again.orch.delete(first.id), /EBUSY/);
+    await assert.rejects(again.orch.delete(first.id), /EBUSY/);
     nfs.rmSync = rmSync;
     assert.ok(fs.existsSync(folder));
     assert.deepEqual(setup({ dir: first.dir }).orch.summaries(), []);
