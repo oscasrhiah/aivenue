@@ -57,7 +57,7 @@ export interface RunAgentOptions {
    * session; `onReuse` is called with the session of an already-running process when one is reused,
    * `onClose` when a kept process finally closes.
    */
-  keepAlive?: { pool: CliPool; secret: string; onReuse: (secret: string) => void; onClose: (secret: string) => void; /** The workflow using it (kept while it runs). */ owner?: string };
+  keepAlive?: { pool: CliPool; secret: string; onReuse: (secret: string) => void; onClose: (secret: string) => void; /** The workflow using it (kept while it runs). */ owner?: string; /** How long a CLI whose output is not understood may say nothing before it is let go (ms). */ quietMs?: number };
   /** A text-only call (the context compactor): no built-in tools, where the CLI can turn them off (spec.run.noTools). */
   noTools?: boolean;
   /** It only answers a question, beside the agent that asked: it must not edit (answerLevel). */
@@ -405,7 +405,8 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
   });
 
   let turnEnded: (() => void) | undefined;
-  let understood = false;
+  // (A kept CLI was understood in an earlier turn: the same program.)
+  let understood = !!pooled;
   const parser = createParser(spec.output, {
     emit: (d) => {
       // (OpenCode's session id comes with every line, whatever the line says: that alone is not a line understood.)
@@ -442,7 +443,7 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
     const secrets = [...Object.values({ ...o.auth?.env, ...o.bridge?.env }), ...servers.flatMap((s) => [...s.secretEnv.map((k) => s.env[k]), ...s.secretHeaders.map((h) => s.headers[h])])].filter((v) => v?.length >= 8);
     const head = first.map((l) => {
       const s = maskText(secrets.reduce((t, v) => t.split(v).join('[masked]'), l)).text;
-      return s.length > 160 ? `${s.slice(0, 160)}…` : s;
+      return s.length > 120 ? `${s.slice(0, 120)}…` : s;
     });
     const name = version ? `${spec.name} ${version}` : spec.name;
     return L(`這一版 CLI 的輸出格式可能變了（${name}），Aivenue 看不懂它印出的內容。開頭幾行：${head.join(' / ')}`, `This CLI version's output format may have changed (${name}): Aivenue could not read what it printed. Its first lines: ${head.join(' / ')}`);
@@ -482,7 +483,15 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
       entry.child.stdin?.on('error', () => undefined);
     }
     let stderrTail = '';
-    entry.onLine = readLine;
+    // A turn of a kept CLI is over with an event that is understood; the CLI itself does not end. One that printed
+    // something, none of it understood, and then nothing for a while is told that no other message comes: it finishes the
+    // turn if it still works on it, ends, and the turn says that its output could not be read, instead of waiting for ever.
+    let quiet: NodeJS.Timeout | undefined;
+    entry.onLine = (l) => {
+      readLine(l);
+      clearTimeout(quiet);
+      if (!understood) quiet = setTimeout(() => entry.child.stdin?.end(), keep.quietMs ?? 20_000);
+    };
     entry.onStderr = (l) => {
       if (!l.trim()) return;
       stderrTail = (stderrTail + '\n' + l).slice(-4000);
@@ -503,11 +512,12 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
       entry.child.stdin?.write(persistent.stdinTemplate.replace('{promptJson}', () => JSON.stringify(prompt)) + '\n');
     });
     turnEnded = undefined;
+    clearTimeout(quiet);
     const sessionId = parser.sessionId ?? (canResume ? o.resumeSessionId : tokens.newSessionId);
     let error = parser.error;
     if (o.signal.aborted) error = L('已停止', 'Stopped');
     else if (outcome.exited && outcome.code !== 0 && !error) error = `${L('結束代碼', 'Exit code')} ${outcome.code}${stderrTail ? `: ${stderrTail.trim().split('\n').slice(-3).join(' / ')}` : ''}`;
-    const alive = !outcome.exited && entry.child.exitCode === null && !o.signal.aborted && !!sessionId;
+    const alive = !outcome.exited && entry.child.exitCode === null && !entry.child.stdin?.writableEnded && !o.signal.aborted && !!sessionId;
     if (alive) {
       entry.sessionId = sessionId!;
       if (pooled) keep.pool.release(entry);

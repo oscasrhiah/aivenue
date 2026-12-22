@@ -1415,10 +1415,10 @@ test('只回答別的 agent 問題的那一輪不能改檔案：唯讀旗標和�
 test('CLI 改了輸出格式：一行都看不懂時說「這一版 CLI 的輸出格式可能變了」，附版本與開頭幾行，金鑰遮住；看得懂任何一行就不說，看不懂的行本身不是錯誤', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-format-'));
   const cli = path.join(dir, 'cli.js');
-  // Answers --version; otherwise prints the lines it is given and ends with the code it is given.
-  fs.writeFileSync(cli, "if (process.argv[2] === '--version') console.log('cli 7.8.9'); else { process.stdin.resume(); for (const l of JSON.parse(process.env.LINES)) console.log(l); process.stdin.on(process.env.STAY ? 'data' : 'end', () => process.exit(Number(process.env.CODE ?? 0))); }");
+  // Answers --version; otherwise prints the lines it is given and, once its input ends, ends with the code it is given.
+  fs.writeFileSync(cli, "if (process.argv[2] === '--version') console.log('cli 7.8.9'); else { process.stdin.resume(); for (const l of JSON.parse(process.env.LINES)) console.log(l); process.stdin.on('end', () => process.exit(Number(process.env.CODE ?? 0))); }");
   const turn = (output, lines, o = {}) => {
-    const spec = { id: 'fake', name: 'Fake', command: cli, run: { common: [], prompt: 'stdin', env: { LINES: JSON.stringify(lines), CODE: String(o.code ?? 0), ...(o.keepAlive ? { STAY: '1' } : {}) }, ...(o.keepAlive ? { persistent: { args: [], stdinTemplate: '{promptJson}' } } : {}) }, output };
+    const spec = { id: 'fake', name: 'Fake', command: cli, run: { common: [], prompt: 'stdin', env: { LINES: JSON.stringify(lines), CODE: String(o.code ?? 0) }, ...(o.keepAlive ? { persistent: { args: [], stdinTemplate: '{promptJson}' } } : {}) }, output };
     return W.runAgent({ spec, prompt: 'q', cwd: dir, mode: 'write', tmpDir: dir, signal: new AbortController().signal, onEvent: () => undefined, auth: o.auth, keepAlive: o.keepAlive });
   };
   const unknown = ['{"type":"v2.start","sessionID":"ses_1"}', '', '{"type":"v2.say","body":"hi"}', 'plain words', '{"type":"v2.end"}'];
@@ -1442,13 +1442,19 @@ test('CLI 改了輸出格式：一行都看不懂時說「這一版 CLI 的輸�
   const hidden = (await turn('claude-stream', [long], { auth: { env: { AIVENUE_API_KEY: secret }, args: [] } })).unreadable;
   assert.match(hidden, /"key":"\[masked\]"/);
   assert.ok(!hidden.includes(secret) && !hidden.includes('sk-ant'), hidden);
-  assert.ok(hidden.length < 260, `${hidden.length} characters`);
-  // A CLI kept running between turns that ends on its own.
+  assert.ok(hidden.length < 220, `${hidden.length} characters`);
+  // A CLI kept running between turns does not end by itself: after a while without a line that is understood it is let
+  // go, and the turn ends. One line it knows in time, and it is kept as always.
   const pool = new W.CliPool(1000);
-  const kept = await turn('claude-stream', unknown, { keepAlive: { pool, secret: 's', onReuse: () => undefined, onClose: () => undefined } });
+  const keepAlive = { pool, secret: 's', onReuse: () => undefined, onClose: () => undefined, quietMs: 400 };
+  const kept = await turn('claude-stream', unknown, { keepAlive });
   assert.match(kept.unreadable, /Fake 7\.8\.9/);
+  assert.deepEqual([kept.keptAlive, kept.exitCode], [false, 0]);
+  const known = await turn('claude-stream', [...unknown, '{"type":"result","subtype":"success","session_id":"s1","result":"done"}'], { keepAlive });
+  assert.deepEqual([known.keptAlive, known.finalText, known.unreadable], [true, 'done', undefined]);
   pool.closeAll();
-  fs.rmSync(dir, { recursive: true, force: true });
+  // (The one just closed works in this folder until it has ended.)
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 });
 
 test('解碼：capture（git 等指令）與 wait_for 的檢查指令，輸出跨 chunk 也不會斷字', async () => {

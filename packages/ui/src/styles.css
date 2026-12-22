@@ -1111,10 +1111,12 @@ details[open] > summary .fold-chev {
   margin-top: 2px;
 }
 
+/* (A CLI's own words can be one long piece without a space, a line of JSON: it wraps inside its box.) */
 .tx-err {
   color: var(--err);
   font-size: var(--fs-13);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .tx-raw {
@@ -1835,6 +1837,7 @@ details[open] > summary .fold-chev {
 
 .decision-q {
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .decision textarea {
