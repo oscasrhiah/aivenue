@@ -403,6 +403,23 @@ const fakeOmni = async (answer, cfg = { omniroute: { onlyChecked: false } }) => 
   return s;
 };
 
+test('OmniRoute 供應商：使用者替 OpenCode 指定了程式時，內容沒變就不重存（指定的程式是另外的設定）', async () => {
+  const s = await fakeOmni(() => undefined);
+  delete s.syncOmniProvider; // the real one
+  s.omniSecret = async () => 'key';
+  let saved;
+  let saves = 0;
+  Object.assign(s.o.registry, {
+    // As the registry hands it out: what was saved, with the program chosen for its tool.
+    get: () => saved && { ...saved, program: '/mine/opencode' },
+    upsert: (spec) => (saves++, (saved = JSON.parse(JSON.stringify(spec)))),
+    authMode: () => 'api',
+    list: () => [{ spec: { id: 'omniroute' }, hasApiKey: true }],
+  });
+  for (let i = 0; i < 3; i++) s.syncOmniProvider();
+  assert.equal(saves, 1);
+});
+
 test('OmniRoute 連線測試：沒有能確認免費的模型時不自動打付費模型，回報並等使用者按「用付費模型測試」', async () => {
   const asked = [];
   const s = await fakeOmni((p, init) => {

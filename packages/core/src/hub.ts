@@ -418,6 +418,11 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     'providers.setOrder': (p: { ids: string[] }) => registry.setOrder(p.ids),
     'providers.setColor': (p: { id: string; color?: string }) => registry.setColor(p.id, p.color),
     'providers.setQuotaCap': (p: { id: string; window: string; percent?: number }) => registry.setQuotaCap(p.id, p.window, p.percent),
+    // Where a CLI is: picked in the shell's file dialog (closed without a file: nothing changes) or typed; neither: looked for again.
+    'providers.setProgram': async (p: { id: string; pick?: boolean; path?: string }) => {
+      const file = p.pick ? (await opts.hooks.pickFiles?.())?.[0] : p.path;
+      if (!p.pick || file) await registry.setProgram(p.id, file);
+    },
     'providers.addAccount': (p: { id: string; name: string }) => registry.addAccount(p.id, p.name),
     'providers.removeAccount': (p: { id: string; deleteData?: boolean }) => registry.removeAccount(p.id, !!p.deleteData),
     'providers.reset': (p: { id: string }) => {

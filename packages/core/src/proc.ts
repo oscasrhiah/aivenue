@@ -224,13 +224,29 @@ export function resolveCommand(command: string): ResolvedCommand | undefined {
   return { file: found, prefixArgs: [], display: found };
 }
 
-/** The executable to use for a provider: the first existing `commandPaths` entry, else `command`. */
-export function specCommand(spec: { command: string; commandPaths?: string[] }): string {
-  for (const p of spec.commandPaths ?? []) {
-    const abs = p.startsWith('~') ? path.join(os.homedir(), p.slice(1)) : p;
-    if (fs.existsSync(abs)) return abs;
+export function isFile(p: string): boolean {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
   }
-  return spec.command;
+}
+
+const placesOf = (spec: { commandPaths?: string[] }) => (spec.commandPaths ?? []).map((p) => (p.startsWith('~') ? path.join(os.homedir(), p.slice(1)) : p));
+
+/** The executable to use for a provider: the program the user chose, else the first existing `commandPaths` entry, else `command`. */
+export function specCommand(spec: { command: string; commandPaths?: string[]; program?: string }): string {
+  if (spec.program && isFile(spec.program)) return spec.program;
+  return placesOf(spec).find((p) => fs.existsSync(p)) ?? spec.command;
+}
+
+/** Where specCommand and findOnPath look for a provider's CLI, for the page to show when it is in none of them. */
+export function searchedPlaces(spec: { command: string; commandPaths?: string[] }): { places: string[]; path: string[] } {
+  // A place of Windows in the list (OpenCode Desktop's .exe) says nothing on another system.
+  const places = placesOf(spec).filter((p) => isWin || !p.endsWith('.exe'));
+  if (path.isAbsolute(spec.command)) return { places: [...places, spec.command], path: [] };
+  if (isWin && process.env.LOCALAPPDATA && !path.extname(spec.command)) places.push(path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages', '*', `${spec.command}.exe`));
+  return { places, path: [...new Set(childPath().split(path.delimiter))] };
 }
 
 /** Whether the CLI accepts a reasoning effort for this model (some models behind one CLI refuse the flag). */

@@ -1412,6 +1412,45 @@ test('只回答別的 agent 問題的那一輪不能改檔案：唯讀旗標和�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('CLI 改了輸出格式：一行都看不懂時說「這一版 CLI 的輸出格式可能變了」，附版本與開頭幾行，金鑰遮住；看得懂任何一行就不說，看不懂的行本身不是錯誤', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-format-'));
+  const cli = path.join(dir, 'cli.js');
+  // Answers --version; otherwise prints the lines it is given and ends with the code it is given.
+  fs.writeFileSync(cli, "if (process.argv[2] === '--version') console.log('cli 7.8.9'); else { process.stdin.resume(); for (const l of JSON.parse(process.env.LINES)) console.log(l); process.stdin.on(process.env.STAY ? 'data' : 'end', () => process.exit(Number(process.env.CODE ?? 0))); }");
+  const turn = (output, lines, o = {}) => {
+    const spec = { id: 'fake', name: 'Fake', command: cli, run: { common: [], prompt: 'stdin', env: { LINES: JSON.stringify(lines), CODE: String(o.code ?? 0), ...(o.keepAlive ? { STAY: '1' } : {}) }, ...(o.keepAlive ? { persistent: { args: [], stdinTemplate: '{promptJson}' } } : {}) }, output };
+    return W.runAgent({ spec, prompt: 'q', cwd: dir, mode: 'write', tmpDir: dir, signal: new AbortController().signal, onEvent: () => undefined, auth: o.auth, keepAlive: o.keepAlive });
+  };
+  const unknown = ['{"type":"v2.start","sessionID":"ses_1"}', '', '{"type":"v2.say","body":"hi"}', 'plain words', '{"type":"v2.end"}'];
+  for (const output of ['claude-stream', 'codex-jsonl', 'gemini-stream', 'agy-stream', 'opencode-json', 'copilot-json']) {
+    const r = await turn(output, unknown);
+    assert.equal(r.error, undefined, `${output}: unknown lines are no error of their own`);
+    assert.equal(r.unreadable, '這一版 CLI 的輸出格式可能變了（Fake 7.8.9），Aivenue 看不懂它印出的內容。開頭幾行：{"type":"v2.start","sessionID":"ses_1"} / {"type":"v2.say","body":"hi"} / plain words', output);
+  }
+  // One line it knows, among any number it does not: nothing to say. Nor for plain text, or for no output at all.
+  assert.equal((await turn('codex-jsonl', [...unknown, '{"type":"item.completed","item":{"id":"m","type":"agent_message","text":"done"}}'])).unreadable, undefined);
+  assert.equal((await turn('opencode-json', [...unknown, '{"type":"step_finish","sessionID":"ses_1","part":{"tokens":{"input":1}}}'])).unreadable, undefined);
+  assert.equal((await turn('text', unknown)).unreadable, undefined);
+  assert.equal((await turn('codex-jsonl', [])).unreadable, undefined);
+  // It failed as well: its exit code stays the error, and this is said beside it.
+  const failed = await turn('claude-stream', unknown, { code: 3 });
+  assert.match(failed.error, /3$/);
+  assert.match(failed.unreadable, /Fake 7\.8\.9/);
+  // Keys: the ones Aivenue gave it, and what looks like one, whole before the line is cut short.
+  const secret = 'gsk_live_0123456789';
+  const long = `{"type":"v2.env","key":"${secret}","note":"${'x'.repeat(100)} sk-ant-abcdefghijklmnopqrstuvwxyz0123456789","more":"${'y'.repeat(300)}"}`;
+  const hidden = (await turn('claude-stream', [long], { auth: { env: { AIVENUE_API_KEY: secret }, args: [] } })).unreadable;
+  assert.match(hidden, /"key":"\[masked\]"/);
+  assert.ok(!hidden.includes(secret) && !hidden.includes('sk-ant'), hidden);
+  assert.ok(hidden.length < 260, `${hidden.length} characters`);
+  // A CLI kept running between turns that ends on its own.
+  const pool = new W.CliPool(1000);
+  const kept = await turn('claude-stream', unknown, { keepAlive: { pool, secret: 's', onReuse: () => undefined, onClose: () => undefined } });
+  assert.match(kept.unreadable, /Fake 7\.8\.9/);
+  pool.closeAll();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('解碼：capture（git 等指令）與 wait_for 的檢查指令，輸出跨 chunk 也不會斷字', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-decode-'));
   const script = chunkedWriter(dir, 'writer.js', [`${KNOWN}\n`]);

@@ -1572,8 +1572,9 @@ export class ExtensionService {
       quota: undefined,
       profile: { plan: 2, review: 2, code: 3, speed: 3, vision: false, pdf: false, helperOnly: true },
     };
+    // (The program the user chose for OpenCode comes with it and is not part of what is saved.)
     const prev = this.o.registry.get(OMNI_PROVIDER);
-    if (JSON.stringify(prev) !== JSON.stringify(spec)) this.o.registry.upsert(spec);
+    if (JSON.stringify({ ...prev, program: undefined }) !== JSON.stringify(spec)) this.o.registry.upsert(spec);
     void this.omniSecret('apiKey').then(async (k) => {
       if (this.o.registry.authMode(OMNI_PROVIDER) !== 'api') await this.o.registry.setAuthMode(OMNI_PROVIDER, 'api');
       if (!this.o.registry.list().find((p) => p.spec.id === OMNI_PROVIDER)?.hasApiKey) await this.o.registry.setApiKey(OMNI_PROVIDER, k);

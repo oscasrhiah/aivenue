@@ -8,7 +8,7 @@ import { build } from 'esbuild';
 
 // 模型清單不能因為 CLI 讀取失敗就變成空的：先重試，再用上一次成功的清單，最後用內建的免費模型。
 const bundled = await build({
-  stdin: { contents: `export { ProviderRegistry, tomlSetting } from './packages/core/src/providers/registry'; export { PROVIDER_TEMPLATES } from './packages/core/src/providers/builtin'; export { cliEnv } from './packages/core/src/proc';`, resolveDir: process.cwd() },
+  stdin: { contents: `export { ProviderRegistry, tomlSetting } from './packages/core/src/providers/registry'; export { PROVIDER_TEMPLATES } from './packages/core/src/providers/builtin'; export { cliEnv, specCommand } from './packages/core/src/proc';`, resolveDir: process.cwd() },
   bundle: true,
   platform: 'node',
   format: 'cjs',
@@ -17,7 +17,7 @@ const bundled = await build({
 });
 const mod = { exports: {} };
 new Function('require', 'module', 'exports', bundled.outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
-const { ProviderRegistry, tomlSetting, PROVIDER_TEMPLATES, cliEnv } = mod.exports;
+const { ProviderRegistry, tomlSetting, PROVIDER_TEMPLATES, cliEnv, specCommand } = mod.exports;
 
 const node = process.execPath;
 const ok = (...ids) => ['-e', `console.log(${JSON.stringify(ids.join('\n'))})`];
@@ -48,6 +48,96 @@ test('工具換了安裝位置：先前存下的供應商（經 OpenCode 接的 
   assert.deepEqual(r.get('from-path').commandPaths, []);
   r.upsert({ ...spec(undefined), id: 'other', commandPaths: ['~/other'] });
   assert.deepEqual(r.get('other').commandPaths, ['~/other']);
+});
+
+// 使用者指定的程式。替身是 .js 檔：Aivenue 會用 node 執行它，Windows 與 Linux 都一樣。
+const standIns = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-program-'));
+const program = (name, body) => {
+  const file = path.join(standIns, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, body);
+  return file;
+};
+const versioned = "console.log(process.argv[2] === '--version' ? '2.0.31 (Fake CLI)' : 'other');";
+const saved = (r) => JSON.parse(fs.readFileSync(r.file, 'utf8'));
+
+test('找不到 CLI：列出找過的位置，並能指定程式；存之前先執行一次讀版本，不像版本的說明原因、不存；存下的只有路徑，重新啟動後先用它', async () => {
+  const r = registry();
+  const usual = path.join(standIns, 'usual', 'cli.js');
+  r.upsert({ ...spec(undefined), id: 'lost', command: 'aivenue-no-such-cli', commandPaths: [usual] });
+  const info = (from = r) => from.list().find((p) => p.spec.id === 'lost');
+  assert.equal(info().installed, false);
+  assert.equal(info().searched.places[0], usual);
+  assert.ok(info().searched.path.some((d) => (process.env.PATH ?? process.env.Path).split(path.delimiter).includes(d)), 'the folders on PATH');
+  // Not kept, each with its reason: no such file, a folder, not a full path, a program that answers something else, and
+  // one that crashes (Node then prints its own version, which is not the program's).
+  const refused = [
+    [path.join(standIns, 'nothing.js'), /找不到這個檔案/],
+    [standIns, /找不到這個檔案/],
+    ['cli.js', /完整路徑/],
+    [program('hello.js', "console.log('hello');"), /沒有儲存：執行 hello\.js --version 沒有得到版本號.*它的回應：hello/],
+    [program('crash.js', "throw new Error('boom');"), /沒有儲存：執行 crash\.js --version/],
+  ];
+  for (const [file, why] of refused) await assert.rejects(r.setProgram('lost', file), why, file);
+  assert.equal(info().installed, false);
+  assert.equal(saved(r).settings.lost?.program, undefined);
+  // Kept: the path alone (here as Windows' "Copy as path" gives it, in quotes), not the definition of the provider.
+  const mine = program('mine/cli.js', versioned);
+  await r.setProgram('lost', ` "${mine}" `);
+  assert.equal(saved(r).settings.lost.program, mine);
+  assert.equal(JSON.stringify(saved(r).providers).includes('mine'), false);
+  assert.deepEqual([info().installed, info().resolvedPath, info().cliVersion, info().searched, info().programMissing], [true, mine, '2.0.31', undefined, undefined]);
+  // Also after a restart, and before the usual places.
+  program('usual/cli.js', versioned);
+  const later = new ProviderRegistry(path.dirname(r.file), r.secrets, () => undefined);
+  assert.equal(info(later).resolvedPath, mine);
+  // Gone (the tool moved again): the usual places, and the page can say so. Back to looking for it: nothing is kept.
+  fs.rmSync(mine);
+  assert.deepEqual([info(later).resolvedPath, info(later).programMissing, info(later).spec.program], [usual, true, mine]);
+  fs.rmSync(usual);
+  assert.deepEqual([info(later).installed, info(later).programMissing], [false, true]);
+  await later.setProgram('lost');
+  assert.equal('program' in saved(later).settings.lost, false);
+  assert.equal(info(later).programMissing, undefined);
+});
+
+test('Windows：選到 npm 並排的三個同名檔案中不能直接執行的那兩個（沒有副檔名、.ps1），改用旁邊的 .cmd', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const r = registry();
+  r.upsert({ ...spec(undefined), id: 'lost', command: 'aivenue-no-such-cli' });
+  program('npm/node_modules/tool/cli.js', versioned);
+  const cmd = program('npm/tool.cmd', '@ECHO off\r\n"%_prog%"  "%dp0%\\node_modules\\tool\\cli.js" %*\r\n');
+  for (const name of ['npm/tool', 'npm/tool.ps1']) {
+    await r.setProgram('lost', program(name, '#!/bin/sh\n'));
+    assert.equal(saved(r).settings.lost.program, cmd, name);
+    await r.setProgram('lost');
+  }
+});
+
+test('指定的程式一個工具只要指一次：它的其他帳號、經由它執行的 API 供應商都用同一個；自己填了位置的照自己的；進階設定存檔時不會帶進定義', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-models-'));
+  fs.writeFileSync(path.join(dir, 'providers.json'), JSON.stringify({ providers: [], hidden: [], settings: { codex: { authMode: 'subscription', color: '#112233' } }, accounts: [{ providerId: 'codex', slug: 'work', name: 'work' }] }));
+  const r = new ProviderRegistry(dir, registry().secrets, () => undefined);
+  // (No sign-in checks: they would run whatever real CLI this computer has.)
+  const checked = [];
+  r.checkAuth = async (id) => void checked.push(id);
+  const { commandPaths } = r.get('opencode');
+  r.upsert({ ...spec(undefined), id: 'api-x', command: 'opencode', commandPaths });
+  r.upsert({ ...spec(undefined), id: 'mine', command: 'opencode', commandPaths: ['~/mine/opencode'] });
+  const codex = program('codex.js', versioned);
+  // On the extra account's row: the tool itself gets it, and so does every account.
+  await r.setProgram('codex~work', codex);
+  assert.deepEqual(['codex', 'codex~work'].map((id) => specCommand(r.get(id))), [codex, codex]);
+  assert.deepEqual(saved(r).settings, { codex: { authMode: 'subscription', color: '#112233', program: codex } });
+  assert.deepEqual(checked.splice(0).sort(), ['codex', 'codex~work'], 'both are checked again');
+  const opencode = program('opencode.js', versioned);
+  await r.setProgram('api-x', opencode);
+  assert.deepEqual(['opencode', 'api-x', 'mine', 'claude'].map((id) => r.get(id).program), [opencode, opencode, undefined, undefined]);
+  // The definition saved from the editor, as it is handed out: the choice stays a setting.
+  r.upsert(r.get('opencode'));
+  assert.equal(saved(r).providers.find((p) => p.id === 'opencode').program, undefined);
+  assert.equal(r.get('opencode').program, opencode);
+  await r.setProgram('codex');
+  assert.deepEqual(['codex', 'codex~work'].map((id) => r.get(id).program), [undefined, undefined]);
 });
 
 test('CLI 讀不到時用重試參數讀', async () => {

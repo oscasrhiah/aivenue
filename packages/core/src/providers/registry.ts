@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { ArgGroup, AuthMode, CatalogProvider, ModelInfo, ProviderInfo, ProviderSpec } from '../types';
-import { capture, childPath, openTerminal, resolveCommand, specCommand, takesEffort, terminalLine, type TerminalRequest } from '../proc';
+import { capture, childPath, isFile, openTerminal, resolveCommand, searchedPlaces, specCommand, takesEffort, terminalLine, type TerminalRequest } from '../proc';
 import type { SecretStore } from '../secrets';
 import { L } from '../i18n';
 import { BUILTIN_PROVIDERS, RETIRED_BUILTINS } from './builtin';
@@ -13,8 +13,8 @@ interface StoredProviders {
   providers: ProviderSpec[];
   /** Built-in ids the user removed. */
   hidden: string[];
-  /** Per-provider user choices that are not part of the spec. */
-  settings: Record<string, { authMode: AuthMode; baseUrl?: string; defaultModel?: string; defaultEffort?: string; color?: string; caps?: Record<string, number> }>;
+  /** Per-provider user choices that are not part of the spec. `program`: where the user said this tool is (toolOf). */
+  settings: Record<string, { authMode: AuthMode; baseUrl?: string; defaultModel?: string; defaultEffort?: string; color?: string; caps?: Record<string, number>; program?: string }>;
   /** Extra accounts of tools that can run several side by side (spec.accounts). */
   accounts: { providerId: string; slug: string; name: string }[];
   /** The order the user dragged the providers into (ids); the ones not in it keep their usual place after these. */
@@ -267,6 +267,17 @@ function located(p: ProviderSpec): ProviderSpec {
   // The built-in list as an earlier version saved it, not the user's choice: today's list, in today's order.
   const shipped = saved.every((x) => known.includes(x)) && saved.some((x) => x.includes('@opencodedesktop'));
   return { ...p, commandPaths: shipped ? known : [...new Set([...saved, ...known])] };
+}
+
+/**
+ * Whose settings hold the program chosen for a provider. One choice per tool: its extra accounts, and the providers that
+ * run through it (an API through OpenCode), are that same program and need not be pointed at it one by one. A provider
+ * with places of its own in its settings (or an emptied list: PATH) has its own choice.
+ */
+function toolOf(p: ProviderSpec): string {
+  const tool = BUILTIN_PROVIDERS.find((b) => b.command === p.command);
+  const own = p.commandPaths && (!p.commandPaths.length || p.commandPaths.some((x) => !tool?.commandPaths?.includes(x)));
+  return tool && !own ? tool.id : (p.accountOf ?? p.id);
 }
 
 export class ProviderRegistry {
@@ -570,13 +581,20 @@ export class ProviderRegistry {
     fs.writeFileSync(this.file, JSON.stringify(this.stored, null, 2));
   }
 
+  /** The spec as it runs: its known places brought up to date, and the program the user chose for its tool. */
+  private placed(p: ProviderSpec): ProviderSpec {
+    const spec = located(p);
+    const program = this.stored.settings[toolOf(spec)]?.program;
+    return typeof program === 'string' ? { ...spec, program } : spec;
+  }
+
   specs(): ProviderSpec[] {
     const out: ProviderSpec[] = [];
     for (const b of BUILTIN_PROVIDERS) {
       if (this.stored.hidden.includes(b.id)) continue;
-      out.push(located(this.stored.providers.find((p) => p.id === b.id) ?? b));
+      out.push(this.placed(this.stored.providers.find((p) => p.id === b.id) ?? b));
     }
-    for (const p of this.stored.providers) if (!BUILTIN_PROVIDERS.some((b) => b.id === p.id) && !RETIRED_BUILTINS.includes(p.id)) out.push(located(p));
+    for (const p of this.stored.providers) if (!BUILTIN_PROVIDERS.some((b) => b.id === p.id) && !RETIRED_BUILTINS.includes(p.id)) out.push(this.placed(p));
     // Each extra account runs the same tool with its own config folder, as a provider of its own.
     for (const a of this.stored.accounts) {
       const base = out.find((s) => s.id === a.providerId && s.accounts);
@@ -671,6 +689,44 @@ export class ProviderRegistry {
   }
 
   /**
+   * The program the user says a tool is, when Aivenue does not find it where it looks; none goes back to looking. Run once
+   * with --version before it is kept, so a wrong file is refused here and not in the middle of a workflow.
+   */
+  async setProgram(id: string, file?: string): Promise<void> {
+    const spec = this.get(id);
+    if (!spec) throw new Error(unknownProvider(id));
+    // Windows' "Copy as path" puts quotes around it.
+    let program = file?.trim().replace(/^(["'])(.*)\1$/, '$2') || undefined;
+    if (program) {
+      program = expandHome(program);
+      if (!path.isAbsolute(program)) throw new Error(L('請填程式的完整路徑', 'Enter the full path of the program'));
+      program = path.normalize(program);
+      // npm puts three files of one name side by side (a dialog may show no extensions); Windows can only start the .cmd.
+      const shim = `${program.replace(/\.ps1$/i, '')}.cmd`;
+      if (process.platform === 'win32' && !/\.(exe|cmd|bat|com|[cm]?js)$/i.test(program) && isFile(shim)) program = shim;
+      if (!isFile(program)) throw new Error(L(`找不到這個檔案：${program}`, `No such file: ${program}`));
+      const answer = await askVersion(program);
+      if (!answer.ok) {
+        const name = path.basename(program);
+        throw new Error(
+          L(`沒有儲存：執行 ${name} --version 沒有得到版本號，可能選錯檔案了。`, `Not saved: ${name} --version gave no version number, so this may be the wrong file. `) +
+            (answer.said ? L(`它的回應：${answer.said}`, `It said: ${answer.said}`) : ''),
+        );
+      }
+      this.versions.set(program, { at: Date.now(), version: answer.version });
+    }
+    const tool = toolOf(spec);
+    this.stored.settings[tool] = { ...(this.stored.settings[tool] ?? { authMode: this.authMode(tool) }), program };
+    this.save();
+    // Another program may be signed in elsewhere and offer other models.
+    for (const s of this.specs()) {
+      if (toolOf(s) !== tool) continue;
+      this.forgetModels(s.id);
+      void this.checkAuth(s.id).catch(() => undefined);
+    }
+  }
+
+  /**
    * The most of one quota window (quotaWindowKey) the user lets Aivenue use, in percent; none removes the cap. A
    * workflow stops and asks once the account's window is used this far.
    */
@@ -707,6 +763,8 @@ export class ProviderRegistry {
         customized: !!builtin && this.stored.providers.some((p) => p.id === spec.id),
         installed: !!resolved,
         resolvedPath: resolved?.display,
+        programMissing: (!!spec.program && !isFile(spec.program)) || undefined,
+        searched: resolved ? undefined : searchedPlaces(spec),
         installCommand: installCommand(spec),
         // Only when the CLI found is the one that command installed (not, say, the CLI inside OpenCode Desktop).
         uninstallCommand: resolved && specCommand(spec) === spec.command ? installedBy(uninstallCommand(spec), resolved.display) : undefined,
@@ -728,8 +786,9 @@ export class ProviderRegistry {
   upsert(spec: ProviderSpec): void {
     const err = validateSpec(spec);
     if (err) throw new Error(err);
-    // Account fields are derived from the stored accounts, never taken from a saved spec.
+    // Account fields are derived from the stored accounts, and the chosen program from the settings: never from a saved spec.
     spec = { ...spec };
+    delete spec.program;
     delete spec.accountOf;
     delete spec.accountHome;
     delete spec.accountName;
@@ -985,10 +1044,19 @@ export class ProviderRegistry {
   }
 }
 
+/**
+ * What a program answers to `--version`: the version in it ("2.0.31"), its first line, and whether it is an answer like
+ * a version at all. (A script that crashes under Node prints Node's own version, so it must also have ended well.)
+ */
+async function askVersion(command: string): Promise<{ version?: string; said: string; ok: boolean }> {
+  const r = await capture(command, ['--version'], { timeoutMs: 20000 }).catch((e) => ({ code: null, stdout: '', stderr: '', error: (e as Error).message }));
+  const out = `${r.stdout} ${r.stderr}`;
+  return { version: /(\d+\.\d+\.\d+)/.exec(out)?.[1], said: (r.error ?? out).trim().split(/\r?\n/)[0].slice(0, 200), ok: r.code === 0 && /\d\.\d/.test(out) };
+}
+
 /** A CLI's version ("2.0.31"), from `--version`. */
-async function cliVersion(command: string): Promise<string | undefined> {
-  const r = await capture(command, ['--version'], { timeoutMs: 20000 }).catch(() => undefined);
-  return /(\d+\.\d+\.\d+)/.exec(`${r?.stdout ?? ''} ${r?.stderr ?? ''}`)?.[1];
+export async function cliVersion(command: string): Promise<string | undefined> {
+  return (await askVersion(command)).version;
 }
 
 /** a < b, comparing "x.y.z". */

@@ -42,6 +42,7 @@ export class ProviderRegistry {
   noteContext() {}
   async runAuth() {}
   forgetModels() {}
+  async setProgram(id, file) { (globalThis.__programs ??= []).push([id, file]); }
 }`;
 /** GitHub status without running git or gh. */
 const FAKE_GITHUB = `
@@ -916,6 +917,30 @@ test('外部效果的操作：「已開始」寫不進操作紀錄時不執行�
   } finally {
     nfs.renameSync = realRename;
     await h.hub.close();
+  }
+});
+
+test('指定 CLI 的程式：選檔視窗開在發出操作的那個視窗，關掉不選就什麼都不變；瀏覽器用填的路徑；兩者都沒有是改回自動尋找', async () => {
+  const dir = tmp('program');
+  const { hub, ep } = await sharedHub(dir);
+  globalThis.__programs = [];
+  try {
+    const picks = [['C:\\tools\\codex.exe'], undefined];
+    const other = await windowOf(ep, 'win-b', path.join(dir, 'projB'));
+    const ch = await openChannel(ep, 'win-a', { pickFiles: () => picks.shift() });
+    const v = new View(ep, 'win-a');
+    await v.call('providers.setProgram', { id: 'codex', pick: true });
+    await v.call('providers.setProgram', { id: 'codex', pick: true });
+    await v.call('providers.setProgram', { id: 'codex', path: '/opt/codex' });
+    await v.call('providers.setProgram', { id: 'codex' });
+    assert.deepEqual(globalThis.__programs, [['codex', 'C:\\tools\\codex.exe'], ['codex', '/opt/codex'], ['codex', undefined]]);
+    assert.equal(picks.length, 0, 'asked twice');
+    assert.deepEqual(other.asked, [], 'not in the other window');
+    v.close();
+    ch.close();
+    other.ch.close();
+  } finally {
+    await hub.close();
   }
 });
 

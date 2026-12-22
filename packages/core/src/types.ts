@@ -185,6 +185,8 @@ export interface ProviderSpec {
   accountOf?: string;
   accountName?: string;
   accountHome?: string;
+  /** From the user's settings, never kept in a saved spec: the program they said this CLI is, tried before every other place. */
+  program?: string;
 }
 
 /** full = whole-computer access: like auto, and the CLIs that keep a folder sandbox (Codex) or a workspace limit (Qwen) drop it. */
@@ -552,6 +554,10 @@ export interface ProviderInfo {
   customized: boolean;
   installed: boolean;
   resolvedPath?: string;
+  /** The program the user chose (spec.program) is not there any more, so another place was used, or none. */
+  programMissing?: boolean;
+  /** Not installed: where it was looked for. `places` are files, `path` the folders searched for its command. */
+  searched?: { places: string[]; path: string[] };
   /** The install command for the hub's OS. */
   installCommand?: string;
   /** Undoes installCommand (winget / npm / Homebrew), when the CLI found is the one it installed. */

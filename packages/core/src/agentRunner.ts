@@ -6,6 +6,8 @@ import * as readline from 'node:readline';
 import type { AgentEvent, ArgGroup, ModeKey, PermissionLevel, ProviderSpec } from './types';
 import { capture, cliEnv, killTree, resolveCommand, spawnResolved, specCommand, takesEffort } from './proc';
 import { createParser, type EventDraft } from './providers/parsers';
+import { cliVersion } from './providers/registry';
+import { maskText } from './bundle';
 import { L } from './i18n';
 import type { ResolvedMcpServer } from './capabilities';
 import type { CliPool, PooledCli } from './cliPool';
@@ -109,6 +111,8 @@ export interface RunAgentResult {
   keptAlive?: boolean;
   /** The model answered this turn (a message, thought, tool call or result): its conversation holds the prompt. */
   answered?: boolean;
+  /** The CLI printed something and not one line of it was understood: what to say when the turn brought no result either. */
+  unreadable?: string;
 }
 
 export function renderGroups(groups: ArgGroup[] | undefined, tokens: Record<string, string | undefined>): string[] {
@@ -230,7 +234,7 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
     return e.seq;
   };
   if (!resolved) {
-    const error = L(`找不到 ${spec.name} 的執行檔「${spec.command}」，請先在「供應商」頁面安裝`, `Cannot find the ${spec.name} executable "${spec.command}". Install it on the Providers page first.`);
+    const error = L(`找不到 ${spec.name} 的執行檔「${spec.command}」，請到設定的「供應商與帳號」安裝，或指定它的程式`, `Cannot find the ${spec.name} executable "${spec.command}". Install it under Providers & accounts in Settings, or choose its program there.`);
     emit({ kind: 'error', text: error });
     return { lastSeq: seq, exitCode: null, finalText: '', error, resumed: false };
   }
@@ -401,8 +405,11 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
   });
 
   let turnEnded: (() => void) | undefined;
+  let understood = false;
   const parser = createParser(spec.output, {
     emit: (d) => {
+      // (OpenCode's session id comes with every line, whatever the line says: that alone is not a line understood.)
+      if (d.kind !== 'stderr' && !(d.kind === 'session' && spec.output === 'opencode-json')) understood = true;
       const s = emit(d);
       // In keep-alive mode the process does not exit after a turn: its result event ends the turn.
       if (d.kind === 'result' || d.kind === 'error') turnEnded?.();
@@ -416,6 +423,30 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
       o.onEvent(e, true);
     },
   }, o.cwd);
+  /** The first lines, as long as not one was understood. */
+  const first: string[] = [];
+  const readLine = (l: string) => {
+    try {
+      parser.line(l);
+    } catch (err) {
+      emit({ kind: 'stderr', text: `[parser] ${(err as Error).message}: ${l.slice(0, 200)}` });
+    }
+    if (!understood && l.trim() && first.length < 3) first.push(l.trim());
+  };
+  /** Unknown lines alone are no error: this is only said when the turn also brought no result (RunAgentResult.unreadable). */
+  const unreadable = async (): Promise<string | undefined> => {
+    if (understood || !first.length || o.signal.aborted) return undefined;
+    // Asked now: a CLI that updated itself since the last check is just what changes its output.
+    const version = await cliVersion(specCommand(spec));
+    // Hidden before it is cut short: half a key would no longer look like one.
+    const secrets = [...Object.values({ ...o.auth?.env, ...o.bridge?.env }), ...servers.flatMap((s) => [...s.secretEnv.map((k) => s.env[k]), ...s.secretHeaders.map((h) => s.headers[h])])].filter((v) => v?.length >= 8);
+    const head = first.map((l) => {
+      const s = maskText(secrets.reduce((t, v) => t.split(v).join('[masked]'), l)).text;
+      return s.length > 160 ? `${s.slice(0, 160)}…` : s;
+    });
+    const name = version ? `${spec.name} ${version}` : spec.name;
+    return L(`這一版 CLI 的輸出格式可能變了（${name}），Aivenue 看不懂它印出的內容。開頭幾行：${head.join(' / ')}`, `This CLI version's output format may have changed (${name}): Aivenue could not read what it printed. Its first lines: ${head.join(' / ')}`);
+  };
 
   if (persistent) {
     if (pooled && mcpFile) fs.rm(mcpFile, { force: true }, () => undefined);
@@ -451,13 +482,7 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
       entry.child.stdin?.on('error', () => undefined);
     }
     let stderrTail = '';
-    entry.onLine = (l) => {
-      try {
-        parser.line(l);
-      } catch (err) {
-        emit({ kind: 'stderr', text: `[parser] ${(err as Error).message}: ${l.slice(0, 200)}` });
-      }
-    };
+    entry.onLine = readLine;
     entry.onStderr = (l) => {
       if (!l.trim()) return;
       stderrTail = (stderrTail + '\n' + l).slice(-4000);
@@ -492,7 +517,7 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
       killTree(entry.child);
       entry.cleanup();
     }
-    return { lastSeq: seq, exitCode: outcome.exited ? outcome.code : null, sessionId, resumed: canResume, finalText: parser.finalText(), error, keptAlive: alive, answered };
+    return { lastSeq: seq, exitCode: outcome.exited ? outcome.code : null, sessionId, resumed: canResume, finalText: parser.finalText(), error, keptAlive: alive, answered, unreadable: await unreadable() };
   }
 
   const child = spawnResolved(resolved, args, { cwd: o.cwd, env: cliEnv(o.cwd, extraEnv, o.auth?.unset), stdio: ['pipe', 'pipe', 'pipe'] });
@@ -501,13 +526,7 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
 
   let stderrTail = '';
   const rlOut = readline.createInterface({ input: child.stdout! });
-  rlOut.on('line', (l) => {
-    try {
-      parser.line(l);
-    } catch (err) {
-      emit({ kind: 'stderr', text: `[parser] ${(err as Error).message}: ${l.slice(0, 200)}` });
-    }
-  });
+  rlOut.on('line', readLine);
   const rlErr = readline.createInterface({ input: child.stderr! });
   rlErr.on('line', (l) => {
     if (!l.trim()) return;
@@ -541,5 +560,5 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
   if (o.signal.aborted) error = L('已停止', 'Stopped');
   else if (exitCode !== 0 && !error) error = `${L('結束代碼', 'Exit code')} ${exitCode}${stderrTail ? `: ${stderrTail.trim().split('\n').slice(-3).join(' / ')}` : ''}`;
   const presetSession = canResume ? o.resumeSessionId : JSON.stringify(spec.run.fresh ?? []).includes('{newSessionId}') ? tokens.newSessionId : undefined;
-  return { lastSeq: seq, exitCode, sessionId: parser.sessionId ?? presetSession, resumed: canResume, finalText: parser.finalText(), error, answered };
+  return { lastSeq: seq, exitCode, sessionId: parser.sessionId ?? presetSession, resumed: canResume, finalText: parser.finalText(), error, answered, unreadable: await unreadable() };
 }

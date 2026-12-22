@@ -358,6 +358,9 @@ export function sessionGone(error: string | undefined): boolean {
     new RegExp(`\\b(unknown|invalid|expired) ${what}( id)?\\b`).test(t)
   );
 }
+/** Why a turn brought nothing: its error, and that not one line of its output could be read (agentRunner.ts), if so. */
+const whyNothing = (res: RunAgentResult): string | undefined => [res.error, res.unreadable].filter(Boolean).join(L('。', '. ')) || undefined;
+
 /** Characters of a sub-agent's result per wait_subagent page (the first page is what a call without a page returns). */
 const SUBAGENT_RESULT_PAGE = 20000;
 
@@ -2428,7 +2431,7 @@ export class Orchestrator {
         const result: TestResult = {
           ok: !res.error && ok,
           finalText: res.finalText,
-          error: res.error ?? (ok ? undefined : L('回覆內容不符合預期', 'Unexpected reply')),
+          error: whyNothing(res) ?? (ok ? undefined : L('回覆內容不符合預期', 'Unexpected reply')),
           mcpCalled,
           durationMs: now() - started,
         };
@@ -3550,9 +3553,9 @@ export class Orchestrator {
     }
     if (sub) info.failure = undefined;
     // The CLI exited cleanly without the result its role must hand in: the process ended, the task did not.
-    if (!sub && !res.error && !this.aborted(run)) {
-      info.endedWithoutResult = true;
-      res = { ...res, error: L('程序已結束，但沒有交出結果（這不是成功）', 'The process ended without handing in a result (this is not a success)') };
+    if (!sub && !this.aborted(run)) {
+      if (!res.error) info.endedWithoutResult = true;
+      res = { ...res, error: whyNothing(res) ?? L('程序已結束，但沒有交出結果（這不是成功）', 'The process ended without handing in a result (this is not a success)') };
     }
     info.status = this.aborted(run) || this.stoppedByUser.has(info.id) || this.redispatch.has(info.id) ? 'cancelled' : res.error && !sub ? 'failed' : 'completed';
     info.error = res.error;
@@ -4024,12 +4027,12 @@ export class Orchestrator {
         // A failed turn counts as failed when it left nothing, or when it was the one handing over the results of jobs it
         // waits for (they are still not delivered): its text is kept to read, but the parent must be able to retry it.
         const undelivered = !!res.error && this.waitedJobs(run, child).length > 0;
-        child.status = this.aborted(run) || this.agentAborts.get(child.id)?.signal.aborted || this.stoppedByUser.has(child.id) ? 'cancelled' : res.error && (!res.finalText || undelivered) ? 'failed' : 'completed';
-        child.error = res.error;
-        if (child.status === 'failed') {
+        child.status = this.aborted(run) || this.agentAborts.get(child.id)?.signal.aborted || this.stoppedByUser.has(child.id) ? 'cancelled' : (res.error || res.unreadable) && (!res.finalText || undelivered) ? 'failed' : 'completed';
+        child.error = whyNothing(res);
+        if (child.status === 'failed' && res.error) {
           const kind = classifyFailure(res.error);
-          child.failure = { kind, message: (res.error ?? '').slice(0, 500), action: recoveryFor(kind, 1, L).action };
-        }
+          child.failure = { kind, message: child.error!.slice(0, 500), action: recoveryFor(kind, 1, L).action };
+        } else if (child.status === 'failed') child.endedWithoutResult = true;
       })
       .catch((e) => {
         child.status = this.aborted(run) ? 'cancelled' : 'failed';
@@ -4310,7 +4313,7 @@ export class Orchestrator {
         // Stopped with the agent that asked (it went on without the answer and handed in): nothing failed.
         const gone = this.aborted(run) || this.stoppedByUser.has(child.id) || !['running', 'queued', 'paused'].includes(info.status);
         child.status = !res.error && text ? 'completed' : gone ? 'cancelled' : 'failed';
-        child.error = res.error;
+        child.error = whyNothing(res);
         if (child.status === 'completed') this.post(run, { from: child.id, to: info.id, kind: 'note', replyTo: q.id, text: text.length > MESSAGE_CHARS ? `${text.slice(0, MESSAGE_CHARS)}… (cut; all of it: read_context {agent_id: "${child.id}"})` : text });
       })
       .catch((e) => {
@@ -4496,11 +4499,11 @@ export class Orchestrator {
     // Any error fails it, text or not: a CLI out of quota answers with the error as its text ("You've hit your limit"),
     // which would otherwise become the summary and replace the conversation it was meant to condense.
     info.status = res.error || !res.finalText.trim() ? 'failed' : 'completed';
-    info.error = res.error;
+    info.error = whyNothing(res);
     info.endedAt = now();
     info.activity = undefined;
     this.touch(run);
-    if (res.error || !res.finalText.trim()) throw new CompactorError(res.error ?? L('壓縮者沒有回覆內容', 'The compactor returned nothing'), who);
+    if (res.error || !res.finalText.trim()) throw new CompactorError(whyNothing(res) ?? L('壓縮者沒有回覆內容', 'The compactor returned nothing'), who);
     return res.finalText.trim();
   }
 
@@ -5327,8 +5330,8 @@ export class Orchestrator {
     const prompt = P.advisorPrompt(run.config, agentLabel(asker), question, context, overview(run, (aid) => this.events(run.id, aid)), recent, this.subBlock(run, child.depth), factRoundsOf(cfg));
     const done = this.invokePausable(run, child, prompt, 'readonly')
       .then((res) => {
-        child.status = this.aborted(run) ? 'cancelled' : res.error && !res.finalText ? 'failed' : 'completed';
-        child.error = res.error;
+        child.status = this.aborted(run) ? 'cancelled' : (res.error || res.unreadable) && !res.finalText ? 'failed' : 'completed';
+        child.error = whyNothing(res);
         const advice = res.finalText.trim();
         // Later agents see the advice too.
         if (advice) (run.notes ??= []).push({ id: randomUUID().slice(0, 8), agentId: child.id, text: `${L(`給 ${this.label(asker)} 的顧問建議：`, `Advisor to ${this.label(asker)}: `)}${advice.slice(0, 1500)}`, ts: now() });
