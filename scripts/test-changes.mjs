@@ -323,13 +323,13 @@ test('全部還原：每個檔案回到工作流開始時的樣子，一個位�
   git(cwd, '-c', 'core.autocrlf=true', 'add', '-A');
   git(cwd, '-c', 'core.autocrlf=true', 'commit', '-q', '-m', 'second');
   write(cwd, { 'x.txt': 'x\nmine\n', 'mixed.txt': 'a\r\nb\nc', 'draft.bin': Buffer.from([0, 1, 255, 13, 10]) });
-  fs.mkdirSync(path.join(cwd, 'empty'));
+  for (const d of ['empty', 'mine/still empty']) fs.mkdirSync(path.join(cwd, d), { recursive: true });
   const start = state(cwd);
   const w = await workflow(cwd, changes, () => {
     write(cwd, { 'x.txt': 'x\nmine\nagent\n', 'crlf.txt': 'one\nTWO\n', 'mixed.txt': 'a\nb\nc\n', 'draft.bin': 'text', 'logo.png': 'not a picture', '名稱 [1].md': '# 二\n', 'new/sub/a.js': '1', 'new/b.js': '2', 'empty/c.js': '3' });
     for (const f of ['gone/deep/crlf.txt', 'run.sh']) fs.rmSync(path.join(cwd, f));
-    fs.rmdirSync(path.join(cwd, 'gone/deep'));
-    fs.rmdirSync(path.join(cwd, 'gone'));
+    for (const d of ['gone/deep', 'gone', 'mine/still empty', 'mine']) fs.rmdirSync(path.join(cwd, d));
+    fs.mkdirSync(path.join(cwd, 'made/for nothing'), { recursive: true });
   });
   const after = state(cwd);
   assert.ok(w.rows.every((r) => r.restore === 'can'), JSON.stringify(w.rows));

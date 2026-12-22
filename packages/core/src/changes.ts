@@ -197,17 +197,19 @@ export interface Change {
   same?: boolean;
   done?: boolean;
 }
-/** `dirs`: folders that were not there at the start. */
+/** `dirs`: folders that were not there at the start; `lost`: empty ones that were, and are gone. */
 interface End {
   cwd: string;
   changes: Change[];
   dirs: string[];
+  lost: string[];
 }
-/** The last 還原: each file as it was before it, and as it left it; `dirs`: the folders it made. In undo.json. */
+/** The last 還原: each file as it was before it, and as it left it; the folders it made (`dirs`) and removed (`lost`). In undo.json. */
 interface Undo {
   cwd: string;
   files: { path: string; was: State; now: State }[];
   dirs: string[];
+  lost: string[];
 }
 
 const whyText = (w: Why): string =>
@@ -493,8 +495,8 @@ export function recordEnd(dir: string, cwd: string, base: Snapshot, now: Snapsho
     }
     for (const f of base.files.keys()) if (!now.files.has(f)) changed.push({ path: slashed(f), status: 'deleted' });
     const changes = await before(dir, cwd, start, base, changed);
-    const folders = rows.filter((r) => r.count);
-    const single = changed.filter((c) => !folders.some((r) => inRow(r, c)));
+    const grouped = rows.filter((r) => r.count);
+    const single = changed.filter((c) => !grouped.some((r) => inRow(r, c)));
     const { kept, left } = await keepFiles(dir, cwd, single.map((c) => c.path), { bytes: MAX_KEPT, files: MAX_FILES });
     for (const c of changes) {
       const at = now.files.get(c.path.split('/').join(path.sep));
@@ -505,9 +507,13 @@ export function recordEnd(dir: string, cwd: string, base: Snapshot, now: Snapsho
       if (c.from !== undefined && c.to !== undefined && (await same(dir, c.from, c.to))) c.same = true;
     });
     // The folders there were at the start: those of its files, and the empty ones.
-    const were = new Set([...[...base.files.keys()].flatMap((f) => above(slashed(f))), ...(base.empty ?? []).flatMap((d) => [slashed(d), ...above(slashed(d))])]);
-    const dirs = [...new Set(changed.filter((c) => c.status === 'added').flatMap((c) => above(c.path)))].filter((d) => !were.has(d));
-    await writeJson(dir, 'end.json', { cwd, changes, dirs });
+    const folders = (s: Snapshot) => new Set([...[...s.files.keys()].flatMap((f) => above(slashed(f))), ...(s.empty ?? []).flatMap((d) => [...above(slashed(d)), slashed(d)])]);
+    const [were, are] = [folders(base), folders(now)];
+    // (A listing that is not whole does not tell which folders are new.)
+    const whole = !base.truncated && !base.unreadable && !!base.empty;
+    const dirs = whole ? [...are].filter((d) => !were.has(d)) : [];
+    const lost = (base.empty ?? []).map(slashed).filter((d) => !are.has(d));
+    await writeJson(dir, 'end.json', { cwd, changes, dirs, lost });
     markRows(rows, changes);
     if (!o.goesOn) await forget();
     else {
@@ -676,21 +682,22 @@ async function put(dir: string, cwd: string, p: string, to: State, made: Set<str
 
 /**
  * Puts paths into these states: what is to go goes first (a file may stand where a folder was, or the other way round),
- * with those folders of `fresh` it leaves empty. Returns the folders made, and the paths it could not do.
+ * then the folders of `dirs` that are empty now; `lost` folders are made again. Returns the folders made and removed,
+ * and the paths it could not do.
  */
-async function bring(dir: string, cwd: string, items: { path: string; to: State }[], fresh: string[]): Promise<{ made: string[]; failed: RestoreResult['cannot'] }> {
+async function bring(dir: string, cwd: string, items: { path: string; to: State }[], dirs: string[], lost: string[]): Promise<{ made: string[]; gone: string[]; failed: RestoreResult['cannot'] }> {
   const failed: RestoreResult['cannot'] = [];
   const made = new Set<string>();
   const one = (x: { path: string; to: State }) => put(dir, cwd, x.path, x.to, made).catch((e) => void failed.push({ path: x.path, why: (e as Error).message }));
-  const gone = items.filter((x) => !x.to);
-  await each(gone, one);
-  const left = new Set(gone.flatMap((x) => above(x.path)));
-  for (const d of fresh.filter((x) => left.has(x)).sort((a, b) => b.length - a.length)) {
+  await each(items.filter((x) => !x.to), one);
+  const gone: string[] = [];
+  for (const d of [...dirs].sort((a, b) => b.length - a.length)) {
     // (Only an empty folder goes; Windows would take a link to one for it.)
-    if ((await fsp.lstat(path.join(cwd, d)).catch(() => undefined))?.isDirectory()) await reach(cwd, d).then(() => fsp.rmdir(path.join(cwd, d))).catch(() => undefined);
+    if ((await fsp.lstat(path.join(cwd, d)).catch(() => undefined))?.isDirectory()) await reach(cwd, d).then(() => fsp.rmdir(path.join(cwd, d))).then(() => gone.push(d), () => undefined);
   }
   await each(items.filter((x) => x.to), one);
-  return { made: [...made], failed };
+  for (const d of lost) await reach(cwd, `${d}/x`, made).catch(() => undefined);
+  return { made: [...made], gone, failed };
 }
 
 /** What 還原 would do for a row, or for the whole list. `back`: files somebody had already put back. */
@@ -754,13 +761,15 @@ export function restore(dir: string, cwd: string, rows: OutputFile[], o: { row?:
       markRows(rows, end.changes);
       return { files: 0, cannot };
     }
-    const undo: Undo = { cwd, files: items.map((c) => ({ path: c.path, was: kept[c.path], now: c.from! })), dirs: [] };
+    const undo: Undo = { cwd, files: items.map((c) => ({ path: c.path, was: kept[c.path], now: c.from! })), dirs: [], lost: [] };
     await writeJson(dir, 'undo.json', undo);
     o.ready(items.length);
-    const { made, failed } = await bring(dir, cwd, items.map((c) => ({ path: c.path, to: c.from! })), end.dirs);
+    // One row takes only the folders of its own files with it.
+    const own = o.row && new Set(items.flatMap((c) => above(c.path)));
+    const { made, gone, failed } = await bring(dir, cwd, items.map((c) => ({ path: c.path, to: c.from! })), own ? end.dirs.filter((d) => own.has(d)) : end.dirs, own ? [] : end.lost);
     const not = new Set(failed.map((f) => f.path));
     for (const c of items) if (!not.has(c.path)) c.done = true;
-    await writeJson(dir, 'undo.json', { ...undo, files: undo.files.filter((f) => !not.has(f.path)), dirs: made });
+    await writeJson(dir, 'undo.json', { ...undo, files: undo.files.filter((f) => !not.has(f.path)), dirs: made, lost: gone });
     await writeJson(dir, 'end.json', end);
     markRows(rows, end.changes);
     await trim(dir);
@@ -786,7 +795,7 @@ export function undoRestore(dir: string, cwd: string, rows: OutputFile[]): Promi
       else if (await holds(dir, abs, f.now)) items.push({ path: f.path, to: f.was });
       else cannot.push({ path: f.path, why: L('還原後又改過，所以沒有動', 'It was changed again since, so it was left alone') });
     });
-    const { failed } = await bring(dir, cwd, items, undo.dirs);
+    const { failed } = await bring(dir, cwd, items, undo.dirs, undo.lost);
     const not = new Set(failed.map((f) => f.path));
     for (const x of items) if (!not.has(x.path)) back.add(x.path);
     for (const c of end.changes) if (back.has(c.path)) c.done = false;
@@ -816,7 +825,7 @@ export async function aroundApply(dir: string, cwd: string, files: string[]): Pr
         const c: Change = { path: p, from: was.kept[p], to: is.kept[p], why: was.left[p] ?? is.left[p], status: was.kept[p] === null ? 'added' : is.kept[p] === null ? 'deleted' : 'modified' };
         if (c.from === undefined || c.to === undefined || !(await same(dir, c.from, c.to))) changes.push(c);
       }
-      await writeJson(dir, 'end.json', { cwd, changes, dirs });
+      await writeJson(dir, 'end.json', { cwd, changes, dirs, lost: [] });
       await Promise.all(['start.json', 'start.index', 'undo.json'].map((f) => fsp.rm(path.join(dir, f), { force: true })));
       markRows(rows, changes);
       await trim(dir);
