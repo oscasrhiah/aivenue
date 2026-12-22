@@ -1747,9 +1747,10 @@ export interface WorkflowRun {
   outputsPartial?: boolean;
   /**
    * What it changed is kept line by line (changes.ts), or `why` not. None for a workflow from before this was kept.
-   * `undo`: how many files the last 還原 changed, while 取消還原 can still put them back.
+   * `undo`: how many files 還原 changed, while 取消還原 can still put them back. `cutAt`: it was cut off then, and what it had
+   * changed by that time is on record.
    */
-  changes?: { why?: string; undo?: number };
+  changes?: { why?: string; undo?: number; cutAt?: number };
   /** Shared notes board (`post_note`), visible to every later agent and in the conversation. */
   notes?: SharedNote[];
   /** The compacted shared memory: what notes and agent results up to `upto` were condensed into. */
@@ -1798,7 +1799,7 @@ export interface WorkflowRun {
   /** Actions waiting for the user's approval, also those no agent waits for any more (`abandoned`). */
   approvals?: ApprovalRequest[];
   /** Worktree isolation: where the agents work and what happened to the result. */
-  worktree?: { path: string; branch: string; baseCommit: string; repo: string; filters?: string; origCwd: string; cwd: string; state: 'active' | 'applied' | 'discarded' | 'kept'; note?: string };
+  worktree?: { path: string; branch: string; baseCommit: string; repo: string; filters?: string; origCwd: string; cwd: string; state: 'active' | 'applied' | 'discarded' | 'kept'; note?: string; /** When it was applied, kept or discarded. */ at?: number };
   /** `chat` entries are shown as divider lines in the conversation. */
   log: { ts: number; text: string; level: 'info' | 'warn' | 'error'; chat?: boolean }[];
   /**

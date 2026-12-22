@@ -10,7 +10,7 @@ import { test } from './lib/test-shard.mjs';
 
 // What a workflow changed, line by line (packages/core/src/changes.ts), with the real git on throwaway repositories.
 const bundled = await build({
-  stdin: { contents: `export * from './packages/core/src/changes'; export { applyWorktree, createWorktree, gitStamp, keepWorktree, noFilters } from './packages/core/src/worktree'; export { diffSnapshots, snapshot } from './packages/core/src/outputs'; export { diffRows } from './packages/ui/src/diffRows';`, resolveDir: process.cwd() },
+  stdin: { contents: `export * from './packages/core/src/changes'; export { applyWorktree } from './packages/core/src/applyCopy'; export { createWorktree, gitStamp, keepWorktree, noFilters } from './packages/core/src/worktree'; export { diffSnapshots, snapshot } from './packages/core/src/outputs'; export { diffRows } from './packages/ui/src/diffRows';`, resolveDir: process.cwd() },
   bundle: true,
   platform: 'node',
   format: 'cjs',
@@ -119,6 +119,183 @@ test('隔離副本的差異：列出新增、修改、刪除、改名與各幾�
   await C.applyWorktree(wt);
   assert.equal(fs.readFileSync(path.join(cwd, 'grid.js'), 'utf8'), 'a\nb\nc\nd\ne\nf\ng\nh\ni\n');
   assert.ok(!fs.existsSync(path.join(cwd, 'old.txt')));
+});
+
+/** The files of a project (its .git left out), and what git says of them. */
+const looks = (cwd) => [state(cwd), git(cwd, 'status', '--porcelain'), git(cwd, 'diff', '--cached', '--stat')];
+const copyOf = async (p) => C.createWorktree(p.cwd, path.join(p.dir, 'home'), 'r1');
+const filesIn = (cwd) => Object.fromEntries(Object.entries(state(cwd)).filter(([, text]) => text !== '(folder)'));
+
+test('套用要全部成功才算數：有一個檔案換不了（正被別的程式開著），專案完全不變，自己還沒 commit 的改動和沒加進 git 的檔案都在，並說是哪一個；之後再按一次就成功，暫存區始終不動', async () => {
+  const p = project({ 'app.js': 'one\n', 'report.csv': 'r1\n', 'src/z.js': 'z1\nz2\nz3\nz4\n', 'old.txt': 'gone soon\n' });
+  const { cwd } = p;
+  write(cwd, { 'src/z.js': 'mine\nz1\nz2\nz3\nz4\n', 'todo.md': 'my list\n', 'staged.txt': 'staged\n' });
+  git(cwd, 'add', 'staged.txt');
+  const wt = await copyOf(p);
+  write(wt.path, { 'app.js': 'one\nagent\n', 'report.csv': 'r1\nagent\n', 'src/z.js': 'mine\nz1\nz2\nz3\nz4\nagent\n', 'todo.md': 'my list\nagent\n', 'new/deep/x.txt': 'x\n' });
+  fs.rmSync(path.join(wt.path, 'old.txt'));
+  const before = looks(cwd);
+  const real = fs.promises.rename;
+  fs.promises.rename = (from, to) => (String(to).endsWith('report.csv') && !fs.readFileSync(from, 'utf8').startsWith('r1\n\0') && fs.readFileSync(from, 'utf8').includes('agent') ? Promise.reject(Object.assign(new Error('EBUSY'), { code: 'EBUSY' })) : real(from, to));
+  try {
+    await assert.rejects(C.applyWorktree(wt), /report\.csv 正被別的程式開著.*都和原來一樣/);
+  } finally {
+    fs.promises.rename = real;
+  }
+  assert.deepEqual(looks(cwd), before);
+  assert.match(await C.applyWorktree(wt), /已套用到你的專案/);
+  assert.deepEqual(filesIn(cwd), { 'app.js': 'one\nagent\n', 'new/deep/x.txt': 'x\n', 'report.csv': 'r1\nagent\n', 'src/z.js': 'mine\nz1\nz2\nz3\nz4\nagent\n', 'staged.txt': 'staged\n', 'todo.md': 'my list\nagent\n' });
+  assert.equal(git(cwd, 'diff', '--cached', '--name-only'), 'staged.txt\n');
+  assert.equal(fs.existsSync(wt.path), false);
+  fs.rmSync(p.dir, { recursive: true, force: true });
+});
+
+test('副本等著的時候你也改了同一個檔案：不同地方就合在一起，暫存區不動；同一行就完全不套用，說出是哪些檔案', async () => {
+  const lines = ['1', '2', '3', '4', '5', '6', '7', '8', ''];
+  const p = project({ 'a.txt': lines.join('\n'), 'b.txt': lines.join('\n'), 'gone.txt': 'g\n' });
+  const { cwd } = p;
+  const wt = await copyOf(p);
+  const change = (dir, f, at, text) => write(dir, { [f]: fs.readFileSync(path.join(dir, f), 'utf8').split('\n').map((l, i) => (i === at ? text : l)).join('\n') });
+  change(wt.path, 'a.txt', 6, 'agent');
+  change(wt.path, 'b.txt', 0, 'agent');
+  fs.rmSync(path.join(wt.path, 'gone.txt'));
+  change(cwd, 'a.txt', 1, 'mine');
+  change(cwd, 'b.txt', 0, 'mine');
+  write(cwd, { 'gone.txt': 'g\nmine\n' });
+  const before = looks(cwd);
+  await assert.rejects(C.applyWorktree(wt), /你也改了同樣的地方.*b\.txt、gone\.txt/);
+  assert.deepEqual(looks(cwd), before);
+  write(cwd, { 'b.txt': lines.join('\n'), 'gone.txt': 'g\n' });
+  await C.applyWorktree(wt);
+  assert.equal(fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), '1\nmine\n3\n4\n5\n6\nagent\n8\n');
+  assert.deepEqual([fs.readFileSync(path.join(cwd, 'b.txt'), 'utf8').split('\n')[0], fs.existsSync(path.join(cwd, 'gone.txt')), git(cwd, 'diff', '--cached', '--name-only')], ['agent', false, '']);
+  fs.rmSync(p.dir, { recursive: true, force: true });
+});
+
+test('git 沒有收進去的成果不會跟著副本消失：被 .gitignore 排除的、agent 自己建立的 git 專案裡的，套用時一起帶過來，看差異也列出來；專案已有同名的不蓋掉，另外放著；保留成分支時也另外放著', async () => {
+  for (const action of ['applyWorktree', 'keepWorktree']) {
+    const p = project({ '.gitignore': '*.db\n.env\nresults/\n', 'train.py': 'one\n' });
+    const { cwd } = p;
+    write(cwd, { '.env': 'KEY=mine\n' });
+    const wt = await copyOf(p);
+    write(wt.path, { 'train.py': 'two\n', 'app.db': 'rows', 'results/model.bin': 'three hours', '.env': 'KEY=agent\n', 'web/package.json': '{}\n', 'web/src/index.js': 'x\n' });
+    git(path.join(wt.path, 'web'), 'init', '-q');
+    git(path.join(wt.path, 'web'), 'add', '-A');
+    git(path.join(wt.path, 'web'), 'commit', '-q', '-m', 'by a generator');
+    write(wt.path, { 'web/src/more.js': 'not committed\n' });
+    assert.deepEqual((await C.copyChanges(wt, p.changes)).map((f) => f.path), ['app.db', 'results/model.bin', 'train.py', 'web/package.json', 'web/src/index.js', 'web/src/more.js']);
+    assert.match((await C.copyFileChange(wt, p.changes, { path: 'app.db' })).note, /套用時會一起帶過去/);
+    const left = path.join(p.dir, 'left');
+    const note = await C[action](wt, undefined, left);
+    const web = { 'web/package.json': '{}\n', 'web/src/index.js': 'x\n', 'web/src/more.js': 'not committed\n' };
+    assert.equal(fs.existsSync(wt.path), false);
+    if (action === 'applyWorktree') {
+      assert.deepEqual(filesIn(cwd), { '.env': 'KEY=mine\n', '.gitignore': '*.db\n.env\nresults/\n', 'app.db': 'rows', 'results/model.bin': 'three hours', 'train.py': 'two\n', ...web });
+      assert.match(note, /看不到的 2 個檔案也帶過來了：app\.db、results\/model\.bin。.*沒有蓋掉：\.env。/);
+      assert.equal(fs.readFileSync(path.join(left, '.env'), 'utf8'), 'KEY=agent\n');
+    } else {
+      assert.deepEqual(git(cwd, 'ls-tree', '-r', '--name-only', 'aivenue/r1').trim().split('\n'), ['.gitignore', 'train.py', ...Object.keys(web)]);
+      assert.match(note, /3 個檔案不在分支裡：\.env、app\.db、results\/model\.bin/);
+      assert.equal(fs.readFileSync(path.join(left, 'results/model.bin'), 'utf8'), 'three hours');
+    }
+    assert.ok(note.includes(left) && fs.existsSync(path.join(left, 'web/.git')), note);
+    fs.rmSync(p.dir, { recursive: true, force: true });
+  }
+});
+
+test('保留成分支：agent 在副本裡換了分支或停在某個 commit，成果照樣在說好的那個分支；原本的分支另有 commit 時兩個都留著並說明', async () => {
+  for (const how of [['checkout', '-q', '-b', 'fix/login'], ['checkout', '-q', '--detach']]) {
+    const p = project({ 'a.txt': 'one\n' });
+    const wt = await copyOf(p);
+    git(wt.path, ...how);
+    write(wt.path, { 'a.txt': 'agent\n' });
+    git(wt.path, 'commit', '-q', '-am', 'by the agent');
+    write(wt.path, { 'more.txt': 'not committed\n' });
+    assert.match(await C.keepWorktree(wt), /已保留在分支 aivenue\/r1，/);
+    assert.deepEqual([git(p.cwd, 'show', 'aivenue/r1:a.txt'), git(p.cwd, 'show', 'aivenue/r1:more.txt')], ['agent\n', 'not committed\n']);
+    fs.rmSync(p.dir, { recursive: true, force: true });
+  }
+  const p = project({ 'a.txt': 'one\n' });
+  const wt = await copyOf(p);
+  write(wt.path, { 'first.txt': '1\n' });
+  git(wt.path, 'add', '-A');
+  git(wt.path, 'commit', '-q', '-m', 'on our branch');
+  git(wt.path, 'checkout', '-q', '-b', 'other', 'HEAD~1');
+  write(wt.path, { 'second.txt': '2\n' });
+  let branch;
+  assert.match(await C.keepWorktree(wt, (_note, b) => (branch = b)), /aivenue\/r1-result.*先前的 commit 在 aivenue\/r1/);
+  assert.deepEqual([branch, git(p.cwd, 'show', 'aivenue/r1:first.txt'), git(p.cwd, 'show', 'aivenue/r1-result:second.txt')], ['aivenue/r1-result', '1\n', '2\n']);
+  fs.rmSync(p.dir, { recursive: true, force: true });
+});
+
+test('專案本身是 git worktree 或子模組時，隔離副本照樣看得到差異、套用得了、保留得了', async () => {
+  const p = project({ 'a.txt': 'one\n' });
+  const linked = path.join(p.dir, 'linked');
+  git(p.cwd, 'worktree', 'add', '-q', '-b', 'side', linked);
+  const parent = path.join(p.dir, 'parent');
+  fs.mkdirSync(parent);
+  git(parent, 'init', '-q');
+  git(parent, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', p.cwd, 'lib');
+  for (const cwd of [linked, path.join(parent, 'lib')]) {
+    for (const action of ['applyWorktree', 'keepWorktree']) {
+      const wt = await C.createWorktree(cwd, path.join(p.dir, 'home'), `r-${path.basename(cwd)}-${action}`);
+      write(wt.path, { 'a.txt': 'agent\n' });
+      assert.deepEqual((await C.copyChanges(wt, p.changes)).map((f) => f.path), ['a.txt']);
+      await C[action](wt);
+      assert.equal(action === 'applyWorktree' ? fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8') : git(cwd, 'show', `${wt.branch}:a.txt`), 'agent\n');
+      git(cwd, 'checkout', '-q', '--', 'a.txt');
+    }
+  }
+  fs.rmSync(p.dir, { recursive: true, force: true });
+});
+
+test('隔離副本拿到的就是你硬碟上現在的檔案：換行和電腦設定不同的、用 git add -N 登記的、合併到一半有衝突的，都一樣；帶回來時換行照 agent 寫的', async () => {
+  const p = project({ 'run.sh': 'one\ntwo\n', 'c.txt': 'c\n' });
+  const { cwd } = p;
+  git(cwd, 'config', 'core.autocrlf', 'true');
+  write(cwd, { 'new.txt': 'my new file\n', 'c.txt': 'C\n' });
+  git(cwd, 'add', '-N', 'new.txt');
+  const wt = await copyOf(p);
+  const { '.git': _link, ...copy } = state(wt.path);
+  assert.deepEqual(copy, state(cwd));
+  write(wt.path, { 'run.sh': 'one\nTWO\n', 'deploy.sh': 'x\ny\n' });
+  await C.applyWorktree(wt);
+  assert.deepEqual([state(cwd)['run.sh'], state(cwd)['deploy.sh'], state(cwd)['new.txt']], ['one\nTWO\n', 'x\ny\n', 'my new file\n']);
+  fs.rmSync(p.dir, { recursive: true, force: true });
+  // A merge with a conflict is open.
+  const q = project({ 'b.txt': 'b\n', 'c.txt': 'c\n' });
+  git(q.cwd, 'checkout', '-q', '-b', 'other');
+  write(q.cwd, { 'b.txt': 'theirs\n' });
+  git(q.cwd, 'commit', '-q', '-am', 'theirs');
+  git(q.cwd, 'checkout', '-q', '-');
+  write(q.cwd, { 'b.txt': 'mine\n' });
+  git(q.cwd, 'commit', '-q', '-am', 'mine');
+  assert.throws(() => git(q.cwd, 'merge', 'other'));
+  write(q.cwd, { 'c.txt': 'C\n' });
+  const { '.git': _l, ...there } = state((await copyOf(q)).path);
+  assert.deepEqual(there, state(q.cwd));
+  fs.rmSync(q.dir, { recursive: true, force: true });
+});
+
+test('檔名只改大小寫、檔案變成資料夾、資料夾變成檔案：套用後和副本一樣，還原後和原本一樣', async () => {
+  const p = project({ 'Readme.md': 'r\n', config: 'mine\n', 'dir/x.txt': 'x\n', 'a.txt': 'a\n' });
+  const { cwd, changes } = p;
+  const start = state(cwd);
+  const wt = await copyOf(p);
+  git(wt.path, 'mv', '-f', 'Readme.md', 'README.md');
+  fs.rmSync(path.join(wt.path, 'config'));
+  fs.rmSync(path.join(wt.path, 'dir'), { recursive: true });
+  write(wt.path, { 'config/default.json': '{}\n', dir: 'a file now\n' });
+  const { '.git': _link, ...want } = state(wt.path);
+  const files = (await C.copyChanges(wt, changes)).flatMap((f) => (f.from ? [f.from, f.path] : [f.path]));
+  const after = await C.aroundApply(changes, cwd, files);
+  await C.applyWorktree(wt);
+  await after([]);
+  assert.deepEqual(state(cwd), want);
+  await restoreAll(changes, cwd, []);
+  const back = Object.fromEntries(Object.entries(state(cwd)).map(([f, text]) => [f.toLowerCase(), text]));
+  assert.deepEqual(back, Object.fromEntries(Object.entries(start).map(([f, text]) => [f.toLowerCase(), text])));
+  fs.rmSync(p.dir, { recursive: true, force: true });
 });
 
 test('隔離副本改了不是 UTF-8 的檔案（例如 Big5），也套用得回專案，一個位元組都不差', async () => {
@@ -458,21 +635,53 @@ test('還原一個檔案：之後又改過的先問，沒問過就什麼都不�
   let ready = 0;
   assert.deepEqual(await restoreAll(changes, cwd, w.rows, { ready: () => ready++ }), { files: 0, later: ['b.txt'], cannot: [] });
   assert.deepEqual([read('b.txt'), ready], ['by hand\n', 0]);
-  assert.deepEqual(await restoreAll(changes, cwd, w.rows, { anyway: ['b.txt'] }), { files: 1, undo: 1, cannot: [] });
+  assert.deepEqual(await restoreAll(changes, cwd, w.rows, { anyway: ['b.txt'] }), { files: 1, undo: 2, cannot: [] });
   assert.equal(read('b.txt'), 'b\n');
   assert.deepEqual(w.rows.map((r) => r.restore), ['done', 'done', 'done']);
-  // One step: the last one is undone, not the one before it.
+  // All that was brought back, one after the other, is undone together; what changed since is left alone, and what it
+  // held before is still there to get.
   write(cwd, { 'a.txt': 'later\n' });
-  await C.undoRestore(changes, cwd, w.rows);
-  assert.deepEqual([read('a.txt'), read('b.txt')], ['later\n', 'by hand\n']);
-  // Restored again, then changed: undoing leaves it alone, and what it held before is still there to get.
+  const some = await C.undoRestore(changes, cwd, w.rows);
+  assert.deepEqual([some.files, some.undo, some.cannot.map((x) => x.path), read('a.txt'), read('b.txt')], [1, 1, ['a.txt'], 'later\n', 'by hand\n']);
   await restoreAll(changes, cwd, w.rows, { row: row('b.txt'), anyway: ['b.txt'] });
   write(cwd, { 'b.txt': 'new idea\n' });
   const left = await C.undoRestore(changes, cwd, w.rows);
-  assert.deepEqual([left.files, left.undo, left.cannot.map((x) => x.path), read('b.txt')], [0, 1, ['b.txt'], 'new idea\n']);
-  write(cwd, { 'b.txt': 'b\n' });
-  assert.equal((await C.undoRestore(changes, cwd, w.rows)).files, 1);
-  assert.equal(read('b.txt'), 'by hand\n');
+  assert.deepEqual([left.files, left.undo, left.cannot.map((x) => x.path), read('b.txt')], [0, 2, ['a.txt', 'b.txt'], 'new idea\n']);
+  write(cwd, { 'a.txt': 'a\n', 'b.txt': 'b\n' });
+  assert.equal((await C.undoRestore(changes, cwd, w.rows)).files, 2);
+  assert.deepEqual([read('a.txt'), read('b.txt')], ['A\n', 'by hand\n']);
+});
+
+test('一個一個還原：每一個檔案當時的內容都留著，最後一次什麼都沒還原到也一樣；取消還原全部拿得回來', async () => {
+  const { cwd, changes } = project({ 'a.txt': 'a\n', 'b.txt': 'b\n', 'c.txt': 'c\n' });
+  const w = await workflow(cwd, changes, () => write(cwd, { 'a.txt': 'A\n', 'b.txt': 'B\n', 'c.txt': 'C\n' }));
+  write(cwd, { 'a.txt': 'A\ntwo hours of my own\n' });
+  const row = (f) => ({ path: f, status: 'modified' });
+  await restoreAll(changes, cwd, w.rows, { row: row('a.txt'), anyway: ['a.txt'] });
+  await restoreAll(changes, cwd, w.rows, { row: row('b.txt') });
+  const real = fs.promises.rename;
+  fs.promises.rename = (from, to) => (String(to).endsWith(`${path.sep}c.txt`) ? Promise.reject(Object.assign(new Error('EBUSY'), { code: 'EBUSY' })) : real(from, to));
+  try {
+    const r = await restoreAll(changes, cwd, w.rows, { row: row('c.txt') });
+    assert.deepEqual([r.files, r.undo, r.cannot.map((x) => x.path)], [0, 2, ['c.txt']]);
+    assert.match(r.cannot[0].why, /正被別的程式開著/);
+  } finally {
+    fs.promises.rename = real;
+  }
+  assert.deepEqual(await C.undoRestore(changes, cwd, w.rows), { files: 2, undo: 0, cannot: [] });
+  assert.deepEqual(state(cwd), { 'a.txt': 'A\ntwo hours of my own\n', 'b.txt': 'B\n', 'c.txt': 'C\n' });
+});
+
+test('資料夾的一列只還原它自己的檔案：裡面另外成一列的資料夾不動', async () => {
+  const { cwd, changes } = project({ 'x.txt': 'x\n' });
+  const many = (d, n) => Object.fromEntries([...Array(n)].map((_, i) => [`data/${d}/${i}.txt`, 'n']));
+  const w = await workflow(cwd, changes, () => write(cwd, { ...many('images', 210), ...many('labels', 205), 'data/a.txt': 'a', 'data/b.txt': 'b' }));
+  const rows = w.rows.map((r) => ({ ...r, path: r.path.replace(/\\/g, '/') }));
+  assert.deepEqual(rows.map((r) => [r.path, r.count]), [['data/', 2], ['data/images/', 210], ['data/labels/', 205]]);
+  assert.equal((await C.planRestore(changes, cwd, rows[0], rows)).files, 2);
+  assert.equal((await restoreAll(changes, cwd, w.rows, { row: rows[0] })).files, 2);
+  assert.deepEqual(w.rows.map((r) => r.restore), ['done', 'can', 'can']);
+  assert.deepEqual([fs.existsSync(path.join(cwd, 'data/a.txt')), fs.readdirSync(path.join(cwd, 'data/images')).length], [false, 210]);
 });
 
 test('git 記成連結、資料夾裡是一般檔案的（Windows 的預設）：照一般檔案比較和還原，不會變成連結', async () => {
@@ -580,7 +789,7 @@ test('動到第一個檔案之前，現在的內容和取消還原的紀錄都�
   assert.deepEqual(state(cwd), { 'a.txt': 'a\n', 'b.txt': 'B\n' });
   assert.deepEqual(w.rows.map((x) => [x.path, x.restore]), [['n.txt', 'done'], ['a.txt', 'done'], ['b.txt', 'can']]);
   // Aivenue stopped in the middle: done again, only what is left is done.
-  assert.deepEqual(await restoreAll(changes, cwd, w.rows), { files: 1, undo: 1, cannot: [] });
+  assert.deepEqual(await restoreAll(changes, cwd, w.rows), { files: 1, undo: 3, cannot: [] });
   assert.deepEqual(state(cwd), { 'a.txt': 'a\n', 'b.txt': 'b\n' });
 });
 

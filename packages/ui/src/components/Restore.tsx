@@ -72,7 +72,7 @@ export function useRestore(run: WorkflowRun) {
 }
 
 /**
- * After 「還原」: how many files went back (or `what`) and 「取消還原」, there until the next one; and what was left alone.
+ * After 「還原」: how many files went back in all (or `what`) and 「取消還原」 for them; and what was left alone.
  * The button takes the focus when what was pressed is gone; `after`: called once it is gone itself.
  */
 export function RestoreNote({ run, r, what, after }: { run: WorkflowRun; r: ReturnType<typeof useRestore>; what?: string; after?: () => void }) {

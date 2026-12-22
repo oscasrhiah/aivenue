@@ -8326,20 +8326,21 @@ test('還原這則訊息的檔案：清單標出已還原，對話記一行；�
   const back = orch.restoreFiles(r.id).finally(() => (fs.promises.unlink = unlink));
   await assert.rejects(orch.restoreFiles(r.id), /正在還原檔案/);
   const next = orch.start(config(cwd, { continueFrom: r.id })).id;
-  assert.deepEqual(await back, { files: 2, undo: 2, cannot: [] });
-  assert.deepEqual(onDisk, { undo: 2 });
+  assert.deepEqual(await back, { files: 2, undo: 3, cannot: [] });
+  assert.deepEqual(onDisk, { undo: 3 });
   assert.deepEqual([read('a.txt'), read('n.txt'), read('gone.txt')], ['a\n', undefined, 'g\n']);
   const after = await finished(orch, next);
   assert.deepEqual([seen, after.outputs], ['a\n', []]);
-  assert.deepEqual([r.outputs.map((f) => f.restore), r.changes], [['done', 'done', 'done'], { undo: 2 }]);
+  assert.deepEqual([r.outputs.map((f) => f.restore), r.changes], [['done', 'done', 'done'], { undo: 3 }]);
   assert.match(r.log.filter((l) => l.chat).at(-1).text, /你把 2 個檔案還原成這則訊息的工作流開始時的樣子/);
   assert.deepEqual(linesOf(await orch.fileChange(r.id, 'a.txt')), ['-a', '+A']);
   // Aivenue opens again.
   orch.suspendAll();
   const { orch: again } = setup({ dir });
-  assert.deepEqual(await again.undoRestore(r.id), { files: 2, undo: 0, cannot: [] });
-  assert.deepEqual([read('a.txt'), read('n.txt'), read('gone.txt')], ['A\n', 'n\n', 'g\n']);
-  assert.deepEqual([again.runs.get(r.id).outputs.map((f) => f.restore), again.runs.get(r.id).changes], [['can', 'can', 'done'], {}]);
+  // (Both times together: the one file, and the rest.)
+  assert.deepEqual(await again.undoRestore(r.id), { files: 3, undo: 0, cannot: [] });
+  assert.deepEqual([read('a.txt'), read('n.txt'), read('gone.txt')], ['A\n', 'n\n', undefined]);
+  assert.deepEqual([again.runs.get(r.id).outputs.map((f) => f.restore), again.runs.get(r.id).changes], [['can', 'can', 'can'], {}]);
 });
 
 test('隔離副本：處理之前沒有還原（有捨棄）；套用後看得到專案裡改了哪幾行，還原會回到套用之前，你在這段時間自己改的都在，換行字元也一樣', async () => {
@@ -8538,6 +8539,74 @@ test('隔離副本捨棄或保留之後接續：在新的副本裡做，不會�
   assert.match(r.error, /git/);
 });
 
+test('被中斷的訊息只算到那時候為止：重新開啟後馬上送新訊息、之後你自己再改、再重新開啟，都不會算到它頭上，還原它也不會動到', async () => {
+  const first = await working();
+  gitProject(first.orch.runs.get(first.id).config.cwd);
+  const { cwd } = first.orch.runs.get(first.id).config;
+  first.orch.cancel(first.id);
+  await first.orch.executions.get(first.id);
+  // A message that Aivenue's closing cuts off before it changed anything.
+  const cut = first.orch.start(config(cwd, noPlan)).id;
+  await until(() => first.orch.runs.get(cut).changes && Object.values(first.orch.runs.get(cut).agents)[0]?.status === 'running');
+  first.orch.pause(cut);
+  first.orch.suspendAll();
+  const { orch } = setup({ dir: first.dir });
+  fakeAgents(orch, { executor: [async (o, secret, a) => (fs.appendFileSync(path.join(a.cwd, 'b.txt'), 'by the second message\n'), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))] });
+  const second = await settle(orch, orch.start(config(cwd, { ...noPlan, continueFrom: cut })).id);
+  assert.equal(second.status, 'completed', second.error);
+  await orch.executions.get(second.id);
+  fs.writeFileSync(path.join(cwd, 'mine.md'), 'an hour of my own work\n');
+  await orch.endCutOff();
+  assert.deepEqual([orch.runs.get(cut).outputs ?? [], second.outputs.map((f) => f.path)], [[], ['b.txt']]);
+  orch.suspendAll();
+  const next = setup({ dir: first.dir }).orch;
+  await next.endCutOff();
+  assert.deepEqual(next.runs.get(cut).outputs ?? [], []);
+  assert.equal((await next.restorePlan(cut)).files, 0);
+});
+
+test('兩則訊息改了同一個檔案，先還原前一則、再還原後一則：前一則那一列不再寫「已還原」，可以再還原一次，檔案回到最初', async () => {
+  const { orch, cwd } = setup();
+  gitFolder(cwd, { 'a.txt': 'a\n' });
+  const says = (text) => async (o, secret, a) => (fs.appendFileSync(path.join(a.cwd, 'a.txt'), text), void (await o.callTool(secret, 'submit_work', { summary: 'done' })));
+  fakeAgents(orch, { executor: [says('one\n'), says('two\n')] });
+  const one = await settle(orch, orch.start(config(cwd, noPlan)).id);
+  await orch.executions.get(one.id);
+  const two = await settle(orch, orch.start(config(cwd, { ...noPlan, continueFrom: one.id })).id);
+  await orch.executions.get(two.id);
+  const text = () => fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8');
+  await orch.restoreFiles(one.id, undefined, ['a.txt']);
+  assert.deepEqual([text(), one.outputs[0].restore], ['a\n', 'done']);
+  await orch.restoreFiles(two.id, undefined, ['a.txt']);
+  assert.deepEqual([text(), one.outputs[0].restore, two.outputs[0].restore], ['a\none\n', 'can', 'done']);
+  await orch.restoreFiles(one.id, undefined, ['a.txt']);
+  assert.deepEqual([text(), one.outputs[0].restore], ['a\n', 'done']);
+});
+
+test('還原時留下的內容，接續原工作流之後也還在：取消還原拿得回你自己寫的', async () => {
+  const { orch, cwd } = setup();
+  gitFolder(cwd, { 'a.txt': 'a\n', 'b.txt': 'b\n' });
+  let wrote;
+  const ready = new Promise((r) => (wrote = r));
+  fakeAgents(orch, {
+    executor: [
+      async (_o, _s, a) => (fs.writeFileSync(path.join(a.cwd, 'a.txt'), 'agent\n'), wrote(), cutOff(a, 's1')),
+      async (o, secret, a) => (fs.writeFileSync(path.join(a.cwd, 'b.txt'), 'agent\n'), void (await o.callTool(secret, 'submit_work', { summary: 'done' }))),
+    ],
+  });
+  const id = orch.start(config(cwd, noPlan)).id;
+  await ready;
+  orch.cancel(id);
+  await finished(orch, id);
+  fs.appendFileSync(path.join(cwd, 'a.txt'), 'two hours of my own\n');
+  assert.equal((await orch.restoreFiles(id, undefined, ['a.txt'])).files, 1);
+  orch.resumeInterrupted(id);
+  const r = await finished(orch, id);
+  assert.deepEqual([r.status, r.changes], ['completed', { undo: 1 }], r.error);
+  assert.equal((await orch.undoRestore(id)).files, 1);
+  assert.deepEqual([fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), fs.readFileSync(path.join(cwd, 'b.txt'), 'utf8')], ['agent\ntwo hours of my own\n', 'agent\n']);
+});
+
 test('Aivenue 關閉時中斷的工作流也能還原，並說明不確定之後有沒有再改過；還原後接續，檔案清單照算；同一段時間在同一個資料夾工作的另一個對話會說出來', async () => {
   const first = setup();
   gitFolder(first.cwd, { 'a.txt': 'a\n' });
@@ -8570,7 +8639,7 @@ test('Aivenue 關閉時中斷的工作流也能還原，並說明不確定之後
   orch.resumeInterrupted(id);
   const r = await finished(orch, id);
   assert.equal(r.status, 'completed', r.error);
-  assert.deepEqual([r.outputs.filter((f) => f.status === 'added').map((f) => [f.path, f.restore]), r.changes], [[['two.txt', 'can']], {}]);
+  assert.deepEqual([r.outputs.filter((f) => f.status === 'added').map((f) => [f.path, f.restore]), r.changes], [[['two.txt', 'can']], { undo: 2 }]);
   assert.deepEqual(await orch.restorePlan(id), { files: 1, later: [], cannot: [] });
 
   orch.runs.set('other', { ...r, id: 'other', config: { ...r.config, threadId: undefined, title: 'Beside it' }, createdAt: r.createdAt + 1 });

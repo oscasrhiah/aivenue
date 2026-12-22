@@ -107,12 +107,13 @@ import { CliPool } from './cliPool';
 import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneLine, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexCalls, codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
-import { applyWorktree, copyPath, createWorktree, fromKept, gitStamp, keepWorktree, lineEnds, nextCopy, noFilters, removeLeftCopy, removeWorktree, safeGit } from './worktree';
+import { applyWorktree } from './applyCopy';
+import { copyPath, createWorktree, fromKept, gitStamp, keepWorktree, lineEnds, nextCopy, noFilters, removeLeftCopy, removeWorktree, safeGit } from './worktree';
 import { deleteNulFile, isNulFile } from './nulFiles';
 import * as P from './prompts';
 import { advisorPairing } from './advisorPairing';
 import { taskTitle } from './taskTitle';
-import { aroundApply, copyChanges, copyFileChange, forgetStart, liveChange, planRestore, recordEnd, recordStart, restore, savedChange, START_MS, undoRestore } from './changes';
+import { aroundApply, copyChanges, copyFileChange, forgetStart, liveChange, planRestore, recheck, recordEnd, recordStart, restore, savedChange, START_MS, undoRestore } from './changes';
 import type { Worktree } from './worktree';
 import type { GraphifyService } from './graphify';
 import { CODEGRAPH_TOOLS, type CodeGraphService, type CodeGraphStatus, type CodeGraphTool } from './codegraph';
@@ -3448,6 +3449,8 @@ export class Orchestrator {
     // A stopped message this one follows cannot go on any more: what was kept of its start for that is dropped.
     const thread = run.config.threadId ?? run.id;
     for (const r of this.runs.values()) if (r !== run && r.status === 'cancelled' && (r.config.threadId ?? r.id) === thread) void forgetStart(this.changesDir(r)).catch(() => undefined);
+    // What one that Aivenue's closing cut off here had changed is what stands here now, before this one changes anything.
+    for (const r of this.runs.values()) if (r !== run && this.isCutOff(r) && foldersMeet(r.config.cwd, run.config.cwd)) await within(START_MS, this.endCutOff(r).catch(() => undefined), () => undefined);
     const key = folderKey(run.config.cwd);
     const at = now();
     // (It never stops a workflow: without it there is only no comparison.)
@@ -3460,7 +3463,7 @@ export class Orchestrator {
           () => ({ why: L('開始前來不及讀完這個資料夾，沒有留下開始時的內容，所以沒有比較。', 'The folder could not be read in time before the start: its content was not kept, so there is no comparison.') }),
         );
     if (why && now() - at >= START_MS) this.tooBig.set(key, { why, at });
-    run.changes = why ? { why } : {};
+    run.changes = why ? { why } : began && run.changes?.undo ? { undo: run.changes.undo } : {};
     if (left) this.log(run, L(`有 ${left.toLocaleString()} 個檔案太大、太多或讀不到，沒有留下開始時的內容：之後看不到它們改了哪幾行`, `${left.toLocaleString()} file(s) were too big, too many or not readable: their content at the start was not kept, so their changed lines cannot be shown`));
     this.touch(run);
   }
@@ -3475,7 +3478,7 @@ export class Orchestrator {
       recordEnd(this.changesDir(run), run.config.cwd, base, now, run.outputs ?? [], { goesOn: run.status === 'cancelled' }).catch((e: Error) => failed(e.message)),
       () => failed(L('讀取太久', 'reading took too long')),
     );
-    run.changes = why ? { why } : {};
+    run.changes = why ? { why } : run.changes.undo ? { undo: run.changes.undo } : {};
   }
 
   /**
@@ -3613,8 +3616,8 @@ export class Orchestrator {
     this.copyBusy.add(id);
     // On record at once, also while Aivenue is closing: a kept result asked about again could be discarded, and with it
     // the only branch that holds it.
-    const done = (state: 'applied' | 'kept' | 'discarded') => (note: string) => {
-      run.worktree = { ...wt, state, note };
+    const done = (state: 'applied' | 'kept' | 'discarded') => (note: string, branch = wt.branch) => {
+      run.worktree = { ...wt, branch, state, note, at: now() };
       // Follow-ups and "open folder" now point back at the user's project.
       run.config.cwd = wt.origCwd;
       if (state === 'applied') for (const o of run.outputs ?? []) o.abs = path.join(wt.origCwd, o.path);
@@ -3624,7 +3627,7 @@ export class Orchestrator {
     try {
       await this.closeClis(run);
       if (action === 'apply') return await this.applyCopy(run, w, done('applied'));
-      if (action === 'keep') return await keepWorktree(w, done('kept'));
+      if (action === 'keep') return await keepWorktree(w, done('kept'), this.leftDir(run));
       await removeWorktree(w);
       const note = L('已捨棄隔離副本', 'Isolated copy discarded');
       done('discarded')(note);
@@ -3678,7 +3681,9 @@ export class Orchestrator {
   private async endCutOff(only?: WorkflowRun): Promise<void> {
     for (const run of only ? [only] : [...this.runs.values()]) {
       const dir = this.changesDir(run);
-      if (!this.isCutOff(run) || !run.changes || run.changes.why || run.outputs?.some((o) => o.restore) || !fs.existsSync(run.config.cwd)) continue;
+      const at = run.interruptedAt ?? run.endedAt;
+      // (Once for each time it was cut off, also when it had changed nothing: later on, others have worked there.)
+      if (!this.isCutOff(run) || !run.changes || run.changes.why || run.changes.cutAt === at || run.outputs?.some((o) => o.restore) || !fs.existsSync(run.config.cwd)) continue;
       const base = this.startFiles(run, true);
       const files = snapshot(run.config.cwd);
       const outputs = diffSnapshots(run.config.cwd, base, files);
@@ -3686,7 +3691,7 @@ export class Orchestrator {
       // (It may have been resumed, or deleted, meanwhile.)
       if (!this.isCutOff(run) || this.runs.get(run.id) !== run) continue;
       run.outputs = outputs;
-      if (why) run.changes = { why };
+      run.changes = why ? { why } : { ...run.changes, cutAt: at };
       this.touch(run, run.updatedAt);
     }
   }
@@ -3697,11 +3702,13 @@ export class Orchestrator {
     const dir = this.changesDir(run);
     const cut = this.isCutOff(run);
     await this.endCutOff(run);
-    const plan = await planRestore(dir, run.config.cwd, row);
-    // A workflow of another conversation that changed files in this folder in the same span: they cannot be told apart.
+    const plan = await planRestore(dir, run.config.cwd, row, run.outputs);
+    // A workflow of another conversation that changed files in this folder in the same span, itself or as its isolated
+    // copy was applied: they cannot be told apart.
     const until = run.endedAt ?? run.updatedAt;
     const thread = (r: WorkflowRun) => r.config.threadId ?? r.id;
-    const other = run.worktree ? undefined : [...this.runs.values()].find((r) => thread(r) !== thread(run) && !r.worktree && r.outputs?.length && r.createdAt < until && (r.endedAt ?? r.updatedAt) > run.createdAt && foldersMeet(r.config.cwd, run.config.cwd));
+    const meanwhile = (r: WorkflowRun) => (r.worktree ? r.worktree.state === 'applied' && (r.worktree.at ?? 0) > run.createdAt && r.worktree.at! < until : r.createdAt < until && (r.endedAt ?? r.updatedAt) > run.createdAt);
+    const other = run.worktree ? undefined : [...this.runs.values()].find((r) => thread(r) !== thread(run) && r.outputs?.length && meanwhile(r) && foldersMeet(r.config.cwd, run.config.cwd));
     return { ...plan, ...(cut ? { unsure: true } : {}), ...(other ? { other: other.config.title } : {}) };
   }
 
@@ -3739,7 +3746,11 @@ export class Orchestrator {
   /** While files are brought back, no workflow starts in that folder and nothing else is brought back there. */
   private async bringBack<T>(run: WorkflowRun, fn: () => Promise<T>): Promise<T> {
     const key = folderKey(run.config.cwd);
-    const work = fn();
+    const work = fn().then(async (r) => {
+      // Files other messages had brought back may hold something else now: their rows offer 還原 again.
+      for (const o of this.runs.values()) if (o !== run && folderKey(o.config.cwd) === key && o.outputs?.some((f) => f.restore === 'done') && (await recheck(this.changesDir(o), o.config.cwd, o.outputs).catch(() => false))) this.touch(o, o.updatedAt);
+      return r;
+    });
     this.restoring.set(key, work.catch(() => undefined));
     try {
       return await work;
@@ -3751,6 +3762,8 @@ export class Orchestrator {
 
   /** The run's folder for what it changed (changes.ts). */
   private changesDir = (run: WorkflowRun) => path.join(this.d.store.dirOf(run.id), 'changes');
+  /** …and for files of its isolated copy that neither the project nor git could take: deleted with the conversation. */
+  private leftDir = (run: WorkflowRun) => path.join(this.d.store.dirOf(run.id), 'left-in-copy');
 
   /** The run whose isolated copy still waits for the user's choice. */
   private copyWaiting(id: string): WorkflowRun & { worktree: NonNullable<WorkflowRun['worktree']> } {
@@ -3795,7 +3808,7 @@ export class Orchestrator {
       run.changes = {};
       this.touch(run);
       this.saveNow(run, true);
-    });
+    }, this.leftDir(run));
   }
 
   /** `held`: resumed while it waited for a quota reset, so where it goes on (`from`) is found after that. */
