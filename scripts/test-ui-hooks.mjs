@@ -18,7 +18,7 @@ export const useState = (init) => {
 export const useEffect = (f) => { globalThis.hookEffects.push(f); };
 export const useMemo = (f) => f();
 export const useRef = (v) => ({ current: v });
-export const useSyncExternalStore = () => undefined;
+export const useSyncExternalStore = (subscribe, now) => { globalThis.hookEffects.push(() => subscribe(() => {})); return now(); };
 `;
 
 const bundled = await build({
@@ -128,6 +128,125 @@ test('刪除對話前要說的隔離副本：對話裡任何一則還沒處理�
   const w = (id, threadId, createdAt, o = {}) => ({ id, threadId, title: id, status: 'completed', createdAt, updatedAt: createdAt, cwd: 'C:/p', ...o });
   const threads = api.groupThreads([w('a1', 'a1', 1, { copyLeft: true }), w('a2', 'a1', 2), w('b1', 'b1', 3), w('c1', 'c1', 4, { copyLeft: true, replacedBy: 'c2' }), w('c2', 'c1', 5)]);
   assert.deepEqual(threads.map((x) => [x.ids.join(), x.copyLeft]), [['c1,c2', true], ['b1', false], ['a1,a2', true]]);
+});
+
+test('用量與額度整個頁面只要一次：開哪一段對話都不會再向背景服務要（也就不會再問供應商），之後照推送更新；自動指派的預覽只在額度變了才重算', async () => {
+  const { api, sockets, push } = standInHub({});
+  await tick();
+  const page = () => {
+    globalThis.hookIndex = 0;
+    const seen = { usage: api.useUsage(), quotas: api.useQuotas() };
+    for (const f of globalThis.hookEffects.splice(0)) f();
+    return seen;
+  };
+  assert.deepEqual(page().usage, []);
+  await tick();
+  page();
+  page();
+  await tick();
+  assert.equal(sockets[0].sent.filter((m) => m.method === 'usage.get').length, 1);
+  const read = (input, used) => [{ providerId: 'codex', today: { input }, official: { windows: [{ minutes: 300, usedPercent: used }] } }];
+  push('usage', read(1, 97.2));
+  const before = page();
+  assert.equal(before.usage[0].official.windows[0].usedPercent, 97.2);
+  push('usage', read(2, 97.3));
+  assert.equal(page().usage[0].today.input, 2);
+  assert.equal(page().quotas, before.quotas, 'more tokens counted: the same quota');
+  push('usage', read(3, 98));
+  assert.notEqual(page().quotas, before.quotas);
+  // The hub came back (another start): asked for again, once.
+  sockets[0].onopen();
+  await tick();
+  assert.equal(sockets[0].sent.filter((m) => m.method === 'usage.get').length, 2);
+});
+
+/** The store of what is written and not sent (packages/ui/src/unsent.ts), with the preview pictures' addresses counted. */
+async function loadUnsent() {
+  const out = await build({ entryPoints: ['packages/ui/src/unsent.ts'], bundle: true, platform: 'node', format: 'cjs', write: false, logLevel: 'silent' });
+  const mod = { exports: {} };
+  const urls = { made: [], gone: [] };
+  const URL = { createObjectURL: (f) => (urls.made.push(`blob:${f.name}`), `blob:${f.name}`), revokeObjectURL: (u) => urls.gone.push(u) };
+  new Function('require', 'module', 'exports', 'URL', out.outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports, URL);
+  return { U: mod.exports, urls };
+}
+const anImage = (name) => new File(['x'], name, { type: 'image/png' });
+
+test('還沒送出的內容依對話分開記住：離開頁面時還在上傳的檔案照樣傳完，回來時已經就緒，預覽圖還在；送出只清掉送出的，途中新寫的留著', async () => {
+  const { U, urls } = await loadUnsent();
+  const discarded = [];
+  const uploads = [];
+  const upload = (file, name) => new Promise((ok, no) => uploads.push({ name, ok: () => ok({ name, path: `/up/${name}`, size: 1, mime: file.type }), no }));
+  U.keepUnsent('t1', () => ({ text: '第二則訊息' }));
+  U.keepUnsent(U.NEW_CHAT, () => ({ text: '新的任務' }));
+  U.attach('t1', [anImage('a.png'), new File(['y'], 'big.txt', { type: 'text/plain' })], upload, (a) => discarded.push(a.name));
+  assert.deepEqual(U.unsentOf('t1').files.map((f) => [f.name, f.status, f.preview]), [['a.png', 'uploading', 'blob:a.png'], ['big.txt', 'uploading', undefined]]);
+  // No page shows it now; both uploads end, one of them refused.
+  uploads[0].ok();
+  uploads[1].no(new Error('檔案超過 25 MB 上限'));
+  await tick();
+  const back = U.unsentOf('t1');
+  assert.equal(back.text, '第二則訊息');
+  assert.deepEqual(back.files.map((f) => [f.name, f.status, f.preview, f.att?.path, f.error]), [['a.png', 'ready', 'blob:a.png', '/up/a.png', undefined], ['big.txt', 'error', undefined, undefined, '檔案超過 25 MB 上限']]);
+  assert.deepEqual(urls.gone, [], 'the picture still shows');
+  assert.equal(U.unsentOf('new').text, '新的任務');
+  assert.deepEqual(U.unsentOf('t2'), { text: '', files: [] });
+  // Sent, while something more was written: that stays.
+  U.keepUnsent('t1', () => ({ text: '第二則訊息，還有' }));
+  U.attach('t1', [anImage('later.png')], upload, () => undefined);
+  U.sent('t1', back.text, back.files);
+  assert.equal(U.unsentOf('t1').text, '第二則訊息，還有');
+  assert.deepEqual(U.unsentOf('t1').files.map((f) => f.name), ['later.png']);
+  assert.deepEqual(urls.gone, ['blob:a.png'], 'its preview is let go, the other one not');
+  U.sent('t1', '第二則訊息，還有', U.unsentOf('t1').files);
+  assert.deepEqual([U.unsentOf('t1').text, U.unsentOf('t1').files], ['', []]);
+  assert.deepEqual(discarded, [], 'what was sent is not thrown away');
+});
+
+test('刪除對話時，它還沒送出的內容一起清掉：上傳好的檔案丟棄、預覽圖釋放；刪除後才傳完的不會再出現，也丟棄；其他對話不受影響', async () => {
+  const { U, urls } = await loadUnsent();
+  const discarded = [];
+  const uploads = [];
+  const upload = (_file, name) => new Promise((ok) => uploads.push(() => ok({ name, path: `/up/${name}` })));
+  const discard = (a) => discarded.push(a.name);
+  U.keepUnsent('t1', () => ({ text: 'sk-secret' }));
+  U.keepUnsent('t2', () => ({ text: 'kept' }));
+  U.keepAnswer('t1', 'q1', { text: 'half an answer' });
+  U.attach('t1', [anImage('a.png'), anImage('b.png')], upload, discard);
+  uploads[0]();
+  await tick();
+  U.dropUnsent('t1', discard);
+  assert.deepEqual(U.unsentOf('t1'), { text: '', files: [] });
+  assert.deepEqual(discarded, ['a.png']);
+  assert.deepEqual(urls.gone, urls.made);
+  uploads[1]();
+  await tick();
+  assert.deepEqual(U.unsentOf('t1'), { text: '', files: [] });
+  assert.deepEqual(discarded, ['a.png', 'b.png']);
+  assert.equal(U.unsentOf('t2').text, 'kept');
+  // The same for a file the user took out of the box before its upload ended.
+  U.attach('t2', [anImage('c.png')], upload, discard);
+  U.takeOut('t2', U.unsentOf('t2').files);
+  uploads[2]();
+  await tick();
+  assert.deepEqual([U.unsentOf('t2').files, discarded.at(-1), urls.gone.at(-1)], [[], 'c.png', 'blob:c.png']);
+});
+
+test('寫到一半的回答依問題記住：選的答案、文字與數字都在；換一題不會帶過去；送出後清掉，但不清掉下一題的', async () => {
+  const { U } = await loadUnsent();
+  const answer = (id) => (U.unsentOf('t1').answer?.id === id ? U.unsentOf('t1').answer : undefined);
+  U.keepUnsent('t1', () => ({ text: 'the message box is apart' }));
+  U.keepAnswer('t1', 'q1', { picked: 'answer:0' });
+  U.keepAnswer('t1', 'q1', { text: '不要碰快取' });
+  assert.deepEqual(answer('q1'), { id: 'q1', picked: 'answer:0', text: '不要碰快取' });
+  U.keepAnswer('t1', 'd2', { picked: 'raise', num: '90' });
+  assert.equal(answer('q1'), undefined);
+  assert.deepEqual(answer('d2'), { id: 'd2', picked: 'raise', num: '90' });
+  // The first one's sending is confirmed only now.
+  U.answered('t1', 'q1');
+  assert.ok(answer('d2'));
+  U.answered('t1', 'd2');
+  assert.equal(U.unsentOf('t1').answer, undefined);
+  assert.equal(U.unsentOf('t1').text, 'the message box is apart');
 });
 
 test('側欄收合存在設定裡（不是頁面自己的 localStorage）：App 與 VS Code 各自一份，改一邊不動另一邊；重新開啟後讀回', async () => {

@@ -218,9 +218,39 @@ export function useSettings(): AppSettings {
   return useSynced<AppSettings>('settings.get', undefined, 'settings', DEFAULT_SETTINGS)[0];
 }
 
-export function useUsage(): ProviderUsage[] {
-  return useSynced<ProviderUsage[]>('usage.get', undefined, 'usage', [])[0];
-}
+/**
+ * Usage and quotas, one copy for the whole page: what the hub read last, asked for once, then as it pushes them. No
+ * provider is asked for its quota because a page was opened.
+ */
+let usage: ProviderUsage[] = [];
+let quotas = '';
+let asking: Promise<void> | undefined;
+let watching = false;
+const usageListeners = new Set<() => void>();
+const setUsage = (v: ProviderUsage[] | null) => {
+  usage = v ?? [];
+  quotas = JSON.stringify(usage.map((u) => [u.providerId, u.limitHit?.at, u.official?.windows.map((w) => Math.round(w.usedPercent))]));
+  usageListeners.forEach((l) => l());
+};
+const askUsage = () => (asking ??= hub.call<ProviderUsage[]>('usage.get', { last: true }).then(setUsage, () => undefined).finally(() => (asking = undefined)));
+const watchUsage = (fn: () => void) => {
+  usageListeners.add(fn);
+  if (!watching) {
+    watching = true;
+    hub.on('usage', setUsage);
+    hub.on('reconnect', askUsage);
+    void askUsage();
+  }
+  return () => usageListeners.delete(fn);
+};
+
+const usageNow = () => usage;
+const quotasNow = () => quotas;
+
+export const useUsage = (): ProviderUsage[] => useSyncExternalStore(watchUsage, usageNow, usageNow);
+
+/** Changes when an account's quota does (not with every token counted): for what depends on it, such as who auto assignment picks. */
+export const useQuotas = () => useSyncExternalStore(watchUsage, quotasNow, quotasNow);
 
 export function useCapabilities(): { config: CapabilitiesConfig; skills: SkillInfo[]; projectSkills?: ProjectSkillInfo[] } {
   return useSynced('capabilities.get', undefined, 'capabilities', { config: { mcpServers: [], instructions: {}, skills: {} }, skills: [] as SkillInfo[], projectSkills: [] as ProjectSkillInfo[] })[0];

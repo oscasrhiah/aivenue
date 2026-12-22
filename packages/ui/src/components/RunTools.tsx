@@ -372,7 +372,7 @@ function RecordSearch({ run, providers, onClose }: { run: WorkflowRun; providers
 
 const AREA = (t: ReturnType<typeof useT>, a: PreflightItem['area']) => ({ provider: t('供應商', 'Provider'), model: t('模型', 'Model'), path: t('路徑', 'Path'), tool: t('工具', 'Tool'), resource: t('資源', 'Resources'), recovery: t('恢復', 'Recovery') })[a];
 
-/** Preflight results: errors first; "ok" lines folded unless asked for. */
+/** Preflight results: errors first; "ok" lines folded unless asked for. One about another workflow links to its chat. */
 export function PreflightList({ items, showOk }: { items: PreflightItem[]; showOk?: boolean }) {
   const t = useT();
   const sorted = [...items].sort((a, b) => ['error', 'warn', 'ok'].indexOf(a.level) - ['error', 'warn', 'ok'].indexOf(b.level));
@@ -384,7 +384,15 @@ export function PreflightList({ items, showOk }: { items: PreflightItem[]; showO
           <div key={i} className={cx('pf-item', p.level)}>
             <Ico i={p.level === 'ok' ? CircleCheck : p.level === 'warn' ? TriangleAlert : CircleX} size={14} className="pf-icon" />
             <span className="pf-area">{AREA(t, p.area)}</span>
-            <span>{p.message}</span>
+            <span>
+              {p.message}
+              {p.workflowId && (
+                <>
+                  {t('。', '. ')}
+                  <a href={`#/run/${p.workflowId}`}>{t('前往那段對話', 'Go to that chat')}</a>
+                </>
+              )}
+            </span>
           </div>
         ))}
     </div>

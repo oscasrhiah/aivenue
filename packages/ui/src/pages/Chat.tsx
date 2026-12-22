@@ -3,7 +3,8 @@ import { Activity, ArrowDown, ArrowUp, ChevronDown, ChevronRight, ChevronUp, Cir
 import { Ico } from '../icons';
 import type { AdvisorConfig, AgentRunInfo, AssignmentResult, Attachment, HumanDecision, ModelInfo, PermissionLevel, PreflightItem, ProviderInfo, WorkflowConfig, WorkflowRun, WorkflowStatus } from '../../../core/src/types';
 import { fileUrl, hub, useAgentEvents, useDeleted, useHostInfo, useProviders, useThreads, useUsage, useWorkflow, useWorkflows } from '../api';
-import { SwitchChoices } from '../components/AccountSwitch';
+import { QuotaLine, SwitchChoices } from '../components/AccountSwitch';
+import { quotaLeft, quotaText, quotaUsers } from '../quota';
 import { profileForInputs, readability, type Reason } from '../../../core/src/readability';
 import { decideProblemText, decideProblems } from '../../../core/src/reviewDecide';
 import { navigate, useWide } from '../App';
@@ -20,9 +21,10 @@ import { Approvals, FullAccessBanner, OutsideChanges, WorktreeCard } from '../co
 import { CompactFailedAsk, ContextAsk, ContextPie } from '../components/ContextPie';
 import { ProgressList, ProgressPanel, ProgressToggle, progressSettled } from '../components/Progress';
 import { RenameInput } from '../components/Rename';
-import { defaultDraft, isAuto, RolePills, RoleSettings, useAssignPreview, type RoleDraft } from '../components/RoleSettings';
+import { defaultDraft, isAuto, RolePills, RoleSettings, useAssignPreview, type FlowControl, type RoleDraft } from '../components/RoleSettings';
 import { saveSettings, useAppSettings, useT, type T } from '../i18n';
-import { draftInit, forNewConversations, type DraftInit } from '../draftInit';
+import { draftInit, forNewConversations, forNextMessage, onceOnly, runPatch, withKept, type DraftInit } from '../draftInit';
+import { flowInUse, settingsOf, setupOf, withSettings, type Setup } from '../../../core/src/flowMode';
 import { followUpGoal } from '../followUp';
 import { chatLines, deliverableRows, isLive, resultText, verificationStates, workItems, type ChatLine, type VerificationState } from '../timeline';
 import { CheckRows } from '../components/Checks';
@@ -31,9 +33,21 @@ import { cx, duration, folderName, fullTime, modelLabel, msgTime, providerName, 
 import { Markdown } from '../components/Markdown';
 import { CopyButton } from '../components/CopyButton';
 import { headClickToggles, isFolded, previewLine, setFolded } from '../finalFold';
+import { answered, attach, dropUnsent, keepAnswer, keepUnsent, NEW_CHAT, sent, takeOut, unsentOf, useUnsent, type Pending } from '../unsent';
 import { ask } from '../components/Ask';
 import { RememberButton } from '../components/Memory';
 import { MsgTime } from '../components/MsgTime';
+
+const discard = (attachment: Attachment) => void hub.call('attachments.discard', { attachment }).catch(() => undefined);
+// A conversation deleted, here or in another window: what was written for it and not sent goes with it.
+hub.on('deleted', (d: { id?: string }) => d?.id && dropUnsent(d.id, discard));
+
+/** Whether the last thing the user did was a tap on the screen (not a click, not a key). */
+let tapped = false;
+for (const ev of ['pointerdown', 'keydown']) window.addEventListener(ev, (e) => (tapped = (e as PointerEvent).pointerType === 'touch'), true);
+
+/** The conversation a workflow belongs to: what is written for it is kept by this, the same for each of its messages. */
+const threadOf = (run: WorkflowRun) => run.config.threadId ?? run.id;
 
 type Item = { ts: number; key: string } & ({ type: 'user'; text: string; midRun?: boolean; files?: Attachment[]; delivered?: number; replies?: Reply[]; planUpdated?: boolean } | { type: 'agent'; agent: AgentRunInfo } | { type: 'divider'; line: ChatLine });
 
@@ -142,10 +156,11 @@ const confirmStop = (t: T) =>
 
 /**
  * The providers on a new chat, in one line: how many can work and how many are signed out, with a link to manage them;
- * the line opens to each provider and its state (also in its tooltip).
+ * the line opens to each provider and its state, and what is left of its quota (also in its tooltip).
  */
 function ProviderLine({ providers }: { providers: ProviderInfo[] }) {
   const t = useT();
+  const usage = useUsage();
   const [open, setOpen] = useState(false);
   if (!providers.length) return null;
   const state = (p: ProviderInfo) =>
@@ -155,9 +170,16 @@ function ProviderLine({ providers }: { providers: ProviderInfo[] }) {
   const ready = providers.filter((p) => state(p) === 'ready').length;
   const out = providers.filter((p) => state(p) === 'out').length;
   const checking = providers.filter((p) => state(p) === 'checking').length;
+  // The tightest quota behind the state; all of them, when they were read or why they could not be, in the tooltip.
+  const quota = (p: ProviderInfo) => {
+    const u = usage.find((x) => x.providerId === p.spec.id);
+    const left = state(p) === 'ready' ? quotaLeft(t, p, u) : '';
+    return left ? { left, all: [quotaText(t, u), u?.official ? t(`${msgTime(u.official.updatedAt)} 查詢`, `read ${msgTime(u.official.updatedAt)}`) : u?.officialError].filter(Boolean).join(t('，', ', ')) } : undefined;
+  };
+  const said = (p: ProviderInfo) => [word[state(p)], quota(p)?.left].filter(Boolean).join(t('，', ', '));
   return (
     <div className="home-providers">
-      <button type="button" className="home-prov-btn" aria-expanded={open} aria-controls="home-prov-list" title={providers.map((p) => `${p.spec.name}：${word[state(p)]}`).join('\n')} onClick={() => setOpen(!open)}>
+      <button type="button" className="home-prov-btn" aria-expanded={open} aria-controls="home-prov-list" title={providers.map((p) => `${p.spec.name}：${said(p)}`).join('\n')} onClick={() => setOpen(!open)}>
         <Ico i={open ? ChevronDown : ChevronRight} size={14} />
         {[t(`可用 ${ready} 家`, `${ready} available`), out ? t(`${out} 家未登入`, `${out} signed out`) : '', checking ? t('檢查登入狀態中…', 'Checking sign-ins…') : ''].filter(Boolean).join(t('，', ', '))}
       </button>
@@ -168,8 +190,8 @@ function ProviderLine({ providers }: { providers: ProviderInfo[] }) {
       {open && (
         <ul id="home-prov-list" className="home-prov-list">
           {providers.map((p) => (
-            <li key={p.spec.id} className={state(p)}>
-              <Ico i={icon[state(p)]} size={14} className={state(p) === 'checking' ? 'spin' : undefined} /> {p.spec.name} <span className="muted">{word[state(p)]}</span>
+            <li key={p.spec.id} className={state(p)} title={quota(p)?.all}>
+              <Ico i={icon[state(p)]} size={14} className={state(p) === 'checking' ? 'spin' : undefined} /> {p.spec.name} <span className="muted">{said(p)}</span>
             </li>
           ))}
         </ul>
@@ -294,16 +316,19 @@ function EarlierMessage({ run, before, providers, onImage }: { run: WorkflowRun;
 
 /**
  * An agent's question (ask_user): pick one of its answers, or "Other" to write your own; either way the box takes what
- * to add (a condition, a detail). Nothing is sent until "Send the answer" (or Ctrl+Enter in the box).
+ * to add (a condition, a detail). Nothing is sent until "Send the answer" (or Ctrl+Enter in the box); until then it is
+ * kept, also while other pages are looked at.
  */
-function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
+export function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   const t = useT();
   const answers = d.options.filter((o) => o.id === 'answer' || o.id.startsWith('answer:'));
   const actions = d.options.filter((o) => !answers.includes(o));
   // The agent gave no answers to pick from: only the box.
   const freeOnly = answers.length === 1 && answers[0].id === 'answer';
-  const [picked, setPicked] = useState<string | undefined>(freeOnly ? 'answer' : undefined);
-  const [text, setText] = useState('');
+  const begun = useUnsent(threadOf(run), (u) => (u.answer?.id === d.id ? u.answer : undefined));
+  const picked = begun?.picked ?? (freeOnly ? 'answer' : undefined);
+  const text = begun?.text ?? '';
+  const keep = (change: { picked?: string; text?: string }) => keepAnswer(threadOf(run), d.id, change);
   const [error, setError] = useState<string>();
   const [sending, setSending] = useState(false);
   const own = picked === 'answer';
@@ -311,10 +336,13 @@ function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   const send = (optionId: string, value: string) => {
     setSending(true);
     setError(undefined);
-    hub.call('workflows.decide', { id: run.id, decisionId: d.id, optionId, text: value }).catch((e) => {
-      setError(e.message);
-      setSending(false);
-    });
+    hub.call('workflows.decide', { id: run.id, decisionId: d.id, optionId, text: value }).then(
+      () => answered(threadOf(run), d.id),
+      (e) => {
+        setError(e.message);
+        setSending(false);
+      },
+    );
   };
   const submit = () => {
     if (ready) send(picked!, text);
@@ -329,7 +357,7 @@ function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
         <div className="answer-choices" role="radiogroup" aria-labelledby={qid}>
           {answers.map((o) => (
             <label key={o.id} className={cx('answer-choice', picked === o.id && 'on', o.id === 'answer' && 'own')}>
-              <input type="radio" name={qid} value={o.id} aria-label={o.label} checked={picked === o.id} onChange={() => setPicked(o.id)} />
+              <input type="radio" name={qid} value={o.id} aria-label={o.label} checked={picked === o.id} onChange={() => keep({ picked: o.id })} />
               <span>{o.label}</span>
             </label>
           ))}
@@ -340,11 +368,8 @@ function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
         aria-label={own ? t('你的回答', 'Your answer') : t('補充說明', 'Anything to add')}
         placeholder={own ? t('寫下你的回答，必填', 'Write your answer, required') : t('補充說明或額外條件，選填', 'Anything to add, such as a condition, optional')}
         value={text}
-        onChange={(e) => {
-          setText(e.target.value);
-          // Writing before picking anything: an answer of your own.
-          if (!picked && e.target.value.trim()) setPicked('answer');
-        }}
+        // Writing before picking anything: an answer of your own.
+        onChange={(e) => keep({ text: e.target.value, ...(!picked && e.target.value.trim() ? { picked: 'answer' } : {}) })}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
             e.preventDefault();
@@ -376,23 +401,31 @@ function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   );
 }
 
-function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
+export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   const t = useT();
-  const [text, setText] = useState('');
+  const begun = useUnsent(threadOf(run), (u) => (u.answer?.id === d.id ? u.answer : undefined));
+  const text = begun?.text ?? '';
+  const keep = (change: { picked?: string; text?: string; num?: string }) => keepAnswer(threadOf(run), d.id, change);
   const [error, setError] = useState<string>();
   const providers = useProviders();
   const usage = useUsage();
-  const choose = (optionId: string, value = text) => hub.call('workflows.decide', { id: run.id, decisionId: d.id, optionId, text: value }).catch((e) => setError(e.message));
-  // An option that takes a number (e.g. a new usage cap): its box opens beside the button.
-  const [entering, setEntering] = useState<string>();
-  const [num, setNum] = useState('');
+  const choose = (optionId: string, value = text) =>
+    hub.call('workflows.decide', { id: run.id, decisionId: d.id, optionId, text: value }).then(
+      () => answered(threadOf(run), d.id),
+      (e) => setError(e.message),
+    );
+  // An option that takes a number (e.g. a new usage cap): its box opens beside the button, and takes the focus then
+  // (not when the page is opened again with the number begun).
+  const entering = begun?.picked;
+  const num = begun?.num ?? '';
+  const [opened, setOpened] = useState(false);
   // "Use … instead": one button per tool, its accounts in a menu with the quota each has left.
   const switches = d.options.filter((o) => o.id.startsWith('switch:'));
   const at = d.options.findIndex((o) => o.id.startsWith('switch:'));
   return (
     <div className="decision">
       <div className="decision-q">{d.message}</div>
-      {d.allowText && <textarea rows={2} placeholder={t('給 agent 的意見，選填', 'A note for the agent, optional')} value={text} onChange={(e) => setText(e.target.value)} />}
+      {d.allowText && <textarea rows={2} placeholder={t('給 agent 的意見，選填', 'A note for the agent, optional')} value={text} onChange={(e) => keep({ text: e.target.value })} />}
       <div className="row gap wrap">
         {d.options.map((o, i) =>
           o.id.startsWith('switch:') ? (
@@ -402,8 +435,8 @@ function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
               <button
                 className={cx('btn', i === 0 && 'primary', entering === o.id && 'active')}
                 onClick={() => {
-                  setEntering(entering === o.id ? undefined : o.id);
-                  setNum(String(o.input!.value ?? ''));
+                  setOpened(true);
+                  keep({ picked: entering === o.id ? undefined : o.id, num: String(o.input!.value ?? '') });
                 }}
               >
                 {o.label}
@@ -419,7 +452,7 @@ function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
                     choose(o.id, [num, text.trim()].filter(Boolean).join('\n'));
                   }}
                 >
-                  <input type="number" className="choice-num" autoFocus min={o.input.min} max={o.input.max} value={num} onChange={(e) => setNum(e.target.value)} aria-label={o.label} />
+                  <input type="number" className="choice-num" autoFocus={opened} min={o.input.min} max={o.input.max} value={num} onChange={(e) => keep({ num: e.target.value })} aria-label={o.label} />
                   {o.input.suffix && <span className="muted">{o.input.suffix}</span>}
                   <button type="submit" className="btn primary">
                     {t('確定', 'OK')}
@@ -448,8 +481,6 @@ function missingProviders(cfg: RoleDraft, providers: ProviderInfo[]): string[] {
   }
   return [...used].filter((id) => providers.find((p) => p.spec.id === id)?.auth.state !== 'logged_in').map((id) => providerName(providers, id));
 }
-
-type Pending = { key: string; name: string; size: number; status: 'uploading' | 'ready' | 'error'; att?: Attachment; preview?: string; error?: string };
 
 const fmtSize = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 const isImg = (name: string) => /\.(png|jpe?g|gif|webp|bmp)$/i.test(name);
@@ -528,7 +559,9 @@ function compatWarnings(t: ReturnType<typeof useT>, files: Attachment[], targets
 
 const KIND_ICON: Record<string, LucideIcon> = { image: ImageIcon, 'image-other': ImageIcon, pdf: FileText, office: FileSpreadsheet, 'legacy-office': FileText, notebook: NotebookPen, archive: FileArchive, audio: FileAudio, video: FileVideo, text: FileText, binary: File };
 
-function Composer({
+export function Composer({
+  draftKey,
+  focusOnOpen,
   draft,
   providers,
   disabled,
@@ -542,6 +575,7 @@ function Composer({
   compact,
   onSafety,
   onAdvisor,
+  flow,
   runState,
   onPause,
   onResume,
@@ -550,6 +584,10 @@ function Composer({
   unassigned,
   extra,
 }: {
+  /** Where its text and files are kept until they are sent (unsent.ts). */
+  draftKey: string;
+  /** The page opened to write in it (a new chat): the cursor goes into the box. */
+  focusOnOpen?: boolean;
   draft: RoleDraft;
   providers: ProviderInfo[];
   disabled: boolean;
@@ -563,6 +601,7 @@ function Composer({
   compact?: boolean;
   onSafety?: (v: { permission?: PermissionLevel; isolation?: boolean }) => void;
   onAdvisor?: (v: AdvisorConfig) => void;
+  flow?: FlowControl;
   /** The send button becomes pause while agents work, and resume while paused. */
   runState?: 'running' | 'paused';
   /** Shown after the role pills (the shared-context pie). */
@@ -573,13 +612,13 @@ function Composer({
   /** Nothing can be assigned (no provider signed in): the roles summary says so instead of naming providers. */
   unassigned?: boolean;
   /** Resume; what the user typed meanwhile is passed to the agents. */
-  onResume?: (note: string) => void;
+  onResume?: (note: string) => Promise<boolean>;
   /** While agents work: hand a message (and files) to them right away. */
   onSay?: (text: string, attachments: Attachment[]) => Promise<boolean>;
 }) {
   const t = useT();
-  const [text, setText] = useState('');
-  const [files, setFiles] = useState<Pending[]>([]);
+  const text = useUnsent(draftKey, (u) => u.text);
+  const files = useUnsent(draftKey, (u) => u.files);
   const [dragging, setDragging] = useState(false);
   // The send button's right-click menu (a shortcut to stopping the workflow), above the button: a menu by the keyboard
   // too (Esc or Tab closes it and the focus goes back to the button); a click outside closes it.
@@ -620,29 +659,24 @@ function Composer({
     ro.observe(el);
     return () => ro.disconnect();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const el = ref.current;
+    // Not when a tap opened it (the screen's keyboard would come up), nor in a window one is not working in (VS Code's
+    // side bar opening while one types in the editor).
+    if (!focusOnOpen || !el || tapped || !document.hasFocus()) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const update = (key: string, patch: Partial<Pending>) => setFiles((cur) => cur.map((f) => (f.key === key ? { ...f, ...patch } : f)));
-  const addFiles = (list: FileList | File[]) => {
-    for (const file of Array.from(list)) {
-      const key = Math.random().toString(36).slice(2);
-      const name = file.name || `pasted-${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}.png`;
-      const preview = file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined;
-      setFiles((cur) => [...cur, { key, name, size: file.size, status: 'uploading', preview }]);
-      readBase64(file)
-        .then((data) => hub.call<Attachment>('attachments.upload', { name, mime: file.type, data }))
-        .then((att) => update(key, { status: 'ready', att, name: att.name }))
-        .catch((e) => update(key, { status: 'error', error: e.message }));
-    }
-  };
+  const addFiles = (list: FileList | File[]) => attach(draftKey, Array.from(list), async (file, name) => hub.call<Attachment>('attachments.upload', { name, mime: file.type, data: await readBase64(file) }), discard);
   const pick = async () => {
     if (!canPickFiles) return input.current?.click();
     const atts = await hub.call<Attachment[]>('attachments.pick').catch(() => []);
-    setFiles((cur) => [...cur, ...atts.map((att) => ({ key: Math.random().toString(36).slice(2), name: att.name, size: att.size, status: 'ready' as const, att }))]);
+    keepUnsent(draftKey, (u) => ({ files: [...u.files, ...atts.map((att) => ({ key: Math.random().toString(36).slice(2), name: att.name, size: att.size, status: 'ready' as const, att }))] }));
   };
   const remove = (f: Pending) => {
-    if (f.att) void hub.call('attachments.discard', { attachment: f.att });
-    if (f.preview) URL.revokeObjectURL(f.preview);
-    setFiles((cur) => cur.filter((x) => x.key !== f.key));
+    if (f.att) discard(f.att);
+    takeOut(draftKey, [f]);
   };
 
   // Model lists of the roles' providers, for what each model can read (only while files are attached).
@@ -661,26 +695,20 @@ function Composer({
     const ready = files.filter((f) => f.status === 'ready' && f.att).map((f) => f.att!);
     if (runState === 'running' && onSay) {
       if (uploading || (!text.trim() && !ready.length)) return;
-      if (await onSay(text.trim(), ready)) {
-        files.forEach((f) => f.preview && URL.revokeObjectURL(f.preview));
-        setText('');
-        setFiles([]);
-      }
+      if (await onSay(text.trim(), ready)) sent(draftKey, text, files);
       return;
     }
     // Paused: Enter does what the ▶ button does (resume, with what was typed), not start a second message on this chat.
     if (runState === 'paused' && onResume) {
-      if (!text.trim()) return;
-      onResume(text.trim());
-      setText('');
+      if (text.trim()) await resume();
       return;
     }
     if (!text.trim() || disabled || busy || uploading) return;
-    if (await onSend(text.trim(), ready)) {
-      files.forEach((f) => f.preview && URL.revokeObjectURL(f.preview));
-      setText('');
-      setFiles([]);
-    }
+    if (await onSend(text.trim(), ready)) sent(draftKey, text, files);
+  };
+  // (Files stay in the box: they go with the next message.)
+  const resume = async () => {
+    if (await onResume?.(text.trim())) sent(draftKey, text);
   };
 
   return (
@@ -725,7 +753,7 @@ function Composer({
         disabled={disabled}
         placeholder={placeholder}
         value={text}
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => keepUnsent(draftKey, () => ({ text: e.target.value }))}
         onPaste={(e) => {
           if (e.clipboardData.files.length) {
             e.preventDefault();
@@ -755,7 +783,7 @@ function Composer({
             e.target.value = '';
           }}
         />
-        <RolePills draft={draft} providers={providers} onOpen={onOpenRoles} preview={preview} compact={compact} onSafety={onSafety} onAdvisor={onAdvisor} unassigned={unassigned} />
+        <RolePills draft={draft} providers={providers} onOpen={onOpenRoles} preview={preview} compact={compact} onSafety={onSafety} onAdvisor={onAdvisor} unassigned={unassigned} flow={flow} />
         {extra}
         {/* Right-click while it runs or is paused: a shortcut to stopping it (the header's 停止 is the way in view; both
             ask the same question). */}
@@ -780,10 +808,7 @@ function Composer({
         ) : runState === 'paused' ? (
           <button
             className="send resume"
-            onClick={() => {
-              onResume?.(text.trim());
-              setText('');
-            }}
+            onClick={() => void resume()}
             title={text.trim() ? t('繼續，並把輸入的內容交給 agent', 'Resume and pass what you typed to the agents') : t('繼續', 'Resume')}
             aria-label={t('繼續', 'Resume')}
           >
@@ -827,6 +852,11 @@ function UserMessage({ run, text, active, config }: { run: WorkflowRun; text: st
   const [value, setValue] = useState(text);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  // The settings chosen for the next message went with it (`config`).
+  const resent = (id: string) => {
+    keepUnsent(threadOf(run), () => ({ settings: undefined }));
+    navigate(`run/${id}`);
+  };
   if (!editing)
     return (
       <div className="user-msg-wrap">
@@ -856,7 +886,7 @@ function UserMessage({ run, text, active, config }: { run: WorkflowRun; text: st
                 if (active && !(await ask(t('重新送出會停止目前的工作流，用同一則訊息重新執行。要繼續嗎？', 'Re-sending stops the current workflow and runs the same message again. Continue?')))) return;
                 setBusy(true);
                 try {
-                  navigate(`run/${await hub.call<string>('workflows.edit', { id: run.id, goal: text, config })}`);
+                  resent(await hub.call<string>('workflows.edit', { id: run.id, goal: text, config }));
                 } catch (e) {
                   setBusy(false);
                   await ask((e as Error).message, { ok: t('知道了', 'OK') });
@@ -873,8 +903,7 @@ function UserMessage({ run, text, active, config }: { run: WorkflowRun; text: st
     setBusy(true);
     setError(undefined);
     try {
-      const id = await hub.call<string>('workflows.edit', { id: run.id, goal: value, config });
-      navigate(`run/${id}`);
+      resent(await hub.call<string>('workflows.edit', { id: run.id, goal: value, config }));
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -1197,7 +1226,10 @@ export function Chat({ id }: { id?: string }) {
   const [draft, setDraft] = useState<RoleDraft | null>(null);
   const [rolesOpen, setRolesOpen] = useState(false);
   const [error, setError] = useState<string>();
-  const [sending, setSending] = useState(false);
+  // What is written here and not sent is kept by the conversation (its next message is another page). By `id`, not by
+  // whether the workflow is there: until an existing conversation is loaded it is not the new-chat page.
+  const draftKey = id ? threadKey || id : NEW_CHAT;
+  const sending = useUnsent(draftKey, (u) => !!u.sending);
   const [lightbox, setLightbox] = useState<string>();
   const [agentMap, setAgentMap] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
@@ -1223,8 +1255,9 @@ export function Chat({ id }: { id?: string }) {
     read: () => hub.call('settings.get'),
     makeDefault: () => defaultDraft(latest.current.providers, latest.current.host?.defaultCwd ?? ''),
     set: (d) => {
-      const cwd = latest.current.host?.defaultCwd;
-      setDraft((cur) => cur ?? (!d.cwd && cwd ? { ...d, cwd } : d));
+      const cwd = d.cwd || latest.current.host?.defaultCwd || '';
+      // (settingsOf: an earlier version saved a message's own fields with them.)
+      setDraft((cur) => cur ?? { ...settingsOf(d), cwd, ...unsentOf(NEW_CHAT).settings });
     },
     fail: setDraftError,
   });
@@ -1276,7 +1309,6 @@ export function Chat({ id }: { id?: string }) {
     follow.current = atEnd(el);
     setAway(!follow.current);
   };
-  const preview = useAssignPreview(run ? null : draft, providers);
 
   // Content that grows on its own (a card's records arriving, a live step) keeps a following view at the bottom.
   const lastInput = useRef(0);
@@ -1294,10 +1326,19 @@ export function Chat({ id }: { id?: string }) {
     if (follow.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
   });
 
-  const updateDraft = (d: RoleDraft) => {
+  // The user's own setup, once another flow was picked over it (`own` below), to come back to with 「原本的設定」: a
+  // conversation's is kept while the app runs, the one for new conversations in the settings (here too, until the saved
+  // one arrives). A conversation without one of its own, such as one started in that flow, goes back to the latter.
+  const ownNew = useRef<Setup | undefined>(undefined);
+  const ownKept = useUnsent(draftKey, (u) => u.own);
+  const before = (run ? ownKept : ownNew.current) ?? settings.flowBefore;
+  const updateDraft = (d: RoleDraft, own?: RoleDraft) => {
     setDraft(d);
-    // What is for one conversation only (whole-computer access, the security check) is not kept for new ones.
-    void saveSettings({ draft: forNewConversations(d) });
+    if (own) ownNew.current = forNewConversations(setupOf(own));
+    keepUnsent(NEW_CHAT, () => ({ settings: onceOnly(d) }));
+    // What is for one conversation only (whole-computer access, the security check, an independent review) is not kept
+    // for new ones.
+    saveSettings({ draft: forNewConversations(d, settings.draft ?? ownNew.current), ...(own ? { flowBefore: ownNew.current } : {}) }).catch((e) => setError((e as Error).message));
   };
 
   const active = !!run && (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human');
@@ -1305,7 +1346,11 @@ export function Chat({ id }: { id?: string }) {
   // In a conversation the settings stay editable: a running workflow takes them from the next agent on,
   // a finished one uses them for the follow-up message.
   const [runDraft, setRunDraft] = useState<RoleDraft | null>(null);
-  useEffect(() => setRunDraft(null), [id]);
+  // Chosen for the next message, so kept with its text: opening the conversation again shows both.
+  useEffect(() => {
+    const kept = run && unsentOf(draftKey).settings;
+    setRunDraft(kept ? withKept(run.config, kept, active) : null);
+  }, [id, !!run]); // eslint-disable-line react-hooks/exhaustive-deps
   const runShown: RoleDraft | null = run ? (runDraft ?? run.config) : draft;
   // An isolated run's config points at its temporary copy; follow-ups start from the user's project (see send), so
   // the composer and the settings show that folder too, unless another one was picked.
@@ -1314,26 +1359,34 @@ export function Chat({ id }: { id?: string }) {
     () => (run && runShown && origCwd && runShown.cwd === run.config.cwd ? { ...runShown, cwd: origCwd } : runShown),
     [run, runShown, origCwd],
   );
-  const changeSettings = (d: RoleDraft) => {
-    if (!run) return updateDraft(d);
+  // Who automatic assignment would pick for the next message: a new one, or the follow-up of one that is over.
+  const preview = useAssignPreview(active ? null : shown, providers);
+  const changeSettings = (d: RoleDraft, own?: RoleDraft) => {
+    if (!run) return updateDraft(d, own);
     setRunDraft(d);
+    keepUnsent(draftKey, () => ({ settings: forNextMessage(d, run.config, active), ...(own ? { own: setupOf(own) } : {}) }));
     if (active) {
-      hub.call('workflows.updateConfig', { id: run.id, patch: runPatch(d) }).catch((e) => setError((e as Error).message));
+      hub.call('workflows.updateConfig', { id: run.id, patch: runPatch(d, run.config) }).catch((e) => setError((e as Error).message));
     }
-  };
-  const runPatch = (d: RoleDraft) => {
-    const { plan, implement, subagents, permission, contextSharing, context, assignment, advisor, extraDirs, verify, limits } = d;
-    return { plan, implement, subagents, permission, contextSharing, context, assignment, advisor, extraDirs: extraDirs ?? [], verify, limits };
   };
   const applyNow = () => {
     if (!run) return;
     hub
-      .call('workflows.updateConfig', { id: run.id, patch: runPatch(runDraft ?? run.config), restart: true })
+      .call('workflows.updateConfig', { id: run.id, patch: runPatch(runDraft ?? run.config, run.config), restart: true })
       .then(() => setRolesOpen(false))
       .catch((e) => setError((e as Error).message));
   };
-  // Errors found before sending: the user decides to send anyway or fix them first.
+  // Found before sending, an error or a warning to ask about (another chat's workflow in the same folder): the user
+  // decides to send anyway or not yet. Leaving the page with the question open is "not yet".
   const [pre, setPre] = useState<{ items: PreflightItem[]; decide: (go: boolean) => void }>();
+  useEffect(() => () => pre?.decide(false), [pre]);
+  const here = useRef(true);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
   const dryRun = async () => {
     if (!draft?.cwd) return;
     setRolesOpen(false);
@@ -1350,9 +1403,8 @@ export function Chat({ id }: { id?: string }) {
     setError(undefined);
     let config: WorkflowConfig;
     if (run) {
-      const base = runDraft ?? run.config;
       config = {
-        ...base,
+        ...settingsOf(runDraft ?? run.config),
         // An isolated run worked in a temporary copy; follow-ups start from the user's project (unless a new folder was picked).
         cwd: runDraft && runDraft.cwd !== run.config.cwd ? runDraft.cwd : (run.worktree?.origCwd ?? run.config.cwd),
         title: goal.split('\n')[0].slice(0, 60),
@@ -1394,15 +1446,18 @@ export function Chat({ id }: { id?: string }) {
       }, 50);
       return false;
     }
-    setSending(true);
+    keepUnsent(draftKey, () => ({ sending: true }));
     try {
       const checks = await hub.call<PreflightItem[]>('workflows.preflight', { config }).catch(() => [] as PreflightItem[]);
-      if (checks.some((c) => c.level === 'error')) {
+      if (checks.some((c) => c.level === 'error' || c.ask)) {
+        // The page was left while it was checked: nobody to ask, so it is not sent (what was written is kept).
+        if (!here.current) return false;
         const go = await new Promise<boolean>((resolve) => setPre({ items: checks, decide: resolve }));
         setPre(undefined);
         if (!go) return false;
       }
       const newId = await hub.call<string>('workflows.start', { config });
+      keepUnsent(draftKey, () => ({ settings: undefined }));
       follow.current = true;
       // The next new conversation starts at Full auto again; this one keeps whole-computer access in its own config.
       if (draft?.permission === 'full') setDraft({ ...draft, permission: 'auto' });
@@ -1412,7 +1467,7 @@ export function Chat({ id }: { id?: string }) {
       setError((e as Error).message);
       return false;
     } finally {
-      setSending(false);
+      keepUnsent(draftKey, () => ({ sending: false }));
     }
   };
 
@@ -1427,15 +1482,18 @@ export function Chat({ id }: { id?: string }) {
     ) : (
       <div className="center-fill muted">{t('載入中…', 'Loading…')}</div>
     );
-  // Providers that will see the attachments: auto picks (before the run) or the configured roles.
+  // Providers that will see the attachments: whom auto picks for the next message, or the configured roles.
+  const auto = !active && isAuto(shown);
   const roleProviders = ((): RoleTarget[] => {
-    const a = !run && isAuto(shown) ? preview.result : undefined;
+    const a = auto ? preview.result : undefined;
     // Auto picks run each provider's default model; configured roles may name their own.
     const of = (picked: string | undefined, role: { provider?: string; model?: string } | null | undefined): RoleTarget | undefined =>
       picked ? { provider: picked } : role?.provider ? { provider: role.provider, model: role.model } : undefined;
     const list: (RoleTarget | undefined)[] = [];
-    if (shown.plan.enabled) list.push(of(a?.plan.author, shown.plan.author), shown.plan.reviewer ? of(a?.plan.reviewer, shown.plan.reviewer) : undefined);
-    if (shown.implement.enabled) list.push(of(a?.implement.author, shown.implement.author), shown.implement.reviewer ? of(a?.implement.reviewer, shown.implement.reviewer) : undefined);
+    // An independent review runs its reviewer alone, whatever the other stages say.
+    if (shown.review) list.push(of(a?.implement.reviewer, shown.implement.reviewer ?? shown.implement.author));
+    if (!shown.review && shown.plan.enabled) list.push(of(a?.plan.author, shown.plan.author), shown.plan.reviewer ? of(a?.plan.reviewer, shown.plan.reviewer) : undefined);
+    if (!shown.review && shown.implement.enabled) list.push(of(a?.implement.author, shown.implement.author), shown.implement.reviewer ? of(a?.implement.reviewer, shown.implement.reviewer) : undefined);
     return list.filter((x): x is RoleTarget => !!x);
   })();
   // No provider signed in at all (a new chat): one empty state says so and leads to signing in; the notes that would say
@@ -1497,12 +1555,12 @@ export function Chat({ id }: { id?: string }) {
       )}
       {error && <div className="note err">{error}</div>}
       {pre && (
-        <div className="note err">
+        <div className={cx('note', pre.items.some((c) => c.level === 'error') ? 'err' : 'warn')} role="alert">
           <div>{t('送出前的預檢發現問題：', 'The check before sending found problems:')}</div>
           <PreflightList items={pre.items} />
           <div className="row gap">
             <button className="btn small" onClick={() => pre.decide(false)}>
-              {t('先不送，我去處理', 'Not yet, I will fix it')}
+              {pre.items.some((c) => c.level === 'error') ? t('先不送，我去處理', 'Not yet, I will fix it') : t('先不送', 'Not yet')}
             </button>
             <button className="btn small danger" onClick={() => pre.decide(true)}>
               {t('仍然送出', 'Send anyway')}
@@ -1512,6 +1570,8 @@ export function Chat({ id }: { id?: string }) {
       )}
       {!run && !noProvider && preview.error && <div className="note warn">{preview.error}</div>}
       <Composer
+        draftKey={draftKey}
+        focusOnOpen={!id}
         draft={shown}
         providers={providers}
         preview={run ? undefined : preview.result}
@@ -1524,7 +1584,14 @@ export function Chat({ id }: { id?: string }) {
         onPause={() => run && hub.call('workflows.pause', { id: run.id }).catch((e) => setError((e as Error).message))}
         onStop={() => void stopRun()}
         unassigned={unassigned}
-        onResume={(note) => run && hub.call('workflows.resume', { id: run.id, note }).catch((e) => setError((e as Error).message))}
+        onResume={(note) =>
+          run
+            ? hub.call('workflows.resume', { id: run.id, note }).then(
+                () => true,
+                (e) => (setError((e as Error).message), false),
+              )
+            : Promise.resolve(false)
+        }
         onSay={(text, attachments) =>
           run
             ? hub.call('workflows.say', { id: run.id, text, attachments }).then(
@@ -1537,6 +1604,7 @@ export function Chat({ id }: { id?: string }) {
         // VS Code keeps the composer minimal: attach, permission, roles.
         compact={host?.host === 'vscode'}
         onAdvisor={(advisor) => changeSettings({ ...shown, advisor })}
+        flow={{ before, running: active ? (run.config.review ? 'review' : 'build') : undefined, onChange: changeSettings }}
         extra={run ? <ContextPie run={run} providers={providers} /> : undefined}
         onSafety={(v) => changeSettings({ ...shown, ...(v.permission ? { permission: v.permission } : {}), ...(v.isolation !== undefined && !active ? { isolation: v.isolation ? 'worktree' : 'none' } : {}) })}
         placeholder={
@@ -1551,6 +1619,9 @@ export function Chat({ id }: { id?: string }) {
               : t('描述要完成的任務…', 'Describe the task…')
         }
       />
+      {/* Where the next message starts a workflow (one at work already has its accounts), and once it is known whom auto
+          assignment would pick. */}
+      {!active && !noProvider && !(auto && !preview.result) && <QuotaLine ids={quotaUsers(shown, roleProviders.map((r) => r.provider))} providers={providers} onOpen={() => setRolesOpen(true)} />}
     </>
   );
 
@@ -1732,7 +1803,7 @@ export function Chat({ id }: { id?: string }) {
                           <a href={`#/run/${run.config.replaces}`}>{t('查看原版本', 'See the original')}</a>
                         </div>
                       )}
-                      <UserMessage run={run} text={it.text} active={active} config={runDraft ? { ...run.config, ...runDraft } : run.config} />
+                      <UserMessage run={run} text={it.text} active={active} config={runDraft ? withSettings(run.config, runDraft) : run.config} />
                       {run.replacedBy && (
                         <div className="note small edit-link">
                           {t('這則訊息已重新送出。', 'This message was re-sent.')} <a href={`#/run/${run.replacedBy}`}>{t('前往新版本', 'Go to the new version')}</a>
@@ -1843,21 +1914,27 @@ export function Chat({ id }: { id?: string }) {
           lockSecurity={active}
           onApplyNow={active ? applyNow : undefined}
           onDryRun={!run ? dryRun : undefined}
+          runId={run?.id}
           notice={
             active
               ? t(
-                  '這段對話正在執行，改動在下一個開始的 agent 回合生效，按「立即重新派發」可馬上生效。模型、推理強度、權限、驗收與限制在下一個開始的 agent 回合生效，正在工作的 agent 不受影響。Skill 與角色指示要新開的對話才生效，接續中的對話不重送。按「立即重新派發」時，受影響的 agent 會停下並用新設定重新派發。你中途送出的訊息會立即送到正在工作的 agent。',
-                  'This conversation is running: changes apply from the next agent turn that starts, or now with "Re-dispatch now". Model, effort, permission, verification and limits apply from the next agent turn that starts; working agents keep theirs. Skills and role instructions apply to new conversations; a continued one is not sent them again. "Re-dispatch now" has affected agents stop and re-dispatch with the new settings. Messages you send mid-run reach the working agents right away.',
+                  '這段對話正在執行，改動在下一個開始的 agent 回合生效，按「立即重新派發」可馬上生效。模型、推理強度、權限、驗收與限制在下一個開始的 agent 回合生效，正在工作的 agent 不受影響。換成獨立審查或從獨立審查換走，從下一則訊息起生效。Skill 與角色指示要新開的對話才生效，接續中的對話不重送。按「立即重新派發」時，受影響的 agent 會停下並用新設定重新派發。你中途送出的訊息會立即送到正在工作的 agent。',
+                  'This conversation is running: changes apply from the next agent turn that starts, or now with "Re-dispatch now". Model, effort, permission, verification and limits apply from the next agent turn that starts; working agents keep theirs. Switching to or from an independent review applies from the next message. Skills and role instructions apply to new conversations; a continued one is not sent them again. "Re-dispatch now" has affected agents stop and re-dispatch with the new settings. Messages you send mid-run reach the working agents right away.',
                 )
               : run
                 ? t('變更會套用到你在這段對話接著送出的訊息。', 'Changes apply to the next message you send in this conversation.')
                 : undefined
           }
           canPickFolder={!!host?.canPickFolder}
+          before={before}
           onChange={changeSettings}
           onClose={() => setRolesOpen(false)}
           onReuse={() => {
-            if (run) updateDraft({ ...shown, cwd: run.worktree?.origCwd ?? run.config.cwd });
+            if (run) {
+              const d = forNewConversations({ ...shown, cwd: run.worktree?.origCwd ?? run.config.cwd });
+              // The user's own setup for new conversations is kept when this one brings another flow.
+              updateDraft(d, draft && flowInUse(draft) === 'custom' && flowInUse(d) !== 'custom' ? draft : undefined);
+            }
             setRolesOpen(false);
             navigate('new');
           }}

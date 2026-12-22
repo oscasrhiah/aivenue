@@ -1,0 +1,103 @@
+// The message box and what stands around it (packages/ui/src/pages/Chat.tsx), drawn without a browser: what was written
+// and not sent (unsent.ts) shows again when its page is drawn anew.
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { build } from 'esbuild';
+import { test } from './lib/test-shard.mjs';
+
+const require = createRequire(import.meta.url);
+const out = await build({
+  stdin: {
+    contents: `export { Composer, Decision, Question } from './packages/ui/src/pages/Chat';
+      export { flowEntries } from './packages/ui/src/components/FlowMenu';
+      export { applyReview, applyStandard, pickFlow } from './packages/core/src/flowMode';
+      export * as U from './packages/ui/src/unsent';`,
+    resolveDir: process.cwd(),
+    loader: 'ts',
+  },
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  write: false,
+  logLevel: 'silent',
+  jsx: 'automatic',
+  external: ['react', 'react-dom', 'react/jsx-runtime', 'lucide-react'],
+  loader: { '.svg': 'text', '.png': 'text' },
+});
+// The page's connection, used only when something is pressed.
+globalThis.window = { __AIVENUE__: { wsUrl: 'ws://127.0.0.1:1/ws' }, addEventListener: () => undefined };
+globalThis.WebSocket = class {};
+const mod = { exports: {} };
+new Function('require', 'module', 'exports', out.outputFiles[0].text)(require, mod, mod.exports);
+const { applyReview, applyStandard, Composer, Decision, flowEntries, pickFlow, Question, U } = mod.exports;
+const React = require('react');
+const { renderToStaticMarkup } = require('react-dom/server');
+const draw = (component, props) => renderToStaticMarkup(React.createElement(component, props));
+
+const stage = { enabled: true, author: { provider: 'claude' }, reviewer: { provider: 'codex' }, maxRounds: 3, humanGate: false };
+const setup = { cwd: 'C:/p', plan: stage, implement: stage, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 1 } };
+const run = (id, threadId) => ({ id, config: { ...setup, threadId } });
+
+test('回到對話時，輸入框的文字與附件照原樣畫出來：依對話，同一段對話的每一則訊息都是同一份；別段對話和新對話是各自的；檢查途中回來，送出鈕是關的', () => {
+  const box = (draftKey, busy = false) => draw(Composer, { draftKey, draft: setup, providers: [], disabled: false, placeholder: '', onSend: async () => true, onOpenRoles: () => undefined, busy, canPickFiles: false, roleProviders: [] });
+  assert.doesNotMatch(box('t1'), /第二則訊息|shot\.png/);
+  U.keepUnsent('t1', () => ({ text: '第二則訊息', files: [{ key: 'a', name: 'shot.png', size: 2048, status: 'ready', preview: 'blob:x' }] }));
+  assert.match(box('t1'), /<img src="blob:x"[\s\S]*shot\.png[\s\S]*第二則訊息<\/textarea>/);
+  assert.doesNotMatch(box('t1'), /class="send" disabled/);
+  assert.match(box('t1', true), /class="send" disabled/);
+  assert.doesNotMatch(box('t2') + box(U.NEW_CHAT), /第二則訊息|shot\.png/);
+});
+
+test('回到問題或決定時，選的答案、寫的文字與輸入到一半的數字都在；只有自己寫的那一題，不用先選', () => {
+  const answers = [{ id: 'answer:0', label: '要' }, { id: 'answer:1', label: '不要' }, { id: 'answer', label: '其他' }, { id: 'abort', label: '停止工作流' }];
+  const ask = (id, r = run('r2', 'r1'), options = answers) => draw(Question, { run: r, d: { id, stage: 'implement', message: '？', options, allowText: true, question: true } });
+  const chosen = (html) => [...html.matchAll(/<input type="radio"[^>]*>/g)].map((m) => (/checked/.test(m[0]) ? 1 : 0)).join('');
+  assert.equal(chosen(ask('q1')), '000');
+  U.keepAnswer('r1', 'q1', { picked: 'answer:1', text: '先不要' });
+  assert.equal(chosen(ask('q1')), '010');
+  assert.match(ask('q1'), /先不要<\/textarea>/);
+  assert.equal(chosen(ask('q2')) + chosen(ask('q1', run('r3'))), '000000', 'another question, another conversation');
+  assert.match(ask('q3', run('r2', 'r1'), [answers[2], answers[3]]), /placeholder="寫下你的回答，必填"/);
+
+  const cap = { id: 'raise', label: '調整上限', input: { min: 1, max: 100, value: 95, suffix: '%' } };
+  const decide = (id) => draw(Decision, { run: run('r2', 'r1'), d: { id, stage: 'run', message: '？', options: [cap, answers[3]], allowText: true } });
+  assert.doesNotMatch(decide('d1'), /choice-num/);
+  U.keepAnswer('r1', 'd1', { picked: 'raise', num: '90', text: '這週先這樣' });
+  assert.match(decide('d1'), /這週先這樣<\/textarea>[\s\S]*class="choice-num"[^>]*value="90"/);
+  assert.doesNotMatch(decide('d1'), /autofocus/i, 'coming back does not take the focus');
+});
+
+test('流程選單：標出目前用的；換過流程後第一項才叫「原本的設定」，寫的是換回去誰在裡面工作；會改到權限的寫出改成什麼；執行中說明獨立審查從下一則訊息起', () => {
+  const providers = [{ spec: { id: 'claude', name: 'Claude Code' } }, { spec: { id: 'codex', name: 'Codex' } }];
+  const own = { ...setup, permission: 'auto', verify: { enabled: true, by: 'planner' } };
+  const solo = { id: 'p1', name: '自己來', config: { ...own, plan: { ...stage, enabled: false }, implement: { ...stage, author: { provider: 'codex' }, reviewer: null }, verify: undefined, permission: 'ask' } };
+  const list = (draft, before, running) => flowEntries((z) => z, draft, before, [solo], providers, running).map((e) => `${e.on ? '*' : ''}${e.label}｜${e.hint}`);
+  const mine = '4 個角色。計畫：Claude Code，審查 Codex；實作：Claude Code，審查 Codex；目標驗收：Claude Code';
+  const first = list(own);
+  assert.equal(first[0], `*自訂｜${mine}`);
+  assert.match(first[1], /^標準｜2 個角色。沒有計畫階段[\s\S]*最多 2 輪；不做目標驗收、不開子 agent$/);
+  assert.match(first[2], /^獨立審查｜1 個角色。只審查、不實作/);
+  assert.equal(first[3], '自己來｜1 個角色。實作：Codex；權限改成「手動核准」');
+  // An older setup still remembered says nothing while the user's own one is in use.
+  assert.equal(list(own, solo.config)[0], `*自訂｜${mine}`);
+  assert.deepEqual(list(applyStandard(own), own).slice(0, 2).map((x) => x.split('｜')[0]), ['原本的設定', '*標準']);
+  assert.equal(list(applyStandard(own), own)[0], `原本的設定｜${mine}`);
+  // In that flow, but nothing is remembered (settings of an earlier version): "Custom", of what it would be.
+  assert.equal(list(applyStandard(own))[0], '自訂｜2 個角色。實作：Claude Code，審查 Codex');
+  // While it builds, a review waits for the next message; while it reviews, it is what is going on.
+  assert.match(list(own, own, 'build')[2], /^獨立審查｜1 個角色。下一則訊息起只審查/);
+  assert.match(list(applyReview(own), own, 'review')[2], /^\*獨立審查｜1 個角色。只審查、不實作/);
+  // On a preset: it is the one in use, and going back changes the permission too.
+  const picked = list(pickFlow(own, solo), own);
+  assert.deepEqual([picked[0], picked[3]], [`原本的設定｜${mine}；權限改成「全自動」`, '*自己來｜1 個角色。實作：Codex']);
+  assert.match(list({ ...own, assignment: { mode: 'auto' } })[0], /4 個角色，自動指派。目標驗收$/);
+});
+
+test('輸入框的流程按鈕開啟選單，按鈕上的字照舊：標準時不寫「標準模式」，提示裡才有；沒有可以換的地方時照舊開設定視窗', () => {
+  const button = (flow) => /<button[^>]*wf-btn[\s\S]*?<\/button>/.exec(draw(Composer, { draftKey: 'x', draft: applyStandard(setup), providers: [], disabled: false, placeholder: '', onSend: async () => true, onOpenRoles: () => undefined, busy: false, canPickFiles: false, roleProviders: [], flow }))[0];
+  const menu = button({ onChange: () => undefined });
+  assert.match(menu, /aria-haspopup="menu" aria-expanded="false"/);
+  assert.match(menu, /title="[^"]*標準模式/);
+  assert.doesNotMatch(menu.replace(/<button[^>]*>/, ''), /標準/);
+  assert.match(button(undefined), /aria-haspopup="dialog"/);
+});

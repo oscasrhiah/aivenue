@@ -179,9 +179,12 @@ export class UsageTracker {
     this.changed();
   }
 
-  /** Usage per provider. `refresh` re-reads official quotas now instead of using the last reading (≤ 2 min old). */
-  async summary(specs: ProviderSpec[], o: { refresh?: boolean } = {}): Promise<ProviderUsage[]> {
-    const official = await Promise.all(specs.map((spec) => (spec.quota ? this.readOfficial(spec, o.refresh) : Promise.resolve(undefined))));
+  /**
+   * Usage per provider. `refresh` re-reads official quotas now instead of using the last reading (≤ 2 min old); `last`
+   * takes the last one however old (or the one under way), so nobody is asked for it.
+   */
+  async summary(specs: ProviderSpec[], o: { refresh?: boolean; last?: boolean } = {}): Promise<ProviderUsage[]> {
+    const official = await Promise.all(specs.map((spec) => (spec.quota ? this.readOfficial(spec, o.refresh, o.last) : Promise.resolve(undefined))));
     return this.build(specs, official);
   }
 
@@ -230,9 +233,20 @@ export class UsageTracker {
     });
   }
 
-  private async readOfficial(spec: ProviderSpec, refresh?: boolean): Promise<ProviderUsage['official']> {
+  /** Quotas being read now. Who does not insist on a new reading gets this one (a page opened while the hub's first one runs). */
+  private reading = new Map<string, Promise<ProviderUsage['official']>>();
+
+  private async readOfficial(spec: ProviderSpec, refresh?: boolean, last?: boolean): Promise<ProviderUsage['official']> {
     const cached = this.official.get(spec.id);
-    if (!refresh && cached && Date.now() - cached.readAt < 120000) return cached.value;
+    if (!refresh && cached && (last || Date.now() - cached.readAt < 120000)) return cached.value;
+    const running = this.reading.get(spec.id);
+    if (!refresh && running) return running;
+    const mine = this.askOfficial(spec).finally(() => this.reading.get(spec.id) === mine && this.reading.delete(spec.id));
+    this.reading.set(spec.id, mine);
+    return mine;
+  }
+
+  private async askOfficial(spec: ProviderSpec): Promise<ProviderUsage['official']> {
     let value: ProviderUsage['official'];
     let error: string | undefined;
     if (spec.quota?.reader === 'antigravity') {

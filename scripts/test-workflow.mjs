@@ -30,13 +30,15 @@ const bundled = await build({
       export { capture, cliEnv, consoleCodePage, decodeShellOutput } from './packages/core/src/proc';
       export { runAgent } from './packages/core/src/agentRunner';
       export { BUILTIN_PROVIDERS } from './packages/core/src/providers/builtin';
-      export { applyReview, applyStandard, flowModeOf, keepFlowMark, leaveReview, matchesStandard, STANDARD_ROUNDS } from './packages/core/src/flowMode';
+      export { applyReview, applyStandard, editFlow, flowInUse, flowModeOf, keepFlowMark, matchesStandard, ownLeft, pickFlow, settingsOf, setupOf, STANDARD_ROUNDS, withSettings } from './packages/core/src/flowMode';
       export { normalizeReview, workspaceChanges, workspaceState, workspaceUnknown } from './packages/core/src/reviewTarget';
       export { DECIDE_ITEM_MAX, DECIDE_MAX, decideItems, decideProblemText, decideProblems } from './packages/core/src/reviewDecide';
-      export { draftInit, forNewConversations } from './packages/ui/src/draftInit';
+      export { draftInit, forNewConversations, forNextMessage, onceOnly, runPatch, withKept } from './packages/ui/src/draftInit';
       export { followUpGoal } from './packages/ui/src/followUp';
       export { reviewMarkdown } from './packages/ui/src/reviewText';
       export { msgTime, duration, waitKind, waitWord, askerOf, attention, attentionLabel, wfStatus, summaryWait, recentFolders, folderName, RECENT_FAILURE_MS } from './packages/ui/src/util';
+      export { lowQuotas, quotaLeft, quotaText, quotaUsers } from './packages/ui/src/quota';
+      export { UsageTracker } from './packages/core/src/usage';
       export { parseMarkdown, plain as mdPlain } from './packages/ui/src/markdown';
       export { resolveTarget as shotTarget, readPort, Cdp } from './packages/core/src/screenshot';
       export { doingNow } from './packages/ui/src/timeline';
@@ -669,6 +671,125 @@ test('訊息時間：今天只顯示時分；今年較早的加上月日；更�
   assert.match(W.msgTime(new Date(2026, 10, 16, 23, 59).getTime(), now), /^11\/16 23:59$/);
   assert.match(W.msgTime(new Date(2026, 0, 2, 8, 0).getTime(), now), /^1\/2 08:00$/);
   assert.match(W.msgTime(new Date(2025, 11, 31, 18, 45).getTime(), now), /^2025\/12\/31 18:45$/);
+});
+
+// ---------- 剩餘額度：送出前的一行與供應商清單（packages/ui/src/quota.ts） ----------
+
+const quotaNow = new Date(2026, 11, 22, 22, 16).getTime();
+const quotaAt = (h, m, day = 22) => new Date(2026, 11, day, h, m).getTime();
+const account = (id, { spec, ...over } = {}) => ({ spec: { id, name: id[0].toUpperCase() + id.slice(1), quota: { reader: 'x' }, ...spec }, authMode: 'subscription', ...over });
+/** An account's reading: [minutes, used %, resets at, label] per window, read at 22:15. */
+const reading = (id, ...windows) => ({ providerId: id, official: { updatedAt: quotaAt(22, 15), windows: windows.map(([minutes, usedPercent, resetsAt, label]) => ({ minutes, usedPercent, resetsAt, label })) } });
+const zhT = (z) => z;
+const enT = (_z, e) => e;
+
+test('剩餘額度：這則訊息會用到的帳號只要有一項剩不到一成就說出來，最少的在前，寫重置與查詢時間；剛好一成、已過重置時間、讀不到、用金鑰計費的都不說', () => {
+  const providers = ['claude', 'codex', 'gemini'].map((id) => account(id));
+  const say = (ids, usage, t = zhT) => W.lowQuotas(t, ids, providers, usage, quotaNow);
+  const codex = reading('codex', [300, 97, quotaAt(23, 20)], [10080, 88, quotaAt(8, 0, 25)]);
+  assert.deepEqual(say(['claude', 'codex', 'codex'], [reading('claude', [300, 20, quotaAt(23, 0)]), codex]), { lines: ['Codex 的 5 小時額度剩 3%，23:20 重置，22:15 查詢'], accounts: 1 });
+  assert.deepEqual(say(['codex'], [codex], enT).lines, ['Codex: 3% left of the 5-hour quota, resets 23:20, read 22:15']);
+  // Nobody of this message's accounts: another account's quota is not its business.
+  assert.deepEqual(say(['claude'], [codex]), { lines: [], accounts: 0 });
+  // The border: automatic assignment holds an account back from 90% used on; said here once less than 10% is left.
+  assert.equal(say(['codex'], [reading('codex', [300, 90, quotaAt(23, 0)])]).accounts, 0);
+  assert.deepEqual(say(['codex'], [reading('codex', [300, 90.4, quotaAt(23, 0)])]).lines, [], 'shown as 10%: not less');
+  assert.equal(say(['codex'], [reading('codex', [300, 91, quotaAt(23, 0)])]).accounts, 1);
+  assert.match(say(['codex'], [reading('codex', [300, 103, quotaAt(23, 0)])]).lines[0], /剩 0%/);
+  // The window has reset since it was read; a reset exactly now has too. Without a reset time it counts, and says none.
+  assert.deepEqual(say(['codex'], [reading('codex', [300, 97, quotaAt(22, 15)])]).lines, []);
+  assert.deepEqual(say(['codex'], [reading('codex', [300, 97, quotaNow])]).lines, []);
+  assert.deepEqual(say(['codex'], [reading('codex', [300, 97])]).lines, ['Codex 的 5 小時額度剩 3%，22:15 查詢']);
+  // No reading, or not read yet: nothing is said.
+  assert.deepEqual(say(['codex'], [{ providerId: 'codex', officialError: 'x' }]).lines, []);
+  assert.deepEqual(say(['codex', 'nobody'], []).lines, []);
+  // Paid by an API key: the subscription's quota is not what it uses.
+  assert.deepEqual(W.lowQuotas(zhT, ['codex'], [account('codex', { authMode: 'api' })], [codex], quotaNow).lines, []);
+});
+
+test('剩餘額度：好幾個帳號時最少的在前（一樣少時晚重置的在前），每一項都列出，算的是帳號數；中文與英文名稱之間留空格', () => {
+  const providers = [account('claude', { spec: { name: 'Claude Code' } }), account('codex'), account('codex~work', { spec: { name: 'Codex（工作）' } }), account('gemini')];
+  const r = W.lowQuotas(zhT, ['claude', 'codex', 'codex~work', 'gemini'], providers, [
+    reading('claude', [300, 95, quotaAt(23, 0)], [10080, 99, quotaAt(9, 0, 26), '每週額度（Opus）']),
+    reading('codex', [300, 97, quotaAt(23, 20)], [10080, 97, quotaAt(8, 0, 25)]),
+    reading('codex~work', [300, 94, quotaAt(1, 5, 23)]),
+    reading('gemini', [0, 93, quotaAt(23, 30), 'Gemini Pro'], [0, 10, quotaAt(23, 30), 'Gemini Flash']),
+  ], quotaNow);
+  assert.equal(r.accounts, 4);
+  assert.deepEqual(r.lines, [
+    'Claude Code 的每週額度（Opus）剩 1%，12/26 09:00 重置，22:15 查詢',
+    'Codex 的每週額度剩 3%，12/25 08:00 重置，22:15 查詢',
+    'Codex 的 5 小時額度剩 3%，23:20 重置，22:15 查詢',
+    'Claude Code 的 5 小時額度剩 5%，23:00 重置，22:15 查詢',
+    'Codex（工作）的 5 小時額度剩 6%，12/23 01:05 重置，22:15 查詢',
+    'Gemini 的 Gemini Pro 剩 7%，23:30 重置，22:15 查詢',
+  ]);
+});
+
+test('剩餘額度看哪些帳號：這次的角色、跨家顧問、獨立驗收者；關閉的、Claude 原生顧問、由計畫者驗收的不另外算；獨立審查沒有驗收者', () => {
+  const verify = { enabled: true, by: 'independent', verifier: { provider: 'gemini' } };
+  const advisor = { mode: 'cross', provider: 'qwen' };
+  const users = (c) => W.quotaUsers(c, ['claude', 'codex']);
+  assert.deepEqual(users({}), ['claude', 'codex']);
+  assert.deepEqual(users({ advisor, verify }), ['claude', 'codex', 'qwen', 'gemini']);
+  assert.deepEqual(users({ advisor: { mode: 'claude', provider: 'qwen' }, verify: { ...verify, enabled: false } }), ['claude', 'codex']);
+  assert.deepEqual(users({ advisor: { mode: 'off', provider: 'qwen' }, verify: { ...verify, by: 'planner' } }), ['claude', 'codex']);
+  // Left to automatic assignment: picked only when the message is sent.
+  assert.deepEqual(users({ verify: { enabled: true, by: 'independent' } }), ['claude', 'codex']);
+  assert.deepEqual(users({ review: {}, advisor, verify }), ['claude', 'codex', 'qwen']);
+});
+
+test('供應商清單的剩餘額度：寫最少的那一項；平常讀得到、這次讀不到才寫「額度無法取得」；沒有額度可查的工具、用金鑰的、還沒讀的都不寫', () => {
+  const left = (p, u, t = zhT) => W.quotaLeft(t, p, u, quotaNow);
+  const codex = account('codex');
+  assert.equal(left(codex, reading('codex', [300, 20, quotaAt(23, 0)], [10080, 12, quotaAt(8, 0, 25)])), '5 小時剩 80%');
+  assert.equal(left(codex, reading('codex', [300, 20, quotaAt(23, 0)], [10080, 88, quotaAt(8, 0, 25)])), '每週剩 12%', 'the tightest');
+  assert.equal(left(codex, reading('codex', [300, 20, quotaAt(23, 0)]), enT), '5-hour 80% left');
+  assert.equal(left(codex, { providerId: 'codex' }), '額度無法取得');
+  // An old reading whose windows have all reset: what is left now is not known.
+  assert.equal(left(codex, reading('codex', [300, 97, quotaAt(20, 0)])), '額度無法取得');
+  assert.equal(left(codex, undefined), '', 'not read yet');
+  assert.equal(left(account('codex', { authMode: 'api' }), reading('codex', [300, 97, quotaAt(23, 0)])), '');
+  const plain = account('opencode', { spec: { quota: undefined } });
+  assert.equal(left(plain, { providerId: 'opencode' }), '', 'nothing to read');
+  assert.equal(left(plain, { providerId: 'opencode', limitHit: { at: quotaNow - 3600000, message: 'limit' } }), '最近碰到額度上限');
+  assert.equal(left(plain, { providerId: 'opencode', limitHit: { at: quotaNow - 6 * 3600000, message: 'limit' } }), '');
+  // The menu of a used-up quota's decision lists every window that still holds.
+  assert.equal(W.quotaText(zhT, reading('codex', [300, 20, quotaAt(23, 0)], [10080, 50, quotaAt(8, 0, 25)]), quotaNow), '5 小時剩 80% · 每週剩 50%');
+  assert.equal(W.quotaText(zhT, reading('codex', [300, 100, quotaAt(22, 0)], [10080, 50, quotaAt(8, 0, 25)]), quotaNow), '每週剩 50%');
+});
+
+test('額度查詢：頁面在背景服務第一次查詢還沒完時開啟，用同一次查詢，不另外再問一次；之後開的頁面拿上次的數字，再舊也不去問；要求重新查詢的照樣重新查', async (ctx) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-quota-'));
+  fs.writeFileSync(path.join(dir, 'usage.json'), '{"modelsBackfilled":true}');
+  const u = new W.UsageTracker(dir, () => undefined);
+  const asked = [];
+  u.antigravity = { read: () => new Promise((r) => asked.push(r)) };
+  const specs = [{ id: 'antigravity', name: 'Antigravity', quota: { reader: 'antigravity' } }];
+  const q = (n) => ({ windows: [{ minutes: 0, usedPercent: n }], updatedAt: n });
+  const first = u.summary(specs, { refresh: true });
+  const page = u.summary(specs, { last: true });
+  assert.equal(asked.length, 1, 'the page waits for the reading under way');
+  const again = u.summary(specs, { refresh: true });
+  assert.equal(asked.length, 2, 'asked for anew');
+  asked[0](q(10));
+  assert.equal((await page)[0].official.updatedAt, 10);
+  await first;
+  const late = u.summary(specs, { refresh: true });
+  assert.equal(asked.length, 3);
+  asked[1](q(20));
+  asked[2](q(30));
+  await Promise.all([again, late]);
+  assert.equal((await u.summary(specs))[0].official.updatedAt, 30);
+  assert.equal(asked.length, 3, 'read a moment ago');
+  // An hour later: a page gets the last numbers, with the time they were read; who needs new ones has them read.
+  const at = Date.now() + 3600000;
+  ctx.mock.method(Date, 'now', () => at);
+  assert.equal((await u.summary(specs, { last: true }))[0].official.updatedAt, 30);
+  assert.equal(asked.length, 3);
+  void u.summary(specs);
+  assert.equal(asked.length, 4);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 // ---------- shared context ----------
@@ -1384,6 +1505,119 @@ test('標準模式：改掉任何角色配置就變成「自訂」；既有設�
   assert.equal(W.flowModeOf(heavyDraft()), 'custom');
 });
 
+/** What the menu beside the message box and the settings window do with a pick: the next settings, and the user's own setup kept when it is left. */
+function flowDesk(first) {
+  const desk = { now: first, own: undefined, presets: [] };
+  desk.pick = (choice) => {
+    const own = W.ownLeft(desk.now, choice, desk.presets);
+    if (own) desk.own = W.setupOf(own);
+    desk.now = W.pickFlow(desk.now, choice, { before: desk.own, reviewer: { provider: 'gemini' } });
+    return desk.now;
+  };
+  desk.edit = (patch) => (desk.now = W.editFlow(desk.now, patch));
+  desk.inUse = () => W.flowInUse(desk.now, desk.presets);
+  return desk;
+}
+/** A setup of the user's own with something set in every place a flow or a preset changes. */
+const ownSetup = () => ({ ...heavyDraft(), implement: { ...heavyDraft().implement, reviewer: null, maxRounds: 0 }, permission: 'ask', isolation: 'worktree', advisor: { mode: 'cross', provider: 'qwen' }, extraDirs: ['C:/lib'], limits: { enabled: true, maxMinutes: 30 } });
+const quick = { id: '1700000000000', name: 'Codex 自己來', config: { plan: { ...heavyDraft().plan, enabled: false }, implement: { enabled: true, author: { provider: 'codex' }, reviewer: null, maxRounds: 1, humanGate: false }, subagents: { ...heavyDraft().subagents, enabled: false }, permission: 'auto' } };
+
+test('換流程前記住原本的設定，選「原本的設定」完整換回：標準、標準再換獨立審查、常用組合、組合再換標準都一樣；資料夾照現在的', () => {
+  // One of the presets was saved while 「標準」 was on: it is the one in use, until 「標準」 itself is picked over it.
+  const calm = { id: '1700000000001', config: { ...W.setupOf(W.applyStandard(ownSetup())), permission: 'plan' } };
+  for (const way of [['standard'], ['review'], ['standard', 'review'], ['review', 'standard', 'standard'], [quick], [quick, 'standard'], ['standard', quick, 'review'], [calm], ['standard', calm], [calm, 'standard'], [calm, 'review', 'standard']]) {
+    const d = flowDesk(ownSetup());
+    d.presets = [quick, calm];
+    for (const choice of way) {
+      d.pick(choice);
+      assert.equal(d.inUse(), choice.id ?? choice, JSON.stringify(way.map((w) => w.id ?? w)));
+    }
+    d.now = { ...d.now, cwd: 'C:/other' };
+    assert.deepEqual(JSON.parse(JSON.stringify(d.pick('custom'))), { ...ownSetup(), cwd: 'C:/other' }, JSON.stringify(way.map((w) => w.id ?? w)));
+    assert.equal(d.inUse(), 'custom');
+  }
+});
+
+test('換流程只動流程：用標準時另外改的權限、顧問不會被換回；常用組合帶來自己的權限與顧問，換回時一起換掉', () => {
+  const d = flowDesk({ ...ownSetup(), permission: 'auto' });
+  d.presets = [quick];
+  d.pick('standard');
+  d.now = { ...d.now, permission: 'ask', advisor: { mode: 'off' } };
+  const back = d.pick('custom');
+  assert.deepEqual([back.permission, back.advisor.mode, back.plan.enabled, back.implement.maxRounds, back.verify.enabled], ['ask', 'off', true, 0, true]);
+  d.now = { ...back, permission: 'auto' };
+  d.pick({ ...quick, config: { ...quick.config, permission: 'plan' } });
+  assert.deepEqual([d.now.permission, d.now.advisor], ['plan', undefined]);
+  assert.deepEqual([d.pick('custom').permission, d.now.advisor], ['auto', { mode: 'off' }]);
+  // Another flow over the preset, with another reviewer: the permission is still the preset's, so it goes back too.
+  for (const mode of ['review', 'standard']) {
+    d.pick({ ...quick, config: { ...quick.config, permission: 'plan' } });
+    d.pick(mode);
+    d.edit({ implement: { ...d.now.implement, reviewer: { provider: 'qwen' } } });
+    assert.equal(d.inUse(), mode);
+    assert.equal(d.pick('custom').permission, 'auto', mode);
+  }
+});
+
+test('目前是哪一個流程：改掉配置就變成自訂，之後換別的流程記住的是改過的；組合換了人也算改過，只改權限不算；組合刪掉後是自訂', () => {
+  const d = flowDesk(ownSetup());
+  d.presets = [quick];
+  d.pick('standard');
+  d.edit({ implement: { ...d.now.implement, maxRounds: 3 } });
+  assert.equal(d.inUse(), 'custom');
+  d.pick('review');
+  assert.equal(d.own.implement.maxRounds, 3);
+  d.pick(quick);
+  d.edit({ permission: 'ask' });
+  assert.equal(d.inUse(), quick.id);
+  assert.equal(W.flowInUse(d.now, []), 'custom', 'the preset was deleted');
+  assert.equal(W.flowInUse(d.now), quick.id, 'the list is not there yet: the mark counts');
+  d.edit({ implement: { ...d.now.implement, author: { provider: 'claude' } } });
+  assert.equal(d.inUse(), 'custom');
+  assert.equal('preset' in d.now, false);
+  // The same after 「標準」 was picked over the preset and then changed: no longer anything of the preset's to put back.
+  d.pick(quick);
+  d.pick('standard');
+  d.edit({ plan: { ...d.now.plan, enabled: true } });
+  assert.deepEqual([d.inUse(), 'preset' in d.now], ['custom', false]);
+  // The preset deleted while it is in use: what it set is the user's own now, and is remembered as that.
+  d.pick(quick);
+  d.presets = [];
+  assert.equal(d.inUse(), 'custom');
+  d.pick('standard');
+  assert.deepEqual([d.own.implement.author.provider, 'preset' in d.own], ['codex', false]);
+  // A setup saved as a preset, or set alike by hand, is still the user's own: nobody picked the preset.
+  assert.equal(W.flowInUse({ ...quick.config, cwd: 'C:/p' }, [quick]), 'custom');
+});
+
+test('舊資料：以前就選了標準、沒有記住原本的設定，選「自訂」照舊只拿掉標記；獨立審查則回到原本的階段；使用中的流程不會被當成自己的設定記下', () => {
+  const old = flowDesk(W.applyStandard(heavyDraft()));
+  old.pick('custom');
+  assert.equal(old.inUse(), 'custom');
+  assert.equal(old.now.plan.enabled, false);
+  assert.equal('flow' in old.now, false);
+  const review = flowDesk({ ...W.applyReview(heavyDraft()), review: { commit: 'abc' } });
+  review.pick('standard');
+  assert.equal(review.own, undefined);
+  const left = flowDesk({ ...W.applyReview(heavyDraft()), review: { commit: 'abc' } });
+  assert.deepEqual(left.pick('custom'), heavyDraft());
+});
+
+test('只屬於一則訊息的內容不會跟著設定走：存成預設、常用組合、換回原本的設定，都不帶那則訊息的文字、附件和它接續的對話', () => {
+  const message = { goal: 'g', title: 't', userText: 'g', userTextNote: 'n', threadId: 't1', continueFrom: 'r1', replaces: 'r0', attachments: [{ name: 'a' }], preApproved: [{ kind: 'push' }], dryRun: true };
+  assert.deepEqual(W.settingsOf({ ...ownSetup(), ...message }), ownSetup());
+  assert.equal('cwd' in W.setupOf(ownSetup()), false);
+  // The other way round: the message sent again with other settings keeps what is its own, and no setting it had before.
+  const again = W.withSettings({ ...W.applyReview(ownSetup()), review: { commit: 'abc' }, ...message }, W.applyStandard(heavyDraft()));
+  assert.deepEqual(again, { ...message, ...W.applyStandard(heavyDraft()) });
+  // A new chat with a follow-up's settings: a new conversation, not the next message of the old one.
+  assert.deepEqual(W.forNewConversations({ ...heavyDraft(), ...message }), heavyDraft());
+  // A preset saved from such a message by an earlier version.
+  const d = flowDesk(heavyDraft());
+  d.pick({ ...quick, config: { ...quick.config, ...message } });
+  for (const k of Object.keys(message)) assert.equal(k in d.now, false, k);
+});
+
 test('標準模式的實作 prompt 要求先寫幾行計畫；其他配置的 prompt 一字不差', () => {
   const base = { ...heavyDraft(), title: 't', goal: 'add a flag' };
   const line = 'There is no planning stage in this workflow. Before you change any file, write a short plan of your own';
@@ -1984,6 +2218,73 @@ test('安全檢查只套用在這段對話：存成新對話的預設時拿掉�
   assert.deepEqual(W.forNewConversations(d), { permission: 'auto', cwd: 'C:/p', implement: { enabled: true } });
   assert.deepEqual(W.forNewConversations({ permission: 'auto', cwd: 'C:/p' }), { permission: 'auto', cwd: 'C:/p' });
   assert.equal(d.securityReview, true, 'the conversation keeps its own setting');
+});
+
+test('為下一則訊息改的設定和文字一起留著：離開再回來時蓋回對話原本的設定；拿掉的（例如審查目標、流程標記）也算；執行中已套用的以工作流為準；完整電腦存取不留', () => {
+  const config = { ...W.applyStandard(heavyDraft()), title: 't', goal: 'g', userText: 'g', threadId: 't1', continueFrom: 'r1', permission: 'auto', preset: 'p' };
+  const back = (d, running = false, now = config) => W.withKept(now, W.forNextMessage(d, config, running), running);
+  // Over: everything chosen comes back, and nothing of the message's own is touched.
+  const review = W.applyReview({ ...config, permission: 'ask' });
+  assert.deepEqual(back(review), { ...review, title: 't', goal: 'g', userText: 'g', threadId: 't1', continueFrom: 'r1' });
+  // Back to a setup without the flow's mark, without a preset, without goal verification: those stay away.
+  const { verify: _v, flow: _f, preset: _p, ...plain } = { ...heavyDraft(), permission: 'auto' };
+  const own = back(plain);
+  assert.deepEqual([own.flow, own.preset, own.verify, own.plan.enabled, W.flowModeOf(own)], [undefined, undefined, undefined, true, 'custom']);
+  // Running: the workflow took the roles; meanwhile one was moved to another account. What it does not take is laid over.
+  const moved = { ...config, implement: { ...config.implement, author: { provider: 'gemini' } }, permission: 'ask' };
+  const again = back({ ...config, securityReview: true, permission: 'edit' }, true, moved);
+  assert.deepEqual([again.implement.author.provider, again.permission, again.securityReview, again.flow], ['gemini', 'ask', true, 'standard']);
+  // Chosen while it was over; then its next message was started in another window, with other roles, and is running now:
+  // it is shown as it runs, and the roles chosen here are not pushed into it by the next small change.
+  const kept = W.forNextMessage(W.applyStandard(heavyDraft()), config, false);
+  const elsewhere = { ...heavyDraft(), title: 't', goal: 'g' };
+  assert.deepEqual(W.withKept(elsewhere, kept, true).plan, heavyDraft().plan);
+  assert.equal(W.withKept(elsewhere, kept, false).plan.enabled, false, 'over again: the choice is back');
+  // Whole-computer access is given again on purpose.
+  assert.equal(back({ ...config, permission: 'full' }).permission, 'auto');
+  assert.equal(back({ ...config, permission: 'full' }, false, { ...config, permission: 'full' }).permission, 'full', 'the conversation has it already');
+});
+
+test('執行中換流程：原本沒有的設定也換回去，常用組合的顧問和上限不會留在工作流裡；正在實作時選獨立審查、正在審查時換別的流程，都等下一則訊息，工作中的不會多出審查者或子 agent', () => {
+  // What the workflow has afterwards: it keeps a setting that does not arrive, and JSON drops an undefined one.
+  const takes = (d, at) => ({ ...at, ...JSON.parse(JSON.stringify(W.runPatch(d, at))) });
+  const run = { ...heavyDraft(), goal: 'g', title: 't' };
+  const { verify: _v, assignment: _a, ...bare } = heavyDraft();
+  const preset = { ...run, permission: 'ask', advisor: { mode: 'cross', provider: 'qwen' }, limits: { enabled: true, maxMinutes: 5 }, context: { capacity: 64000 }, contextSharing: 'summary', extraDirs: ['C:/lib'], assignment: { ...run.assignment, mode: 'auto' } };
+  const now = takes(bare, preset);
+  assert.deepEqual([now.permission, now.advisor.mode, now.limits.enabled, now.context, now.contextSharing, now.extraDirs, now.assignment.mode, now.verify.enabled], ['auto', 'off', false, {}, 'on_demand', [], 'manual', false]);
+  // It builds, without a code reviewer. The review picked for the next message gives it none; coming back shows the review.
+  const building = { ...run, implement: { ...run.implement, reviewer: null } };
+  const review = { ...W.applyReview(building, { provider: 'gemini' }), permission: 'ask' };
+  assert.deepEqual([takes(review, building).implement.reviewer, takes(review, building).permission], [null, 'ask']);
+  const next = W.withKept(building, W.forNextMessage(review, building, true), true);
+  assert.deepEqual([W.flowModeOf(next), next.implement.reviewer], ['review', { provider: 'gemini' }]);
+  // It reviews: read-only, so without sub-agents. The setup to go back to has them, and a plan and a verification.
+  const reviewing = { ...run, flow: 'review', review: {}, plan: { ...run.plan, enabled: false }, verify: { ...run.verify, enabled: false }, subagents: { ...run.subagents, enabled: false } };
+  const own = { ...heavyDraft(), implement: { ...run.implement, reviewer: { provider: 'gemini' } } };
+  const of = (c) => [c.plan.enabled, c.verify.enabled, c.subagents.enabled, c.implement.reviewer.provider];
+  assert.deepEqual(of(takes(own, reviewing)), [false, false, false, 'codex']);
+  assert.deepEqual(of(W.withKept(reviewing, W.forNextMessage(own, reviewing, true), true)), [true, true, true, 'gemini']);
+  // Its reviewer can still be changed, also after a look at the other setup.
+  assert.deepEqual(of(takes(W.applyReview(own), reviewing)), [false, false, false, 'gemini']);
+});
+
+test('新對話選了獨立審查，之後的新對話仍是原本的流程：原本是標準就還是標準，不會換成更早記住的設定；同時改的權限照樣留下', () => {
+  const standard = W.applyStandard({ ...heavyDraft(), permission: 'auto' });
+  const review = { ...W.applyReview(standard), review: { commit: 'abc' }, permission: 'ask' };
+  assert.deepEqual(W.forNewConversations(review, standard), { ...standard, permission: 'ask' });
+  const own = { ...heavyDraft(), implement: { ...heavyDraft().implement, reviewer: null } };
+  assert.equal(W.forNewConversations(W.applyReview(own, { provider: 'gemini' }), own).implement.reviewer, null, 'the reviewer is for this review');
+  // Not a review: what is chosen now is what new conversations start with.
+  assert.equal(W.forNewConversations(standard, own).flow, 'standard');
+});
+
+test('新對話只套用一次的設定（獨立審查和選的審查者、安全檢查）和文字一起留到送出；完整電腦存取不留；沒有這些時什麼都不蓋', () => {
+  const review = { commit: 'abc', material: 'x' };
+  const picked = { ...heavyDraft().implement, reviewer: { provider: 'gemini', model: 'm' } };
+  assert.deepEqual(W.onceOnly({ ...W.applyReview({ ...heavyDraft(), implement: picked }), review, securityReview: true, permission: 'full' }), { review, flow: 'review', implement: picked, securityReview: true });
+  assert.deepEqual(W.onceOnly({ ...W.applyStandard(heavyDraft()), securityReview: true }), { securityReview: true });
+  assert.equal(W.onceOnly({ ...W.applyStandard(heavyDraft()), permission: 'full' }), undefined);
 });
 
 // ---------- 審查的「待驗證」：獨立欄位，不給嚴重度，不進路由 ----------
@@ -4910,7 +5211,7 @@ test('獨立審查模式：審查者是原本的程式審查者，其他階段�
   assert.equal(W.keepFlowMark({ ...r, permission: 'full' }).flow, 'review');
   assert.equal(W.flowModeOf({ ...heavyDraft(), review: { commit: 'abc' } }), 'review');
   // Leaving it: Custom drops the target and the mark, and the layout is the one from before; Standard drops the target too.
-  const left = W.leaveReview({ ...r, review: { commit: 'abc', material: 'x' } });
+  const left = W.pickFlow({ ...r, review: { commit: 'abc', material: 'x' } }, 'custom');
   assert.equal(left.review, undefined);
   assert.equal(left.flow, undefined);
   assert.equal(W.flowModeOf(left), 'custom');

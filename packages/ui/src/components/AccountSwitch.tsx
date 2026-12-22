@@ -1,42 +1,49 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ProviderInfo, ProviderUsage } from '../../../core/src/types';
+import { useUsage } from '../api';
 import { useT } from '../i18n';
+import { lowQuotas, quotaText, RECENT_LIMIT, windowsNow } from '../quota';
 import { cx, providerName } from '../util';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, TriangleAlert } from 'lucide-react';
 import { Ico } from '../icons';
 import { useMenuKeys } from './RunTools';
 
 /** An extra account's id is `<tool>~<slug>`: the tool it belongs to. */
 const toolOf = (id: string) => id.split('~')[0];
 
-/** A limit hit this recent still counts (same as auto assignment). */
-const RECENT_LIMIT = 5 * 3600_000;
+/**
+ * Under the message box: an account the next message would use has nearly no quota left. One quiet line, the worst
+ * first, the rest in its tooltip; it stops nothing, and opens the workflow settings, where another one can be picked.
+ */
+export function QuotaLine({ ids, providers, onOpen }: { ids: string[]; providers: ProviderInfo[]; onOpen: () => void }) {
+  const t = useT();
+  const usage = useUsage();
+  // The page may stay open past a reset: that window then no longer counts.
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => tick((n) => n + 1), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+  const { lines, accounts } = lowQuotas(t, ids, providers, usage);
+  if (!lines.length) return null;
+  const more = accounts - 1;
+  return (
+    <button type="button" className="quota-line" title={[...lines, t('按一下開啟工作流設定', 'Click to open the workflow settings')].join('\n')} onClick={onOpen}>
+      <Ico i={TriangleAlert} size={14} />
+      <span>
+        {lines[0]}
+        {more > 0 && t(`；另有 ${more} 個帳號也快用完`, `; ${more} other account${more > 1 ? 's' : ''} nearly used up too`)}
+      </span>
+    </button>
+  );
+}
 
 /** What is left of an account's plan quota: the tightest time window, or a recent limit hit. */
 export function remaining(u: ProviderUsage | undefined): { pct?: number; full: boolean } {
-  const windows = u?.official?.windows.filter((w) => w.minutes > 0) ?? [];
+  const windows = windowsNow(u).filter((w) => w.minutes > 0);
   const pct = windows.length ? Math.max(0, Math.round(100 - Math.max(...windows.map((w) => w.usedPercent)))) : undefined;
   const hit = !!u?.limitHit && Date.now() - u.limitHit.at < RECENT_LIMIT;
   return { pct, full: !!u?.official?.limitReached || pct === 0 || (pct === undefined && hit) };
-}
-
-/** "5 小時剩 80% · 每週剩 50%": every quota window of the account, by its length. */
-function quotaText(t: ReturnType<typeof useT>, u: ProviderUsage | undefined): string {
-  const windows = u?.official?.windows ?? [];
-  const name = (w: (typeof windows)[number]) =>
-    w.label ??
-    (w.minutes === 300
-      ? t('5 小時', '5-hour')
-      : w.minutes === 10080
-        ? t('每週', 'weekly')
-        : w.minutes >= 40000 && w.minutes <= 46000
-          ? t('每月', 'monthly')
-          : w.minutes % 1440 === 0
-            ? t(`${w.minutes / 1440} 天`, `${w.minutes / 1440}-day`)
-            : t(`${Math.round(w.minutes / 60)} 小時`, `${Math.round(w.minutes / 60)}-hour`));
-  const parts = windows.map((w) => t(`${name(w)}剩 ${Math.max(0, Math.round(100 - w.usedPercent))}%`, `${name(w)} ${Math.max(0, Math.round(100 - w.usedPercent))}% left`));
-  if (parts.length) return parts.join(' · ');
-  return u?.limitHit && Date.now() - u.limitHit.at < RECENT_LIMIT ? t('最近碰到額度上限', 'hit its limit recently') : t('額度無法取得', 'quota unknown');
 }
 
 export type SwitchOption = { id: string; label: string };
