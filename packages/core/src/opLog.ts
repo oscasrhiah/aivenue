@@ -16,7 +16,7 @@ const MAX = 2000;
  * marks of operations no longer running are kept; past it the oldest goes. While a mark is kept, a resend of its
  * operation is refused; once it has gone, a resend may run again. It goes only once the file without it is written (a
  * failed write puts it back), so memory never drops one the disk still has. (Marks are left only by a hub that stopped
- * while such an operation ran, a few each time.)
+ * while such an operation ran, or before what one had changed could be saved, a few each time.)
  */
 const MAX_MARKS = 1000;
 /** Answers larger than this are not written to the file; a repeat after a restart is then refused, not run. */
@@ -34,7 +34,7 @@ interface Done {
   error?: string;
   /** The answer was too large to keep in the file. */
   big?: boolean;
-  /** Started and not finished (written before an operation with an outside effect runs, see replay.ts). */
+  /** Started and not finished (written before an operation with an outside effect runs, see replay.ts), or done and not saved. */
   started?: boolean;
 }
 
@@ -44,7 +44,8 @@ export class OpLog {
   /** Unfinished operations with an outside effect: when each started (see MAX_MARKS). */
   private marks = new Map<string, number>();
 
-  constructor(private file?: string) {
+  /** `unsaved`: whether what an operation changed is not on disk yet (store.ts). */
+  constructor(private file?: string, private unsaved: (op: string) => boolean = () => false) {
     try {
       this.load();
     } catch {
@@ -163,8 +164,9 @@ export class OpLog {
     if (!this.file) return true;
     if (!this.loaded) return false;
     const out: Record<string, Done> = {};
-    // In memory a large answer is kept whole (a repeat now gets it); in the file only that it was done.
-    for (const [k, v] of this.done) out[k] = v.big ? { at: v.at, big: true } : v;
+    // In memory a large answer is kept whole (a repeat now gets it); in the file only that it was done. What is not saved
+    // may be lost with this hub: the next one must not call it done, so there it has only started.
+    for (const [k, v] of this.done) out[k] = this.unsaved(k) ? { at: v.at, started: true } : v.big ? { at: v.at, big: true } : v;
     for (const [k, at] of this.marks) out[k] = { at, started: true };
     try {
       fs.writeFileSync(`${this.file}.tmp`, JSON.stringify(out));
