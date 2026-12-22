@@ -23,7 +23,7 @@ import { ProgressList, ProgressPanel, ProgressToggle, progressSettled } from '..
 import { RenameInput } from '../components/Rename';
 import { defaultDraft, isAuto, RolePills, RoleSettings, useAssignPreview, type FlowControl, type RoleDraft } from '../components/RoleSettings';
 import { saveSettings, useAppSettings, useT, type T } from '../i18n';
-import { draftInit, forNewConversations, forNextMessage, onceOnly, runPatch, withKept, type DraftInit } from '../draftInit';
+import { draftInit, forNewConversations, forNextMessage, onceOnly, runChange, runPatch, withKept, type DraftInit } from '../draftInit';
 import { flowInUse, settingsOf, setupOf, withSettings, type Setup } from '../../../core/src/flowMode';
 import { followUpGoal } from '../followUp';
 import { chatLines, deliverableRows, isLive, procAlive, resultText, verificationStates, workItems, type ChatLine, type VerificationState } from '../timeline';
@@ -35,6 +35,7 @@ import { CopyButton } from '../components/CopyButton';
 import { headClickToggles, isFolded, previewLine, setFolded } from '../finalFold';
 import { allOnWay, answered, attach, dropUnsent, handOver, keepAnswer, keepUnsent, NEW_CHAT, sent, takeOut, unsentOf, useUnsent, type Pending } from '../unsent';
 import { ask } from '../components/Ask';
+import { ErrorNote } from '../components/Kit';
 import { RememberButton } from '../components/Memory';
 import { MsgTime } from '../components/MsgTime';
 
@@ -1237,7 +1238,8 @@ export function Chat({ id }: { id?: string }) {
   // One that is over can still change: a process it left running ends.
   useEffect(() => hub.on('workflow', (d: WorkflowRun) => setEarlier((e) => (e.runs.some((r) => r.id === d?.id) ? { ...e, runs: e.runs.map((r) => (r.id === d.id ? d : r)) } : e))), []);
   const [draft, setDraft] = useState<RoleDraft | null>(null);
-  const [rolesOpen, setRolesOpen] = useState(false);
+  // The settings window; opened with what the check before sending found, it shows the part an error is about.
+  const [rolesOpen, setRolesOpen] = useState<boolean | PreflightItem[]>(false);
   const [error, setError] = useState<string>();
   // What is written here and not sent is kept by the conversation (its next message is another page). By `id`, not by
   // whether the workflow is there: until an existing conversation is loaded it is not the new-chat page.
@@ -1346,6 +1348,7 @@ export function Chat({ id }: { id?: string }) {
   const ownKept = useUnsent(draftKey, (u) => u.own);
   const before = (run ? ownKept : ownNew.current) ?? settings.flowBefore;
   const updateDraft = (d: RoleDraft, own?: RoleDraft) => {
+    setError(undefined);
     setDraft(d);
     if (own) ownNew.current = forNewConversations(setupOf(own));
     keepUnsent(NEW_CHAT, () => ({ settings: onceOnly(d) }));
@@ -1357,13 +1360,15 @@ export function Chat({ id }: { id?: string }) {
   const active = !!run && (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human');
   const paused = run?.status === 'paused';
   // In a conversation the settings stay editable: a running workflow takes them from the next agent on,
-  // a finished one uses them for the follow-up message.
-  const [runDraft, setRunDraft] = useState<RoleDraft | null>(null);
+  // a finished one uses them for the follow-up message. Shown are the workflow's own as they are now (it changes them
+  // too: automatic failover, another window), with what was chosen here over them: for the next message (`next`), and for
+  // the running one until it shows that itself (`told`; `done`: the hub has it, so the next state of it does).
+  const [next, setNext] = useState<Partial<WorkflowConfig>>();
+  const [told, setTold] = useState<{ settings: Partial<WorkflowConfig>; done?: boolean }[]>([]);
   // Chosen for the next message, so kept with its text: opening the conversation again shows both.
-  useEffect(() => {
-    const kept = run && unsentOf(draftKey).settings;
-    setRunDraft(kept ? withKept(run.config, kept, active) : null);
-  }, [id, !!run]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => setNext(run ? unsentOf(draftKey).settings : undefined), [id, !!run]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => setTold((list) => (list.some((c) => c.done) ? list.filter((c) => !c.done) : list)), [run]);
+  const runDraft = useMemo<RoleDraft | null>(() => (run && (next || told.length) ? Object.assign({ ...withKept(run.config, next ?? {}, active) }, ...told.map((c) => c.settings)) : null), [run, next, told, active]);
   const runShown: RoleDraft | null = run ? (runDraft ?? run.config) : draft;
   // An isolated run's config points at its temporary copy; follow-ups start from the user's project (see send), so
   // the composer and the settings show that folder too, unless another one was picked.
@@ -1375,12 +1380,24 @@ export function Chat({ id }: { id?: string }) {
   // Who automatic assignment would pick for the next message: a new one, or the follow-up of one that is over.
   const preview = useAssignPreview(active ? null : shown, providers);
   const changeSettings = (d: RoleDraft, own?: RoleDraft) => {
-    if (!run) return updateDraft(d, own);
-    setRunDraft(d);
-    keepUnsent(draftKey, () => ({ settings: forNextMessage(d, run.config, active), ...(own ? { own: setupOf(own) } : {}) }));
-    if (active) {
-      hub.call('workflows.updateConfig', { id: run.id, patch: runPatch(d, run.config) }).catch((e) => setError((e as Error).message));
-    }
+    if (!run || !shown) return updateDraft(d, own);
+    setError(undefined);
+    const later = forNextMessage(d, run.config, active);
+    // (Whole-computer access for the next message shows here only: it is not kept.)
+    setNext(!active && d.permission === 'full' ? { ...later, permission: 'full' } : later);
+    keepUnsent(draftKey, () => ({ settings: later, ...(own ? { own: setupOf(own) } : {}) }));
+    const patch = active ? runChange(shown, d, run.config) : {};
+    if (!Object.keys(patch).length) return;
+    const change = { settings: Object.fromEntries(Object.keys(patch).map((k) => [k, d[k as keyof RoleDraft]])) };
+    setTold((list) => [...list, change]);
+    hub.call('workflows.updateConfig', { id: run.id, patch }).then(
+      () => setTold((list) => list.map((c) => (c === change ? { ...c, done: true } : c))),
+      (e) => {
+        // Refused: the settings as they really are, and why.
+        setTold((list) => list.filter((c) => c !== change));
+        setError((e as Error).message);
+      },
+    );
   };
   // Pressed again before the page shows that it goes on (a moment after the answer), it is not resumed a second time.
   const resuming = useRef(false);
@@ -1399,6 +1416,7 @@ export function Chat({ id }: { id?: string }) {
   };
   const applyNow = () => {
     if (!run) return;
+    setError(undefined);
     hub
       .call('workflows.updateConfig', { id: run.id, patch: runPatch(runDraft ?? run.config, run.config), restart: true })
       .then(() => setRolesOpen(false))
@@ -1581,13 +1599,23 @@ export function Chat({ id }: { id?: string }) {
           <a href="#/settings/providers">{t('前往登入', 'Sign in')}</a>
         </div>
       )}
-      {error && <div className="note err">{error}</div>}
+      {/* (While the settings window is open it stands there, not behind it.) */}
+      {error && !rolesOpen && <ErrorNote onClose={() => setError(undefined)}>{error}</ErrorNote>}
       {pre && (
         <div className={cx('note', pre.items.some((c) => c.level === 'error') ? 'err' : 'warn')} role="alert">
           <div>{t('送出前的預檢發現問題：', 'The check before sending found problems:')}</div>
           <PreflightList items={pre.items} />
           <div className="row gap">
-            <button className="btn small" onClick={() => pre.decide(false)}>
+            <button
+              className="btn small"
+              onClick={() => {
+                pre.decide(false);
+                const errors = pre.items.filter((c) => c.level === 'error');
+                if (!errors.length) return;
+                setRolesOpen(pre.items);
+                setError(errors.map((c) => c.message).join('\n'));
+              }}
+            >
               {pre.items.some((c) => c.level === 'error') ? t('先不送，我去處理', 'Not yet, I will fix it') : t('先不送', 'Not yet')}
             </button>
             <button className="btn small danger" onClick={() => pre.decide(true)}>
@@ -1948,8 +1976,14 @@ export function Chat({ id }: { id?: string }) {
           }
           canPickFolder={!!host?.canPickFolder}
           before={before}
+          found={rolesOpen === true ? undefined : rolesOpen}
+          error={error}
+          onErrorClose={() => setError(undefined)}
           onChange={changeSettings}
-          onClose={() => setRolesOpen(false)}
+          onClose={() => {
+            setRolesOpen(false);
+            setError(undefined);
+          }}
           onReuse={() => {
             if (run) {
               const d = forNewConversations({ ...shown, cwd: run.worktree?.origCwd ?? run.config.cwd });

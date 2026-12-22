@@ -1610,7 +1610,7 @@ export class Orchestrator {
    * Change settings of a conversation while it runs. Applies to agents started from now on;
    * running agents keep theirs. The working folder and isolation are fixed once a run started.
    */
-  updateConfig(id: string, patch: Partial<Pick<WorkflowConfig, 'plan' | 'implement' | 'subagents' | 'permission' | 'contextSharing' | 'context' | 'assignment' | 'advisor' | 'extraDirs' | 'verify' | 'limits'>>, restart = false): WorkflowRun {
+  updateConfig(id: string, patch: Partial<Pick<WorkflowConfig, 'plan' | 'implement' | 'subagents' | 'permission' | 'contextSharing' | 'context' | 'assignment' | 'advisor' | 'extraDirs' | 'verify' | 'limits'>> & { flow?: WorkflowConfig['flow'] | null; preset?: string | null }, restart = false): WorkflowRun {
     const run = this.runs.get(id);
     if (!run) throw new Error(L('找不到工作流', 'Workflow not found'));
     // "Apply now": the agents of a changed role stop and start again with the new settings (same round, same task).
@@ -1647,6 +1647,9 @@ export class Orchestrator {
     if (patch.contextSharing) run.config.contextSharing = patch.contextSharing;
     if (patch.context) run.config.context = patch.context;
     if (patch.assignment) run.config.assignment = patch.assignment;
+    // Where these roles came from (null: from no flow or preset any more).
+    if (patch.flow !== undefined) run.config.flow = patch.flow ?? undefined;
+    if (patch.preset !== undefined) run.config.preset = patch.preset ?? undefined;
     if (patch.advisor) run.config.advisor = patch.advisor;
     if (patch.extraDirs) run.config.extraDirs = checkExtraDirs(patch.extraDirs, run.worktree?.origCwd ?? run.config.cwd);
     if (patch.verify) {

@@ -2839,6 +2839,30 @@ test('自動指派：檢查完確定沒有任何供應商登入時，預檢與�
   assert.deepEqual(ready.waited, []);
 });
 
+test('執行中換成「標準」：工作流留下標記，之後開始的實作者會先寫自己的簡短計畫；換掉時標記也拿掉，只給一部分的階段設定不動其他欄位', async () => {
+  const { orch, cwd } = setup();
+  let prompt = '';
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, opts) => {
+        prompt = opts.prompt;
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const own = { ...config(cwd, { verify: undefined }) };
+  const run = orch.start({ ...own, plan: { ...own.plan, enabled: false }, implement: { ...own.implement, maxRounds: 4, humanGate: false } });
+  // Before the implementer starts.
+  orch.updateConfig(run.id, { implement: { maxRounds: 2 }, subagents: { enabled: false }, flow: 'standard', preset: '' });
+  assert.equal((await settle(orch, run.id)).status, 'completed');
+  assert.match(prompt, /There is no planning stage in this workflow\. Before you change any file, write a short plan of your own/);
+  assert.deepEqual([run.config.flow, run.config.preset, run.config.implement.maxRounds, run.config.implement.author], ['standard', '', 2, own.implement.author]);
+  orch.updateConfig(run.id, { permission: 'ask' });
+  assert.equal(run.config.flow, 'standard', 'another change leaves it');
+  orch.updateConfig(run.id, { flow: null, preset: null });
+  assert.ok(!('flow' in JSON.parse(JSON.stringify(run.config))) && !('preset' in JSON.parse(JSON.stringify(run.config))));
+});
+
 test('安全檢查只在開始前設定：執行中的設定更新即使帶了 securityReview 也不改變，審查者照開始時的設定', async () => {
   for (const startOn of [false, true]) {
     const { orch, cwd } = setup({ securityAudit: () => SKILL });

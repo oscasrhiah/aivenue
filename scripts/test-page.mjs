@@ -49,7 +49,7 @@ function standInHub(data) {
     'presets.list': () => [],
     'workflows.list': lists,
     'workflows.get': ({ id }) => data.runs.find((r) => r.id === id),
-    'workflows.preflight': ({ config }) => config.extraDirs.map((d) => ({ level: 'error', area: 'path', message: `找不到額外資料夾：${d}` })),
+    'workflows.preflight': ({ config }) => data.checks ?? (config.extraDirs ?? []).map((d) => ({ level: 'error', area: 'path', message: `找不到額外資料夾：${d}` })),
     'workflows.rename': ({ id, title }) => {
       data.runs.find((r) => r.id === id).config.title = title;
       window.push('workflows', lists());
@@ -512,6 +512,164 @@ test('沒有刪成的說明只有一顆「知道了」：游標在它上面，Es
   await failed();
   await p.press('Enter');
   await p.until("!document.querySelector('.modal.ask')");
+});
+
+/** A choice in one of the composer's menus. */
+const choose = async (p, button, label) => {
+  await p.click(`.composer ${button}`);
+  await p.until("!!document.querySelector('.composer [role=menu]')");
+  await p.at(`[...document.querySelectorAll('.composer [role=menu] .perm-item')].find((b) => b.textContent.startsWith('${label}')).click()`);
+};
+/** A conversation at work with every role set, the implementer on Codex. */
+const working = (o) => {
+  const run = chat('a', 'a', { run: LIVE });
+  Object.assign(run.config, { plan: { ...stage, reviewer: { provider: 'claude' } }, implement: { ...stage, reviewer: { provider: 'claude' } }, assignment: { mode: 'manual' }, permission: 'auto', ...o });
+  return run;
+};
+const patches = asked('workflows.updateConfig', 'c.patch');
+
+test('執行中改設定只送出這次改的那一項：自動換手把實作者換到別的帳號後，改權限或輪數不會把它換回來，設定視窗也照工作流現在的樣子顯示；連著改的，畫面不會跳回前一個', onPage, async () => {
+  const p = await open({ runs: [working()], providers: PROVIDERS }, { hash: '#/run/a' });
+  await choose(p, '.perm-btn', '手動核准');
+  await p.until(`${patches} === '[{"permission":"ask"}]'`);
+  // Automatic failover: the hub moves the implementer.
+  await p.at("window.hub.runs[0].config.implement.author = { provider: 'claude' }; window.show('a')");
+  await p.click('.composer .wf-folder');
+  const author = "[...document.querySelectorAll('.wf-modal .sect')].find((s) => s.querySelector('h4')?.textContent === '實作').querySelector('select')";
+  assert.equal(await p.until(`${author}?.value === 'claude' && ${author}.value`), 'claude');
+  // The rounds, typed in quickly: each key is a change; an older one that is confirmed late does not come back.
+  const rounds = "[...document.querySelectorAll('.wf-modal .sect')].find((s) => s.querySelector('h4')?.textContent === '實作').querySelector('input[type=number]')";
+  await p.at(`${rounds}.focus(); ${rounds}.select(); window.values = []; new MutationObserver(() => window.values.push(${rounds}.value)).observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true })`);
+  await p.type('1');
+  await p.type('2');
+  assert.equal(await p.at(`${rounds}.value`), '12');
+  await new Promise((r) => setTimeout(r, 700));
+  assert.equal(await p.at(`${rounds}.value`), '12');
+  assert.deepEqual(await p.at("window.values.slice(window.values.indexOf('12')).filter((v) => v !== '12')"), []);
+  await p.press('Escape');
+  await choose(p, '.perm-btn', '自動編輯');
+  assert.deepEqual(JSON.parse(await p.at(patches)), [{ permission: 'ask' }, { implement: { maxRounds: 1 } }, { implement: { maxRounds: 12 } }, { permission: 'edit' }]);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.deepEqual(await p.at('(({ implement: i, permission }) => [i.author.provider, i.maxRounds, permission])(window.hub.runs[0].config)'), ['claude', 12, 'edit']);
+  // Changed in another window: shown here too, also after a change of one's own.
+  await p.at("window.hub.runs[0].config.permission = 'plan'; window.show('a')");
+  await p.until("document.querySelector('.composer .perm-label').textContent === '唯讀規劃'");
+});
+
+test('執行中的改動被拒絕時，設定視窗恢復成工作流真正的設定，並在視窗裡寫出原因；下一次改成功或關掉視窗，原因就消失', onPage, async () => {
+  const p = await open({ runs: [working()], providers: PROVIDERS }, { hash: '#/run/a' });
+  await p.click('.composer .wf-folder');
+  await p.until(`!!${row('額外資料夾')}`);
+  await p.at(`${row('額外資料夾')}.querySelector('.sect-toggle').click()`);
+  await p.until("!!document.querySelector('[aria-label=\"額外資料夾路徑\"]')");
+  const add = async (dir) => {
+    await p.click('[aria-label="額外資料夾路徑"]');
+    await p.type(dir);
+    await p.press('Enter');
+  };
+  const dirs = "JSON.stringify([...document.querySelectorAll('.extra-dirs li')].map((l) => l.textContent.trim()))";
+  await p.at("window.hold = ['workflows.updateConfig']; window.refused['workflows.updateConfig'] = '找不到額外資料夾：/gone'");
+  await add('/gone');
+  assert.equal(await p.until(`${dirs} !== '[]' && ${dirs}`), '["/gone"]', 'on its way: as chosen');
+  await p.at('window.go()');
+  assert.equal(await p.until("document.querySelector('.wf-modal .note.err')?.textContent"), '找不到額外資料夾：/gone');
+  assert.equal(await p.at(dirs), '[]');
+  // In view, wherever the window is scrolled, and not behind it as well.
+  assert.equal(await p.at("(() => { const r = document.querySelector('.wf-modal .note.err').getBoundingClientRect(); const e = document.elementFromPoint(r.x + 9, r.y + 9); return !!e.closest('.note.err'); })()"), true);
+  assert.equal(await p.at(NOTE), undefined);
+  await p.at("window.hold = []; window.refused = {}");
+  await add('/lib');
+  await p.until(`${dirs} === '["/lib"]' && !document.querySelector('.wf-modal .note.err')`);
+  await p.at("window.refused['workflows.updateConfig'] = 'again'");
+  await add('/gone');
+  await p.until("!!document.querySelector('.wf-modal .note.err')");
+  await p.press('Escape');
+  await p.until("!document.querySelector('.wf-modal')");
+  assert.equal(await p.at(NOTE), undefined);
+  // Without the window (the menus beside the message box), above the box.
+  await choose(p, '.perm-btn', '手動核准');
+  assert.equal(await p.until(NOTE), 'again');
+  assert.equal(await p.at("document.querySelector('.composer .perm-label').textContent"), '全自動');
+});
+
+test('執行中選「標準」，工作流連同標記一起收到，重新載入後選單還是「標準」；換回原本的設定，標記也拿掉；選下一則才生效的獨立審查，執行中的工作流什麼都不會收到', onPage, async () => {
+  const data = { runs: [working()], providers: PROVIDERS };
+  const p = await open(data, { hash: '#/run/a' });
+  const inUse = async (q = p) => {
+    await q.click('.composer .wf-btn');
+    const on = await q.until("document.querySelector('.composer .flow-menu [aria-checked=true] .perm-item-title')?.textContent");
+    await q.press('Escape');
+    return on;
+  };
+  await choose(p, '.wf-btn', '標準');
+  await p.until(`${patches} !== '[]'`);
+  assert.deepEqual(JSON.parse(await p.at(patches)), [{ implement: { maxRounds: 2 }, plan: { enabled: false }, flow: 'standard' }]);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(await inUse(), '標準');
+  const again = await open({ ...data, runs: [await p.at('window.hub.runs[0]')] }, { hash: '#/run/a' });
+  assert.equal(await inUse(again), '標準');
+  await choose(again, '.wf-btn', '獨立審查');
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(await inUse(again), '獨立審查');
+  assert.equal(await again.at(patches), '[]');
+  await choose(again, '.wf-btn', '自訂');
+  assert.equal(await again.until(`${patches} !== '[]' && ${patches}`), '[{"flow":null}]');
+});
+
+test('送出前的預檢有錯誤時，「先不送，我去處理」開啟工作流設定並停在有問題的地方：供應商與模型到角色，路徑到資料夾或額外資料夾，其他到自己展開的預檢；原因寫在視窗裡，文字留著；只是提醒的「先不送」不開視窗', onPage, async () => {
+  const draft = { cwd: '/work/app', plan: stage, implement: stage, subagents: { enabled: true, allowed: ['codex'], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' }, extraDirs: ['/lib'] };
+  const data = { runs: [], providers: PROVIDERS, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', draft } };
+  let p = await open(data);
+  await p.until(`!!${BOX}`);
+  await p.at(`${BOX}.focus()`);
+  await p.type('改成表格');
+  const found = async (checks, button) => {
+    // (By keyboard: a page just opened still moves the button about while its lists arrive.)
+    await p.at(`window.hub.checks = ${JSON.stringify(checks)}; ${BOX}.focus()`);
+    await p.press('Enter');
+    assert.equal(await p.until("document.querySelector('.note .row .btn')?.textContent"), button);
+    await p.click('.note .row .btn');
+  };
+  // The heading of the section the focus is in, whether that is in view, and what the window says.
+  const at = "(() => { const h = document.activeElement.closest('.wf-modal .sect')?.querySelector('h4'); const v = document.querySelector('.wf-modal .dialog-body')?.getBoundingClientRect(); const r = h?.getBoundingClientRect(); return h && [(h.querySelector('span') ?? h).textContent, r.top >= v.top && r.bottom <= v.bottom, document.querySelector('.wf-modal .note.err').textContent]; })()";
+  const section = "document.activeElement.closest('.sect').querySelector('.sect-in').textContent";
+  const error = (area, message) => ({ level: 'error', area, message });
+  const close = async () => {
+    await p.press('Escape');
+    await p.until("!document.querySelector('.wf-modal')");
+    assert.equal(await p.at(`${BOX}.value`), '改成表格');
+    assert.equal(await p.at("!!document.querySelector('.note.err')"), false);
+    assert.match(await p.at("document.activeElement.closest('.composer') ? document.activeElement.className : ''"), /wf-(folder|summary)/, 'the note it came from is gone: the focus goes to the settings beside the box');
+  };
+  await found([{ level: 'ok', area: 'path', message: 'ok' }, error('provider', '實作：Codex 尚未登入')], '先不送，我去處理');
+  assert.deepEqual(await p.until(at), ['計畫', true, '實作：Codex 尚未登入']);
+  await close();
+  await found([error('path', '工作資料夾不存在：/work/app')], '先不送，我去處理');
+  assert.deepEqual(await p.until(at), ['工作資料夾', true, '工作資料夾不存在：/work/app']);
+  assert.equal(await p.at('document.activeElement.value'), '/work/app');
+  // Changed there: the reason goes.
+  await p.type('2');
+  await p.until("!document.querySelector('.wf-modal .note.err')");
+  await close();
+  await found([error('path', '找不到額外資料夾：/lib')], '先不送，我去處理');
+  assert.deepEqual(await p.until(at), ['額外資料夾', true, '找不到額外資料夾：/lib']);
+  assert.match(await p.at(section), /\/lib/);
+  await close();
+  await found([error('recovery', 'Aivenue 資料夾不能寫入：/data')], '先不送，我去處理');
+  assert.deepEqual(await p.until(at), ['預檢與試跑', true, 'Aivenue 資料夾不能寫入：/data']);
+  assert.match(await p.at(section), /Aivenue 資料夾不能寫入：\/data/);
+  await close();
+  await found([{ level: 'warn', area: 'path', ask: true, message: '另一段對話也在這個資料夾' }], '先不送');
+  await p.until("!document.querySelector('.note .btn')");
+  assert.equal(await p.at(`!!document.querySelector('.wf-modal') + ${BOX}.value`), 'false改成表格');
+  // The same in a side bar, where the controls beside the box are one.
+  p = await open({ ...data, vscode: true }, { width: 290 });
+  await p.until(`!!${BOX}`);
+  await p.at(`${BOX}.focus()`);
+  await p.type('改成表格');
+  await found([error('path', '工作資料夾不存在：/work/app')], '先不送，我去處理');
+  assert.deepEqual(await p.until(at), ['工作資料夾', true, '工作資料夾不存在：/work/app']);
+  await close();
 });
 
 // No page shows this view at the moment, so it is drawn without a browser.
