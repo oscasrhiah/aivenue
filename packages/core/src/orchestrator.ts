@@ -2463,9 +2463,11 @@ export class Orchestrator {
   /** Those of conversations deleted since: a CLI that served one is closed only later. */
   private keptRunning: number[] = [];
 
-  /** Every stop in progress is over (Aivenue is closing). */
+  /** Every stop in progress is over, and a workflow that had just ended has kept what it changed, in five seconds at most (Aivenue is closing). */
   async stopsDone(): Promise<void> {
     await Promise.allSettled([...this.stops.values()]);
+    const ending = [...this.executions].filter(([id]) => !this.runs.get(id)?.stoppedAt).map(([, done]) => done);
+    await within<unknown>(5000, Promise.allSettled(ending), () => undefined);
     await allEnded();
   }
 
@@ -3902,6 +3904,10 @@ export class Orchestrator {
         }
       }
     } finally {
+      // Saved together with its state: Aivenue may be closed before the rest here is done, and it would then never have
+      // ended, or go on waiting for the user's answer.
+      run.pending = undefined;
+      run.endedAt = now();
       await this.memoryEnd(run);
       this.endRunResources(run);
       // The idle countdown of the CLIs it kept starts now.
@@ -3920,7 +3926,8 @@ export class Orchestrator {
       run.endedAt = now();
       this.aborts.delete(run.id);
       this.touch(run);
-      this.saveNow(run);
+      // (Also while Aivenue closes, unless that stopped it: it goes on after the next start.)
+      this.saveNow(run, !run.stoppedAt);
       this.quotaAtEnd(run);
       // Only a stopped one can go on from here (the list is up to 5 MB in a folder of many files).
       if (run.status !== 'cancelled') fs.rm(this.startList(run), { force: true }, () => undefined);

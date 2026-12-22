@@ -337,7 +337,7 @@ export class RunStore {
 
   /**
    * Throws when it cannot be written (a full disk, say): it is told then (onUnsaved), and tried again until it is.
-   * `closing`: also after freeze(), for what git has already done for this run.
+   * `closing`: also after freeze(), for what git has already done for this run, or one that had ended before it.
    */
   saveNow(run: WorkflowRun, closing = false): void {
     this.markOp(run);

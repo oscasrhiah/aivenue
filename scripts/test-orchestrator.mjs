@@ -2478,6 +2478,56 @@ test('按了「停止」、agent 還沒停好就關閉 Aivenue：重新開啟後
   await orch.executions.get(left.id);
 });
 
+test('工作流剛完成或剛停好、還在留存它改了哪些檔案時就關閉 Aivenue（或 Aivenue 當掉）：重新開啟後照樣有結束時間，不會一直算到現在；停止時還沒回答的問題，不會一直列成等你回答', async () => {
+  for (const [state, how] of [['completed', 'closed'], ['completed', 'killed'], ['cancelled', 'closed']]) {
+    const s = setup();
+    let kept;
+    s.orch.recordEnd = () => new Promise((r) => (kept = r));
+    fakeAgents(s.orch, state === 'cancelled' ? { executor: [async (o, secret) => void (await o.callTool(secret, 'ask_user', { question: 'which one?' }))] } : {});
+    const { id } = s.orch.start(config(s.cwd, noPlan));
+    if (state === 'cancelled') {
+      await until(() => s.orch.runs.get(id).pending);
+      s.orch.cancel(id);
+    }
+    await until(() => kept);
+    const file = path.join(s.orch.d.store.dirOf(id), 'run.json');
+    if (how === 'closed') s.orch.suspendAll();
+    else {
+      await until(() => fs.existsSync(file) && JSON.parse(fs.readFileSync(file, 'utf8')).status === state);
+      s.orch.d.store.frozen = true;
+    }
+    const { orch } = setup({ dir: s.dir });
+    const run = orch.runs.get(id);
+    kept();
+    await s.orch.executions.get(id);
+    assert.deepEqual([run.status, orch.summaries()[0].waiting], [state, undefined], how);
+    assert.ok(run.endedAt >= run.createdAt && run.endedAt <= Date.now(), `${state}, ${how}: ended at ${run.endedAt}`);
+  }
+});
+
+test('工作流剛完成、還在留存它改了哪些檔案時就關閉 Aivenue：等它留好才結束，重新開啟後看得到改了哪幾行，也能還原', async () => {
+  const s = setup();
+  gitProject(s.cwd);
+  const { recordEnd } = s.orch;
+  let keeps;
+  // (It takes a moment, as in a large project.)
+  s.orch.recordEnd = async function (...args) {
+    keeps = true;
+    await new Promise((r) => setTimeout(r, 100));
+    return recordEnd.apply(this, args);
+  };
+  fakeAgents(s.orch, { executor: [writesOne] });
+  const { id } = s.orch.start(config(s.cwd, noPlan));
+  await until(() => keeps);
+  s.orch.suspendAll();
+  await s.orch.stopsDone();
+  const { orch } = setup({ dir: s.dir });
+  const run = orch.runs.get(id);
+  assert.deepEqual([run.status, run.outputs.map((o) => [o.path, o.restore])], ['completed', [['one.txt', 'can']]]);
+  assert.match((await orch.fileChange(id, 'one.txt')).diff ?? '', /^\+1/m);
+  assert.equal((await orch.restorePlan(id)).files, 1);
+});
+
 test('隔幾天重開：三天前中斷的工作流不會自己接續，兩小時前中斷的會；中斷時間是真的中斷的時候，不是重新開啟的時候', async () => {
   // A crash: the last save is all there is.
   const old = await working();
