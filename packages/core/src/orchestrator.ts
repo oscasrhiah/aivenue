@@ -26,6 +26,7 @@ import type {
   Round,
   RouteDecision,
   StageKey,
+  StageRun,
   PhaseKey,
   Verification,
   VerifyConfig,
@@ -96,7 +97,7 @@ import { fromNote, fromRuling, fromUserMessage, fromVerification, goalVersionOf,
 import { classifyTool } from './providers/parsers';
 import { L } from './i18n';
 import { LIMIT_PATTERN, quotaWindowKey, quotaWindowName, type UsageTracker } from './usage';
-import { lastReset, readingOf, resetsAt, resetTime, usedUp, whileWaiting, withWait } from './quotaWait';
+import { heldBy, lastReset, mark, readingOf, resetsAt, resetTime, timed, usedUp, whileWaiting, withWait } from './quotaWait';
 import type { CapabilityStore, ResolvedMcpServer } from './capabilities';
 import { attachmentsBlock, isImage, type AttachmentStore } from './attachments';
 import { profileForInputs } from './readability';
@@ -107,18 +108,22 @@ import { CliPool } from './cliPool';
 import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneLine, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexCalls, codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
-import { applyWorktree, copyPath, createWorktree, fromKept, gitStamp, keepWorktree, lineEnds, nextCopy, noFilters, removeLeftCopy, removeWorktree, safeGit } from './worktree';
+import { applyWorktree, leftStages } from './applyCopy';
+import { createWorktree, fromKept, gitStamp, isCopy, keepWorktree, keptApart, lineEnds, nextCopy, noFilters, removeFolder, removeLeftCopies, removeWorktree, safeGit } from './worktree';
 import { deleteNulFile, isNulFile } from './nulFiles';
 import * as P from './prompts';
 import { advisorPairing } from './advisorPairing';
 import { taskTitle } from './taskTitle';
-import { aroundApply, copyChanges, copyFileChange, forgetStart, liveChange, planRestore, recordEnd, recordStart, restore, savedChange, START_MS, undoRestore } from './changes';
+import { aroundApply, copyChanges, copyFileChange, forgetStart, liveChange, planRestore, recheck, recordEnd, recordStart, restore, savedChange, START_MS, undoRestore } from './changes';
 import type { Worktree } from './worktree';
 import type { GraphifyService } from './graphify';
 import { CODEGRAPH_TOOLS, type CodeGraphService, type CodeGraphStatus, type CodeGraphTool } from './codegraph';
 
 /** Whether its isolated copy may have been left half made: the record knows none, and no agent has worked there. */
 const copyUnfinished = (run: WorkflowRun) => run.config.isolation === 'worktree' && !run.worktree && !Object.keys(run.agents).length;
+
+/** Whether its work went with an isolated copy the user discarded, and is to be done again (in a new copy, once there is one). */
+const workLost = (run: WorkflowRun) => run.worktree?.state === 'discarded' || !!run.worktree?.redo;
 
 const unended = (run: WorkflowRun) => (run.processes ?? []).filter(stillRuns).map((p) => p.pid);
 
@@ -244,8 +249,11 @@ const afterRestart = (o: { sentBack?: string; revise?: string; submitted?: strin
   sentBack: o.sentBack,
   prompt: (alone = true) => (alone ? P.resumeAfterRestartPrompt(o) : [o.sentBack, P.resumeAfterRestartPrompt({ submitted: o.submitted })].filter(Boolean).join('\n\n')),
 });
-/** Where a resumed workflow starts: the stage, and what its first agent is told. */
-type ResumeFrom = { stage: StageKey | 'verify'; entry?: Entry };
+/** What an author is told when the user sent the work back without a word. */
+const IMPROVE = 'Please improve it further.';
+
+/** Where a resumed workflow starts: the stage, and what its first agent is told. 'done': every stage that is on is over. */
+type ResumeFrom = { stage: StageKey | 'verify' | 'done'; entry?: Entry };
 
 /** A process that runs what a background launch started counts as it only when it started at most this long before it. */
 const LAUNCH_WINDOW_MS = 10 * 60000;
@@ -310,6 +318,12 @@ const LIVE: ReadonlySet<WorkflowRun['status']> = new Set(['running', 'paused', '
 const folderKey = (p: string) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
 /** Two folders that share files: the same one, or one inside the other. */
 const foldersMeet = (a: string, b: string) => isInside(a, b) || isInside(b, a);
+
+/** What was written at a choice that takes a number: the page sends the number on the first line and the words below it. */
+const besides = (text: string | undefined) => text?.split('\n').slice(1).join('\n').trim() || undefined;
+
+/** A name inside a Chinese sentence: what begins or ends with a number or in Latin letters stands apart (「的 5 小時額度」, 「的每週額度」). */
+const apart = (name: string) => name.replace(/^(?=[!-~])|(?<=[!-~])$/g, ' ');
 
 const now = () => Date.now();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -596,9 +610,14 @@ export class Orchestrator {
     this.resetTimer = setInterval(() => this.checkResets(), RESET_CHECK_MS);
     this.resetTimer.unref?.();
     this.checkLeftProcesses(true);
+    // Stopped by the user as Aivenue closed: what the end of a workflow does for its processes was not done.
+    for (const r of this.runs.values()) if (r.status === 'cancelled' && r.stopAsked) this.endRunResources(r);
     setImmediate(() => void this.checkTakenPids());
     // After those that go on by themselves have (hub.ts): the others stay cut off, and list what they had changed.
-    setTimeout(() => void this.endCutOff().catch(() => undefined), 6000).unref?.();
+    setTimeout(() => {
+      void this.endCutOff().catch(() => undefined);
+      void this.sweep().catch(() => undefined);
+    }, 6000).unref?.();
   }
 
   // ---------- public API ----------
@@ -749,26 +768,40 @@ export class Orchestrator {
   /**
    * Where an interrupted workflow goes on: the stage that was running, without the round that was cut off. A round the
    * reviewer sent back keeps its review, so the author goes straight to fixing it; a submitted round without a review
-   * is handed back to the author to confirm. Goal verification measures again.
+   * is handed back to the author to confirm. Goal verification measures again. Undefined: it cannot go on (an independent
+   * review whose report is in but was no result). `lost`: its work went with the isolated copy the user discarded.
    */
-  private resumePoint(run: WorkflowRun): ResumeFrom | undefined {
+  private resumePoint(run: WorkflowRun, lost = false): ResumeFrom | undefined {
     // Independent review: a finished review is the result; one cut off starts again, still as the reviewer.
     if (run.config.review) {
       const st = run.stages.implement;
-      if (st.rounds.at(-1)?.review) return undefined;
+      if (st.rounds.at(-1)?.review) return st.status === 'approved' ? { stage: 'done' } : undefined;
       if (st.rounds.length) st.rounds.pop();
       return { stage: 'implement', entry: { resumed: true, prompt: () => P.resumeAfterRestartPrompt({}) } };
     }
     const order = (['plan', 'implement', 'verify'] as const).filter((k) => (k === 'verify' ? run.config.verify?.enabled : run.config[k].enabled));
-    const running = order.filter((k) => run.stages[k]?.status === 'running');
+    // Switched off since: it is over, as runStage and runVerify leave it.
+    for (const k of ['plan', 'verify'] as const) {
+      const st = run.stages[k];
+      if (st && !order.includes(k) && (st.status === 'running' || st.status === 'pending')) st.status = k === 'plan' && run.plan ? 'approved' : 'skipped';
+    }
+    // (A verification that sent the work back is over: who has to go on may still wait for its account, not started yet.)
+    const sentBack = (run.stages.verify?.rounds.at(-1)?.route?.to ?? 'done') !== 'done';
+    const running = order.filter((k) => run.stages[k]?.status === 'running' && !(k === 'verify' && sentBack));
     // Several "running" (a re-plan after an earlier implementation): the one whose newest round started last.
     let stage = running.sort((a, b) => this.lastStart(run, b) - this.lastStart(run, a))[0] ?? order.find((k) => run.stages[k]?.status === 'pending');
-    // Its work went with the isolated copy the user discarded: it is done again, whatever was found about it.
-    if (stage && stage !== 'plan' && run.worktree?.state === 'discarded' && run.stages.implement.rounds.length) {
+    // It is done again, whatever was found about it.
+    if (lost && stage !== 'plan' && run.stages.implement.rounds.length) {
       if (!run.stages.implement.rounds.at(-1)!.review) run.stages.implement.rounds.pop();
       return { stage: 'implement', entry: afterRestart({}) };
     }
-    if (!stage) return order.includes('verify') ? { stage: 'verify' } : undefined;
+    if (!stage) {
+      // Sent back by the verification, and nobody took it up since: planning was switched off while the planner was at it.
+      const last = Object.values(run.agents).filter((a) => a.stage && a.stage !== 'plan' && !a.parentId).at(-1);
+      const again = last?.stage === 'verify' && order.includes('implement') ? this.backToWork(run) : undefined;
+      if (again) return { stage: 'implement', entry: afterRestart({ sentBack: again.prompt(false), revise: again.prompt() }) };
+      return { stage: order.includes('verify') ? 'verify' : 'done' };
+    }
     if (stage === 'verify') {
       const st = run.stages.verify!;
       if (st.rounds.length && !st.rounds[st.rounds.length - 1].verification) st.rounds.pop();
@@ -784,7 +817,7 @@ export class Orchestrator {
       // It was approved: go on with the next stage.
       st.status = 'approved';
       const next = order[order.indexOf(stage) + 1];
-      if (!next) return undefined;
+      if (!next) return { stage: 'done' };
       stage = next;
       // It had been implemented before: this plan is a revised one, to be done on top of the code that is there.
       const revised = next === 'implement' && run.stages.implement.rounds.some((r) => r.submission);
@@ -826,6 +859,13 @@ export class Orchestrator {
     const stopped = this.stoppedStage(run);
     if ((run.status !== 'interrupted' && !stopped) || this.executions.has(id)) throw new Error(L('只有已中斷或已停止的工作流可以接續', 'Only an interrupted or stopped workflow can be resumed'));
     this.assertCopyFree(id);
+    if (run.worktree?.state === 'active' && !isCopy(run.worktree.path)) {
+      // Deleted in part, or without its link: what is done in it could never be applied or kept. What it holds stays where it is.
+      const at = run.worktree.path;
+      run.config.cwd = run.worktree.origCwd;
+      run.worktree = { ...run.worktree, state: 'discarded' };
+      this.log(run, L(`隔離副本已經不完整（例如刪除到一半），所以改在新的隔離副本裡重做${fs.existsSync(at) ? `。原本的資料夾留到你刪除這段對話為止：${at}` : ''}`, `The isolated copy is not whole any more (deleted halfway, for example), so the work is done again in a new one${fs.existsSync(at) ? `. The old folder stays until you delete this chat: ${at}` : ''}`), 'warn', true);
+    }
     if (stopped) {
       // Back to how an interruption leaves it: the stage it stopped in was running, the later ones still to come.
       for (const k of ['plan', 'implement', 'verify'] as const) {
@@ -836,7 +876,7 @@ export class Orchestrator {
     const wasStopped = !!stopped;
     // It waited for a quota reset: the rest of that comes first (heldUntilReset), and only then the round is taken up again.
     const held = this.heldFor(run);
-    const from = held ? undefined : this.resumePoint(run);
+    const from = held ? undefined : this.resumePoint(run, workLost(run));
     if (!from && !held) throw new Error(L('這個工作流沒有可以接續的階段，請送出新訊息接著做', 'There is no stage to resume; send a new message to go on'));
     // The time since is not time it worked, nor time without progress.
     const idle = Math.max(0, now() - ((stopped ? run.endedAt : run.interruptedAt) ?? now()));
@@ -844,15 +884,18 @@ export class Orchestrator {
     run.lastProgressAt = now();
     run.stoppedAt = undefined;
     run.stopAsked = undefined;
+    // (An agent the user stopped: this says how to go on.)
+    for (const a of Object.values(run.agents)) delete a.stoppedByUser;
     if (stopped) this.reopenApprovals(run);
-    // What a sub-agent waited for counts until then only: the agent that started it goes on now.
+    // What a sub-agent waited for counts until then only: the agent that started it goes on now. (Nor is a ruling waited for.)
+    if (!held) for (const r of Object.values(run.resets ?? {})) delete r.agentId;
     if (!held && !Object.values(run.resets ?? {}).some((r) => r.at > now())) run.resets = undefined;
     run.status = 'running';
     run.endedAt = undefined;
     run.error = undefined;
     for (const q of Object.values(run.quota ?? {})) delete q.after;
     if (!held) run.resumes = (run.resumes ?? 0) + 1;
-    const stage = from && run.stages[from.stage];
+    const stage = from && from.stage !== 'done' && run.stages[from.stage];
     if (stage) stage.status = 'running';
     this.aborts.set(id, new AbortController());
     const name = !from ? '' : from.stage === 'plan' ? L('計畫階段', 'planning') : from.stage === 'implement' ? L('實作階段', 'implementation') : L('目標驗收', 'goal verification');
@@ -860,12 +903,17 @@ export class Orchestrator {
       run,
       held
         ? L(`Aivenue 重新啟動後，繼續等 ${this.providerName(held.account)} 的額度重置（${resetTime(held.at)}）`, `After Aivenue restarted: still waiting for ${this.providerName(held.account)}'s quota to reset (${resetTime(held.at)})`)
+        : from!.stage === 'done'
+        ? L('開啟的階段都已經做完，沒有要接續的', 'Every stage that is on is done: there is nothing left to resume')
         : wasStopped
         ? L(`從停止的地方接續：${name}`, `Resumed from where it was stopped: ${name}`)
         : L(`Aivenue 重新啟動後，從${name}接續（${run.interruptedFrom === 'paused' ? '原本已暫停' : '原本執行中'}）`, `Resumed after Aivenue restarted, from ${name} (it was ${run.interruptedFrom === 'paused' ? 'paused' : 'running'})`),
       'info',
       true,
     );
+    // The review goes back to its author from here (resumePoint), without the ruling that was being made or waited for.
+    const last = Object.values(run.agents).filter((a) => a.stage && !a.parentId).at(-1);
+    if (last?.role === 'adjudicator' && !run.rulings?.some((x) => x.by === last.id)) this.log(run, L('審查者與作者的爭議還沒有裁定就停下了：不等裁定，維持審查者的意見，由作者繼續修改', "The dispute between the reviewer and the author was not ruled on before this stopped: no ruling is waited for, the reviewer's view stands and the author goes on fixing"), 'warn', true);
     run.interruptedFrom = undefined;
     run.fromCopy = undefined;
     this.touch(run);
@@ -877,8 +925,10 @@ export class Orchestrator {
   /**
    * At startup: workflows that were running (or waiting for an answer) when Aivenue closed go on by themselves; paused
    * ones wait for the user. Only recent interruptions (a day), the newest message of each conversation, at most three
-   * resumes each, so a crash does not loop. One the user let wait for a quota reset goes on however long ago that was.
-   * One opened from the older copy of its record waits for the user: what it did after that is not known.
+   * resumes each, so a crash does not loop. One held up by a quota reset the user chose to wait for goes on waiting however
+   * long ago that was: no agent of it starts before then. (Where only a sub-agent waits, the agent that started it would.)
+   * One opened from the older copy of its record waits for the user: what it did after that is not known. So does one whose
+   * agent the user had stopped without saying yet how to go on.
    */
   autoResume(): string[] {
     const latest = new Map<string, WorkflowRun>();
@@ -889,7 +939,10 @@ export class Orchestrator {
     const resumed: string[] = [];
     for (const r of latest.values()) {
       if (r.status !== 'interrupted' || !r.interruptedFrom || r.interruptedFrom === 'paused' || r.fromCopy) continue;
-      if (!r.resets && (now() - (r.interruptedAt ?? 0) > 24 * 3600000 || (r.resumes ?? 0) >= 3)) continue;
+      // (The main agent that ended last; one still at work was cut off with Aivenue.)
+      const last = Object.values(r.agents).filter((a) => !a.parentId && a.role !== 'compactor').sort((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0)).at(-1);
+      if (last?.stoppedByUser) continue;
+      if (!this.heldFor(r) && (now() - (r.interruptedAt ?? 0) > 24 * 3600000 || (r.resumes ?? 0) >= 3)) continue;
       try {
         this.resumeInterrupted(r.id);
         resumed.push(r.id);
@@ -902,10 +955,12 @@ export class Orchestrator {
 
   // ---------- pause / resume ----------
 
-  /** Paused workflows: agents wait on `gate` before starting; `note` is what the user typed when resuming. */
-  /** pending: messages sent while paused, handed over on resume; heard: how many wait for them (an agent the pause stopped, a question). */
-  private pauses = new Map<string, { gate: Promise<void>; release: () => void; note?: string; pending?: string; heard?: number }>();
-  /** Messages the user sent to a working agent, handed over when it continues. */
+  /**
+   * Paused workflows: agents wait on `gate` before starting. `pending`: messages sent while paused; `note`: with what the
+   * user typed when resuming, for the sub-agents the pause stopped (a main agent's words are kept with the run: tellNext).
+   */
+  private pauses = new Map<string, { gate: Promise<void>; release: () => void; note?: string; pending?: string }>();
+  /** What the user said to a sub-agent, handed over when it continues. */
   private agentNotes = new Map<string, string>();
   /** Agents stopped by a pause (not a cancel), to be continued on resume. */
   private pausedAgents = new Set<string>();
@@ -937,10 +992,13 @@ export class Orchestrator {
     if (!run || !p) throw new Error(L('這個工作流沒有暫停', 'This workflow is not paused'));
     this.pauses.delete(id);
     run.status = 'running';
-    this.log(run, note?.trim() ? L(`繼續執行，並告訴 agent：${note.trim()}`, `Resumed, telling the agents: ${note.trim()}`) : L('繼續執行', 'Resumed'), 'info', true);
+    const said = note?.trim();
+    this.log(run, said ? L(`繼續執行，並告訴 agent：${said}`, `Resumed, telling the agents: ${said}`) : L('繼續執行', 'Resumed'), 'info', true);
     this.touch(run);
-    p.note = [p.pending, note?.trim()].filter(Boolean).join('\n') || undefined;
-    if (p.note && !this.tellWaiting(run, p.note, true) && !p.heard) run.untold = [run.untold, p.note].filter(Boolean).join('\n');
+    this.keepWords(run, said);
+    this.tellNext(run, said);
+    p.note = [p.pending, said].filter(Boolean).join('\n') || undefined;
+    if (p.note) this.tellWaiting(run, p.note, true);
     p.release();
     this.showReset(run);
     this.checkResets();
@@ -968,58 +1026,81 @@ export class Orchestrator {
     const sentAt = now();
     (run.userMessages ??= []).push({ ts: sentAt, text: text.trim().slice(0, 8000), attachments: added.length ? added : undefined });
     this.memoryCapture(run, fromUserMessage(run.id, { ts: sentAt, text: text.trim() }));
-    (run.notes ??= []).push({ id: randomUUID().slice(0, 8), agentId: 'user', by: 'USER (sent while you were working — follow it)', text: msg, ts: now() });
+    this.keepWords(run, msg, sentAt);
+    this.tellNext(run, msg);
     const p = this.pauses.get(id);
-    let told = false;
     if (run.status === 'paused' && p) {
       // Paused: handed over together with whatever the user adds on resume.
       p.pending = [p.pending, msg].filter(Boolean).join('\n');
-      told = true;
     } else if (run.status === 'running') {
-      told = this.tellWaiting(run, msg);
+      this.tellWaiting(run, msg);
       // Stop each working agent; invokePausable continues its own conversation with the message.
       for (const a of Object.values(run.agents)) {
         // (One that answers a question goes on: the agent that asked gets the message.)
         if (a.status !== 'running' || a.role === 'compactor' || a.answersAs) continue;
-        this.agentNotes.set(a.id, [this.agentNotes.get(a.id), msg].filter(Boolean).join('\n'));
-        told ||= !a.parentId;
+        if (a.parentId) this.tellNext(run, msg, a);
         this.pausedAgents.add(a.id);
         this.agentAborts.get(a.id)?.abort();
       }
     }
-    // (Agents that share only summaries do not see the shared note.)
-    if (!told && sharingOf(run) === 'summary') run.untold = [run.untold, msg].filter(Boolean).join('\n');
     this.touch(run);
   }
 
-  /** The user's words for the agents that wait for a quota reset (`jobs`: or for a job, between two turns): each reads them as it goes on. Whether a main agent is among them. */
-  private tellWaiting(run: WorkflowRun, text: string, jobs = false): boolean {
-    const waiting = Object.values(run.agents).filter((a) => (a.resetsAt && (a.status === 'paused' || a.status === 'queued')) || (jobs && this.jobWaits.has(a.id)));
-    for (const a of waiting) this.agentNotes.set(a.id, [this.agentNotes.get(a.id), text].filter(Boolean).join('\n'));
-    return waiting.some((a) => !a.parentId);
+  /**
+   * Words of the user for the next turn of the main agent, at work, waiting or still to come; or of a sub-agent (`to`). A
+   * main agent's are kept with the run: that turn may be days from now, and Aivenue be started again before.
+   */
+  private tellNext(run: WorkflowRun, text: string | undefined, to?: AgentRunInfo) {
+    if (!text) return;
+    if (to?.parentId) this.agentNotes.set(to.id, [this.agentNotes.get(to.id), text].filter(Boolean).join('\n'));
+    else run.untold = [run.untold, text].filter(Boolean).join('\n');
+  }
+
+  /** The user's words, kept for the agents that start later: a message (`at`: when it was sent), or what they gave with 「繼續」 or at a question. */
+  private keepWords(run: WorkflowRun, text: string | undefined, at = now()) {
+    if (text) (run.notes ??= []).push({ id: randomUUID().slice(0, 8), agentId: 'user', by: 'USER (sent while you were working — follow it)', text, ts: at });
+  }
+
+  private hearsUser = (info: AgentRunInfo) => !info.parentId && !info.answersAs && info.role !== 'compactor';
+
+  /** Whether the user told this agent something it has not read yet. (While the workflow is paused, that comes with 「繼續」.) */
+  private toldMore(run: WorkflowRun, info: AgentRunInfo): boolean {
+    return this.agentNotes.has(info.id) || (!!run.untold && run.status !== 'paused' && this.hearsUser(info));
+  }
+
+  /** That, for the turn that begins now. */
+  private takeSaid(run: WorkflowRun, info: AgentRunInfo): string | undefined {
+    const said = [this.hearsUser(info) && run.untold, this.agentNotes.get(info.id)].filter(Boolean).join('\n');
+    if (this.hearsUser(info)) run.untold = undefined;
+    this.agentNotes.delete(info.id);
+    return said || undefined;
+  }
+
+  /** The user's words for the sub-agents that wait for a quota reset (`jobs`: or for a job, between two turns): each reads them as it goes on. */
+  private tellWaiting(run: WorkflowRun, text: string, jobs = false) {
+    for (const a of Object.values(run.agents)) if (a.parentId && ((a.resetsAt && (a.status === 'paused' || a.status === 'queued')) || (jobs && this.jobWaits.has(a.id)))) this.tellNext(run, text, a);
   }
 
   /** Agents asked to answer words of the user that are no message of their own: given with Continue, or typed at a question. */
   private owesReply = new Set<string>();
+  /** The user's words in the prompt that is being made for an agent, and those a CLI conversation was told: they do not come with its shared context, too. */
+  private telling = new Map<string, string[]>();
+  private toldIn = new Map<string, string[]>();
 
   /** The user's words as an agent reads them in its next turn. */
   private userSays(run: WorkflowRun, info: AgentRunInfo, text: string): string {
+    this.telling.set(info.id, [...(this.telling.get(info.id) ?? []), text]);
     if (!run.userMessages?.some((m) => m.text && text.includes(m.text.slice(0, 200)))) this.owesReply.add(info.id);
     return `\n\n${P.userMessagePrompt(text, { planner: info.role === 'executor' && run.config.plan.enabled && !!run.plan })}`;
   }
 
-  /** Wait while the workflow is paused (and `info` is not stopped); returns what the user typed on resume (`takes`: for the caller to hand over). */
-  private async waitIfPaused(run: WorkflowRun, takes = true, info?: AgentRunInfo): Promise<string | undefined> {
+  /** Wait while the workflow is paused (and `info` is not stopped); returns what the user said meanwhile, for a sub-agent. */
+  private async waitIfPaused(run: WorkflowRun, info?: AgentRunInfo): Promise<string | undefined> {
     const p = this.pauses.get(run.id);
     if (!p) return undefined;
-    if (takes) p.heard = (p.heard ?? 0) + 1;
     await (info ? this.unlessStopped(info, p.gate) : p.gate);
     this.checkCancelled(run);
-    if (info && this.stoppedByUser.has(info.id)) {
-      if (takes) p.heard!--;
-      return undefined;
-    }
-    return p.note;
+    return info?.parentId && !this.stoppedByUser.has(info.id) ? p.note : undefined;
   }
 
   /** Stop an agent for good. */
@@ -1054,10 +1135,11 @@ export class Orchestrator {
     return { lastSeq, exitCode: null, finalText: '', error: L('已停止', 'Stopped'), resumed: false };
   }
 
-  /** Words of the user its CLI had not read when the turn ended: for the agent's next turn, before what was said since, or for the next main agent. */
+  /** Words its CLI had not read when the turn ended: told again, before what the user said since. */
   private tellAgain(run: WorkflowRun, info: AgentRunInfo, words: string) {
-    if (info.parentId || this.pausedAgents.has(info.id)) this.agentNotes.set(info.id, [words, this.agentNotes.get(info.id)].filter(Boolean).join('\n'));
-    else run.untold = [run.untold, words].filter(Boolean).join('\n');
+    const since = this.takeSaid(run, info);
+    this.tellNext(run, words, info);
+    this.tellNext(run, since, info);
   }
 
   /**
@@ -1066,14 +1148,13 @@ export class Orchestrator {
    * because it was cut off before the model answered, is said again.
    */
   private async invokePausable(run: WorkflowRun, info: AgentRunInfo, prompt: string, mode: 'write' | 'readonly', resume?: string, seqStart?: number, o: { fresh?: string; goesOn?: boolean } = {}): Promise<RunAgentResult> {
-    await this.waitIfPaused(run, false, info);
+    await this.waitIfPaused(run, info);
     // Its account is at a usage cap the user set: the user decides first (it may move to another provider).
     if (await this.capGate(run, info)) resume = undefined;
     // Stopped while it waited there: it does not start.
     if (this.stoppedByUser.has(info.id)) return this.stoppedTurn(seqStart);
-    // What the user told it while it waited there.
-    let first = this.agentNotes.get(info.id);
-    this.agentNotes.delete(info.id);
+    // What the user told it while it waited there, or before it began.
+    let first = this.takeSaid(run, info);
     // A prompt that only continues a conversation says too little once that one is gone (moved to another provider).
     const start = () => (resume ? prompt : (o.fresh ?? prompt)) + (first ? this.userSays(run, info, first) : '');
     let res = await this.invoke(run, info, start(), mode, resume, seqStart, o.goesOn);
@@ -1098,17 +1179,17 @@ export class Orchestrator {
       const question = this.questions.get(info.id);
       this.questions.delete(info.id);
       const answer = question ? await this.askUserFor(run, info, question) : undefined;
-      const said = this.agentNotes.get(info.id);
-      this.agentNotes.delete(info.id);
-      const paused = await this.waitIfPaused(run, true, info);
+      const paused = await this.waitIfPaused(run, info);
       // Stopped while it waited for any of these: what it said in the turn that was cut off is not its result.
       if (this.stoppedByUser.has(info.id)) return { ...res, error: L('已停止', 'Stopped') };
+      const said = this.takeSaid(run, info);
       const again = this.startsOver(run, info);
       if (again) resume = undefined;
       // (One that answers a question goes on with that: the agent that asked gets the user's message.)
       const note = info.answersAs ? undefined : [said, paused].filter(Boolean).join('\n') || undefined;
-      // (A conversation its CLI had not begun is begun anew.)
-      const session = moved || again || (unread() && !res.resumed) ? undefined : (res.sessionId ?? info.sessionId);
+      // A conversation its CLI had not begun is begun anew. (`answered` is only said of a turn whose CLI was started.)
+      if (res.answered === false && !res.resumed) info.sessionId = res.sessionId = undefined;
+      const session = moved || again ? undefined : (res.sessionId ?? info.sessionId);
       begun = !!session && (begun || !unread());
       const spec = this.d.registry.get(info.provider);
       const canResume = !!(session && spec?.run.resume && spec.capabilities?.resume !== false);
@@ -1116,7 +1197,7 @@ export class Orchestrator {
       const amend = this.amendFor.get(info.id);
       this.amendFor.delete(info.id);
       const updated: boolean = amend ? await this.amendPlan(run, amend) : planNews;
-      if (updated && note) run.untold = [run.untold, note].filter(Boolean).join('\n');
+      if (updated) this.tellNext(run, note);
       const extra = updated ? `\n\n${P.planUpdatedPrompt(run.plan)}` : note ? this.userSays(run, info, note) : '';
       const since = now();
       res = question && answer !== undefined
@@ -1509,18 +1590,30 @@ export class Orchestrator {
   }
 
   /**
-   * The same from a reading. `until`: when every window over its cap has reset, if that is known; `still`: whether the
-   * caps stop the account with that reading, as they are when it is asked.
+   * The same from a reading: of the windows over their caps the one that resets last (or when is not known), since that one
+   * is waited for; `also`: the names of the others. `until`: when all have reset, if that is known. `holds`: whether the caps,
+   * as they are when it is asked, stop the account until then.
    */
-  private capOver(providerId: string, u: ProviderUsage | undefined): { key: string; name: string; nameZh: string; used: number; cap: number; resetsAt?: number; until?: number; still: () => boolean } | undefined {
+  private capOver(providerId: string, u: ProviderUsage | undefined): { key: string; name: string; nameZh: string; used: number; cap: number; also: string[]; until?: number; holds: (at: number) => boolean } | undefined {
     const caps = () => this.d.registry.quotaCaps?.(providerId) ?? {};
     // A window past its reset time starts over (the reading is older than that).
     const windows = (u?.official?.windows ?? []).filter((w) => !w.resetsAt || w.resetsAt > now());
-    const over = () => windows.filter((w) => w.usedPercent >= (caps()[quotaWindowKey(w)] ?? Infinity));
-    const [w] = over();
-    const name = w && quotaWindowName(w);
-    // (After 「的」 a name that begins with a number or in Latin letters stands apart: 「的 5 小時額度」, 「的每週額度」.)
-    return w && { key: quotaWindowKey(w), name, nameZh: `${/^[!-~]/.test(name) ? ' ' : ''}${name}`, used: w.usedPercent, cap: caps()[quotaWindowKey(w)], resetsAt: w.resetsAt, until: lastReset(over()), still: () => over().length > 0 };
+    const reset = (w: (typeof windows)[number]) => w.resetsAt ?? Number.MAX_SAFE_INTEGER;
+    const over = () => windows.filter((w) => w.usedPercent >= (caps()[quotaWindowKey(w)] ?? Infinity)).sort((a, b) => reset(b) - reset(a));
+    const [w, ...others] = over();
+    if (!w) return undefined;
+    const name = quotaWindowName(w);
+    return {
+      key: quotaWindowKey(w),
+      name,
+      nameZh: apart(name),
+      used: w.usedPercent,
+      cap: caps()[quotaWindowKey(w)],
+      also: others.map(quotaWindowName),
+      until: lastReset([w, ...others]),
+      // (The same reset, read again, may be some seconds off.)
+      holds: (at) => over().some((x) => reset(x) > at - RESET_LATE_MS),
+    };
   }
 
   /** Why an account at a cap cannot be used, for an agent that wanted something from it. */
@@ -1573,14 +1666,15 @@ export class Orchestrator {
         const name = this.providerName(info.provider);
         const who = `${name} · ${roleLabel(info.role)}`;
         const used = Math.round(hit.used);
-        const when = hit.resetsAt ? L(`，${resetTime(hit.resetsAt)} 重置`, `; it resets at ${resetTime(hit.resetsAt)}`) : '';
+        const when = hit.until ? L(`，${mark(hit.until)} 重置`, `; it resets at ${mark(hit.until)}`) : '';
+        const also = hit.also.length ? L(`；${apart(hit.also.join('、')).trimStart()}也達到上限`, `; the ${hit.also.join(' and the ')} ${hit.also.length > 1 ? 'are at their caps' : 'is at its cap'}, too`) : '';
         this.log(run, L(`${name} 的${hit.nameZh}已用 ${used}%，達到你設的上限 ${hit.cap}%：${who} 先停下`, `${name}'s ${hit.name} is ${used}% used, at the cap of ${hit.cap}% you set: ${who} stops`), 'warn', true);
         const dec = await this.ask(
           run,
           info.stage ?? 'run',
           L(
-            `${name} 的${hit.nameZh}已用 ${used}%，達到你設的上限 ${hit.cap}%${when}。${who} 要怎麼繼續？`,
-            `${name}'s ${hit.name} is ${used}% used, at the cap of ${hit.cap}% you set${when}. How should ${who} go on?`,
+            `${name} 的${hit.nameZh}已用 ${used}%，達到你設的上限 ${hit.cap}%${when}${also}。${who} 要怎麼繼續？`,
+            `${name}'s ${hit.name} is ${used}% used, at the cap of ${hit.cap}% you set${when}${also}. How should ${who} go on?`,
           ),
           hit.until ? withWait(options, hit.until) : options,
           true,
@@ -1593,21 +1687,21 @@ export class Orchestrator {
       if (!got) continue;
       const { hit } = got;
       let dec: Chosen = got.dec;
-      if (dec.text && dec.optionId !== 'raise') this.agentNotes.set(info.id, [this.agentNotes.get(info.id), dec.text].filter(Boolean).join('\n'));
+      this.tellNext(run, dec.optionId === 'raise' ? besides(dec.text) : dec.text, info);
       if (dec.optionId === 'wait') {
-        dec = await this.untilReset(run, info, got.at!, got.options, () => !hit.still() || this.roleElsewhere(run, info) !== undefined);
+        dec = await this.untilReset(run, info, got.at!, got.options, () => !hit.holds(got.at!) || this.roleElsewhere(run, info) !== undefined);
         asks = dec.optionId === 'retry' && !dec.auto;
-        const role = this.roleElsewhere(run, info);
-        // (No reviewer any more, as the settings are now: this one does not start.)
-        if (role === null) this.markStopped(info.id);
-        if (this.stoppedByUser.has(info.id)) return moved;
-        if (role && dec.optionId === 'retry') {
-          this.moveAgent(run, info, role.provider, role);
-          moved = true;
-          continue;
-        }
       }
       if (dec.optionId === 'abort') this.endRun(run);
+      const role = this.roleElsewhere(run, info);
+      // (Its role is nobody's any more, as the settings are now: this one does not start.)
+      if (role === null) this.markStopped(info.id);
+      if (this.stoppedByUser.has(info.id)) return moved;
+      if (role && dec.optionId === 'retry') {
+        this.moveAgent(run, info, role.provider, role);
+        moved = true;
+        continue;
+      }
       if (dec.optionId === 'raise') {
         this.raiseCap(run, info.provider, hit, dec.text);
         continue;
@@ -1629,8 +1723,8 @@ export class Orchestrator {
   }
 
   /** An agent goes on with other settings, in a new conversation. */
-  private setUp(info: AgentRunInfo, role: RoleConfig) {
-    Object.assign(info, this.startWith(role), { sessionId: undefined, context: undefined });
+  private setUp(run: WorkflowRun, info: AgentRunInfo, role: RoleConfig) {
+    Object.assign(info, this.startWith(role), { sessionId: undefined, context: undefined, asked: info.parentId ? undefined : this.askedOf(run, info) });
     this.requestedModel.set(info.id, info.model);
   }
 
@@ -1643,6 +1737,18 @@ export class Orchestrator {
     if (info.role === 'code_reviewer') return implement.reviewer ?? (review ? implement.author : undefined);
     if (info.role === 'verifier' && verify?.enabled) return verify.by === 'planner' ? (plan.enabled ? plan.author : implement.author) : verify.verifier;
     return undefined;
+  }
+
+  /**
+   * Whom the settings give the role of a main agent to, and with which model. '' is nobody: switched off, or taken away.
+   * 'auto' is whoever Aivenue picks: a verifier nobody named, the one that rules on a dispute.
+   */
+  private askedOf(run: WorkflowRun, info: AgentRunInfo): string {
+    if (info.stage === 'plan' ? !run.config.plan.enabled : info.stage === 'verify' && !run.config.verify?.enabled) return '';
+    const role = this.roleOf(run, info);
+    if (!role) return info.role === 'verifier' || info.role === 'adjudicator' ? 'auto' : '';
+    const { provider, model } = this.startWith(role);
+    return [provider, model].filter(Boolean).join(' ');
   }
 
   /** An agent's result is in (its turn may still be ending). */
@@ -1659,14 +1765,16 @@ export class Orchestrator {
     const role = this.roleOf(run, info);
     if (!role || !['running', 'queued', 'paused'].includes(info.status) || this.handedIn(info.id)) return false;
     const wanted = this.startWith(role);
-    if (wanted.provider !== info.provider || wanted.model !== this.requestedModel.get(info.id) || wanted.effort !== info.effort) return true;
+    // (Not one that went in for the planner, whom the settings still name.)
+    const standsIn = info.role === 'verifier' && wanted.provider !== info.provider && this.askedOf(run, info) === info.asked;
+    if (!standsIn && (wanted.provider !== info.provider || wanted.model !== this.requestedModel.get(info.id) || wanted.effort !== info.effort)) return true;
     return this.agentAborts.has(info.id) && !!info.snapshot && (info.snapshot.permission ?? 'auto') !== (run.config.permission ?? 'auto');
   }
 
   /** "Re-dispatch now" came while the agent was between two turns, paused, or not begun: it starts over with its role's settings. */
   private startsOver(run: WorkflowRun, info: AgentRunInfo): boolean {
     if (!this.redispatch.delete(info.id)) return false;
-    this.setUp(info, this.roleOf(run, info) ?? info);
+    this.setUp(run, info, this.roleOf(run, info) ?? info);
     return true;
   }
 
@@ -1695,7 +1803,7 @@ export class Orchestrator {
   /** An agent stopped at a usage cap goes on with another provider (its default model, or what `role` says); its role keeps that provider. */
   private moveAgent(run: WorkflowRun, info: AgentRunInfo, provider: string, role?: RoleConfig) {
     this.moveRole(run, info, provider);
-    this.setUp(info, { ...role, provider });
+    this.setUp(run, info, { ...role, provider });
   }
 
   /** The role of this agent, whose account cannot go on, is another provider's from now on. */
@@ -1714,8 +1822,15 @@ export class Orchestrator {
         stage.reviewerSessionId = undefined;
       }
     }
+    if (info.role === 'verifier' && this.roleElsewhere(run, info) === undefined) this.verifyWith(run, { provider });
     this.log(run, L(`${roleLabel(info.role)}改由 ${this.providerName(provider)} 繼續（${this.providerName(old)} 已達用量上限）`, `${this.providerName(provider)} goes on as the ${roleLabel(info.role)} (${this.providerName(old)} is at its usage cap)`), 'info', true);
     this.touch(run);
+  }
+
+  /** The goal is verified by this one from now on, as the user chose. In the planner's place, too: the planner stays the planner. */
+  private verifyWith(run: WorkflowRun, verifier: RoleConfig) {
+    run.config.verify = { ...run.config.verify!, by: 'independent', verifier };
+    run.stages.verify!.authorSessionId = undefined;
   }
 
   // ---------- waiting for a quota reset ----------
@@ -1727,6 +1842,8 @@ export class Orchestrator {
   private wentOnWith = new Map<string, { run: string; at: number }>();
   /** Agents whose turn ended because the sub-agent they wait for waits for a quota reset: that sub-agent's id. */
   private heldForChild = new Map<string, string>();
+  /** While they stand still for it, the account that is waited for: that sub-agent's, or the one it stands still for itself. */
+  private waitedFor = new Map<string, string>();
 
   /**
    * Wait for an account's quota to reset at `at`, as the user chose: a card with the question's other options stays open,
@@ -1738,14 +1855,14 @@ export class Orchestrator {
       if (!wf || wf.signal.aborted) return reject(new Cancelled());
       const name = this.providerName(account);
       const who = info.provider === account ? `${name} · ${roleLabel(info.role)}` : name;
-      const card: HumanDecision = {
+      const card = timed({
         id: randomUUID().slice(0, 8),
         stage: info.stage ?? 'run',
-        message: L(`${who} 在等額度重置，${resetTime(at)} 之後自己繼續。這段時間 Aivenue 要開著，電腦不能睡眠。`, `${who} waits for its quota to reset and goes on by itself after ${resetTime(at)}. Until then Aivenue must stay open and the computer must not sleep.`),
+        message: L(`${who} 在等額度重置，${mark(at)} 之後自己繼續。這段時間 Aivenue 要開著，電腦不能睡眠。`, `${who} waits for its quota to reset and goes on by itself after ${mark(at)}. Until then Aivenue must stay open and the computer must not sleep.`),
         options: this.withPause(whileWaiting(options)),
         allowText: false,
         auto: { at, optionId: 'retry' },
-      };
+      });
       const over = () => {
         wf.signal.removeEventListener('abort', onAbort);
         this.waits.delete(info.id);
@@ -1815,15 +1932,17 @@ export class Orchestrator {
   }
 
   /**
-   * The settings now give the role of this main agent to another account than the one it waits for (null: to nobody, there
-   * is no reviewer any more). Undefined: they do not.
+   * The settings now give the role of this main agent to another account than the one it waits for (null: to nobody, its
+   * stage was switched off or there is no reviewer any more). Undefined: they do not. Nor do they while they say what they
+   * said as it started: one that went in for the planner waits for its own account.
    */
   private roleElsewhere(run: WorkflowRun, info: AgentRunInfo): RoleConfig | null | undefined {
-    if (info.parentId || (info.stage !== 'plan' && info.stage !== 'implement')) return undefined;
-    const cfg = run.config[info.stage];
-    const reviewer = run.config.review ? (cfg.reviewer ?? cfg.author) : cfg.reviewer;
-    const role = info.role === 'planner' || info.role === 'executor' ? cfg.author : info.role === 'plan_reviewer' || info.role === 'code_reviewer' ? reviewer : undefined;
-    return role?.provider === info.provider ? undefined : role;
+    if (info.parentId) return undefined;
+    const asked = this.askedOf(run, info);
+    if (!asked) return null;
+    if (asked === info.asked) return undefined;
+    const role = this.roleOf(run, info) ?? { provider: this.otherVendor(run, run.config.implement.author.provider) };
+    return role.provider === info.provider ? undefined : role;
   }
 
   /**
@@ -1835,85 +1954,104 @@ export class Orchestrator {
     this.heldForChild.delete(info.id);
     if (child && this.asking.has(child.id)) {
       this.asking.add(info.id);
-      while (this.asking.has(child.id) && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.hasNews(info) && !this.agentNotes.has(info.id)) await sleep(500);
+      while (this.asking.has(child.id) && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.hasNews(info) && !this.toldMore(run, info)) await sleep(500);
       this.asking.delete(info.id);
     }
     if (!child?.resetsAt) return;
-    const account = child.provider;
+    const account = this.waitedFor.get(child.id) ?? child.provider;
     const saved = () => run.resets?.[account];
+    this.waitedFor.set(info.id, account);
     if (saved() && !info.parentId) saved()!.agentId ??= info.id;
     this.standStill(info, child.resetsAt);
     this.touch(run);
-    while (child.resetsAt && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.hasNews(info) && !this.agentNotes.has(info.id)) await sleep(500);
+    while (child.resetsAt && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.hasNews(info) && !this.toldMore(run, info)) await sleep(500);
+    this.waitedFor.delete(info.id);
     this.standStill(info, undefined);
     if (saved()?.agentId === info.id) saved()!.agentId = undefined;
     this.touch(run);
   }
 
-  /** When the account that stopped this agent has quota again, read anew: once every window that is used up has reset. Undefined: none is, or the time is not known. */
-  private async quotaBack(info: AgentRunInfo): Promise<number | undefined> {
+  /** The quota windows of the account that stopped this agent, read anew. None: it has none, or they cannot be read. */
+  private async windowsNow(info: AgentRunInfo) {
     const spec = this.d.registry.get(info.provider);
-    if (!spec?.quota || this.d.registry.authMode?.(info.provider) === 'api') return undefined;
+    if (!spec?.quota || this.d.registry.authMode?.(info.provider) === 'api') return [];
     const [u] = await this.d.usage.summary([spec], { refresh: true }).catch(() => []);
-    return lastReset(usedUp(u?.official?.windows ?? [], info.model));
+    return u?.official?.windows ?? [];
+  }
+
+  /** The model this agent's role would start with now, once the settings gave it another one on the same account; else the one it ran. */
+  private modelNow(run: WorkflowRun, info: AgentRunInfo): string | undefined {
+    const role = this.roleOf(run, info);
+    return role?.provider === info.provider && this.askedOf(run, info) !== info.asked ? this.startWith(role).model : info.model;
   }
 
   /**
    * What next after a role's turn without a result, with the caller's options. When its account is out of quota and the time
-   * of the reset is known, one more: to wait for that. Then the quota is read again before the next try, and when it is
-   * still not back the question comes again. `at`: the user chose to wait before Aivenue restarted.
+   * of the reset is known (once every window that stops this model has reset), one more: to wait for that. Then the quota is
+   * read again before the next try, and when it is still not back the question comes again. `at`: the user chose to wait
+   * before Aivenue restarted.
    */
   private async askNext(run: WorkflowRun, info: AgentRunInfo, stage: HumanDecision['stage'], message: string, options: HumanDecision['options'], at?: number): Promise<Chosen> {
-    const said: (string | undefined)[] = [];
-    let back = !at && info.failure?.kind === 'quota' ? await this.quotaBack(info) : undefined;
+    let windows = !at && info.failure?.kind === 'quota' ? await this.windowsNow(info) : [];
+    // Another model of the same account now, which none of its windows holds up any more: a weekly limit of one model only.
+    const free = () => {
+      const model = this.modelNow(run, info);
+      const spec = this.d.registry.get(info.provider);
+      const read = windows.length || !spec ? windows : (this.d.usage.cachedSummary([spec])[0]?.official?.windows ?? []);
+      return model !== info.model && read.length > 0 && !usedUp(read, model, now() - RESET_LATE_MS).length;
+    };
     for (;;) {
       let dec!: Chosen;
       if (!at) {
+        const back = lastReset(usedUp(windows, this.modelNow(run, info)));
         dec = await this.ask(run, stage, message, back ? withWait(options, back) : options);
-        said.push(dec.text);
         at = dec.optionId === 'wait' ? back : undefined;
+        // (It may wait for days: said to whoever goes on then.)
+        if (at) this.tellNext(run, dec.text);
       }
       if (at) {
         const moved = () => this.roleElsewhere(run, info) !== undefined;
-        dec = await this.untilReset(run, info, at, options, moved);
+        dec = await this.untilReset(run, info, at, options, () => moved() || free());
         at = undefined;
-        if (dec.auto && !moved() && (back = await this.quotaBack(info))) continue;
+        if (dec.auto && !moved()) {
+          windows = await this.windowsNow(info);
+          if (lastReset(usedUp(windows, this.modelNow(run, info)))) continue;
+        }
       }
-      return { ...dec, text: said.filter(Boolean).join('\n') || undefined };
+      return dec;
     }
   }
 
   /** The account whose reset a main agent of an interrupted workflow waits for: nothing of the workflow starts before then. */
-  private heldFor(run: WorkflowRun): { account: string; at: number; info: AgentRunInfo } | undefined {
-    if (run.status !== 'interrupted') return undefined;
-    for (const [account, { at, agentId }] of Object.entries(run.resets ?? {})) if (agentId && run.agents[agentId]) return { account, at, info: run.agents[agentId] };
-    return undefined;
-  }
+  private heldFor = (run: WorkflowRun) => (run.status === 'interrupted' ? heldBy(run) : undefined);
 
   /**
    * Resumed while a main agent waited for a quota reset: the rest of that comes first, with the card as before, as far as
    * the settings can do what it offers. Only then is the round that was cut off taken up: Aivenue may close again meanwhile.
    */
-  private async heldUntilReset(run: WorkflowRun, { account, at, info }: { account: string; at: number; info: AgentRunInfo }): Promise<ResumeFrom> {
-    const own = info.provider === account && (info.stage === 'plan' || info.stage === 'implement') && info.role !== 'adjudicator';
+  private async heldUntilReset(run: WorkflowRun, { account, at, info }: { account: string; at: number; info: AgentRunInfo }, lost: boolean): Promise<ResumeFrom> {
+    // (Not one held for its sub-agent's account.)
+    const own = info.provider === account;
     const abort = { id: 'abort', label: L('停止工作流', 'Stop the workflow') };
     let dec: Chosen;
     if (info.failure?.kind === 'quota') {
       const who = `${roleLabel(info.role)}（${this.providerName(account)}）`;
       dec = await this.askNext(run, info, info.stage ?? 'run', L(`${who}沒有產出結果：${info.failure.message}`, `${roleLabel(info.role)} (${this.providerName(account)}) produced no result: ${info.failure.message}`), [{ id: 'retry', label: L('重試', 'Retry') }, ...(own ? this.switchOptions(account) : []), abort], at);
-      if (dec.text) run.untold = [run.untold, dec.text].filter(Boolean).join('\n');
+      this.tellNext(run, dec.text);
     } else {
-      // (The cap can only be named once the quota was read.)
-      const spec = own ? this.d.registry.get(account) : undefined;
-      const hit = spec && this.capOver(account, this.d.usage.cachedSummary([spec])[0]);
-      dec = await this.untilReset(run, info, at, hit ? this.capOptions(account, hit) : [...(own ? this.switchOptions(account) : []), abort], () => (hit && !hit.still()) || (own && this.roleElsewhere(run, info) !== undefined), account);
+      // It waits at a cap, which can only be named once the quota was read: that may come later, so it is looked at anew each time.
+      const spec = this.d.registry.get(account);
+      const reading = () => (spec ? this.d.usage.cachedSummary([spec])[0] : undefined);
+      const hit = own ? this.capOver(account, reading()) : undefined;
+      const free = () => now() < at && !!reading()?.official?.windows.length && !this.capOver(account, reading())?.holds(at);
+      dec = await this.untilReset(run, info, at, hit ? this.capOptions(account, hit) : [...(own ? this.switchOptions(account) : []), abort], () => free() || (own && this.roleElsewhere(run, info) !== undefined), account);
       if (hit && dec.optionId === 'raise') this.raiseCap(run, account, hit, dec.text);
     }
     if (dec.optionId === 'abort') throw new Cancelled();
     if (dec.optionId.startsWith('switch:')) this.moveRole(run, info, dec.optionId.slice(7));
-    const from = this.resumePoint(run);
+    const from = this.resumePoint(run, lost);
     if (!from) throw new Error(L('這個工作流沒有可以接續的階段，請送出新訊息接著做', 'There is no stage to resume; send a new message to go on'));
-    const stage = run.stages[from.stage];
+    const stage = from.stage !== 'done' && run.stages[from.stage];
     if (stage) stage.status = 'running';
     // The folder may have changed since.
     this.gitStamps.set(run.id, gitStamp(run.config.cwd));
@@ -2186,8 +2324,12 @@ export class Orchestrator {
   decide(id: string, decisionId: string, optionId: string, text?: string): void {
     const run = this.runs.get(id);
     if (!run?.pending || run.pending.id !== decisionId) throw new Error(L('這個決定已經失效', 'This decision is no longer pending'));
-    if (!run.pending.options.some((o) => o.id === optionId)) throw new Error(L('無效的選項', 'Invalid option'));
+    const option = run.pending.options.find((o) => o.id === optionId);
+    if (!option) throw new Error(L('無效的選項', 'Invalid option'));
     if (run.pending.question && optionId === 'answer' && !text?.trim()) throw new Error(L('請先寫下你的回答', 'Write your answer first'));
+    // What was written with it, for the agents that start later. (An answer to an agent is kept as a decision; with the
+    // others the workflow ends.)
+    if ((!run.pending.question || optionId === 'pause') && !['abort', 'stop', 'incomplete'].includes(optionId)) this.keepWords(run, option.input ? besides(text) : text?.trim());
     const wait = [...this.waits.values()].find((w) => w.card === run.pending);
     if (wait && optionId === 'pause') return this.pause(id);
     if (wait) {
@@ -2209,14 +2351,17 @@ export class Orchestrator {
       this.runs.set(id, run);
       this.loadApprovals(run);
       void this.endCutOff(run).catch(() => undefined);
+      // (Its page may be open, saying that it cannot be read.)
+      this.d.push({ topic: 'workflow', data: run });
     }
     if (this.d.store.damaged.get(id)?.title !== was.title) this.d.push({ topic: 'workflows', data: this.summaries() });
     return !!run || this.d.store.readable(id);
   }
 
   /**
-   * Deletes a conversation: all these messages of it, or none. First what can refuse is checked, then what can fail is
-   * removed (the isolated copies), and only then the records. When something fails, every message is still there.
+   * Deletes a conversation: all these messages of it, or none. Their records are put away first, all at once or not at
+   * all: when that is refused, nothing has been touched. From then on they are deleted, with their isolated copies; what
+   * a program has open of those, or Aivenue's closing leaves over, goes at a later start (sweep).
    */
   async delete(ids: string | string[]): Promise<void> {
     const all = [ids].flat().filter((id) => this.runs.has(id) || this.d.store.damaged.has(id));
@@ -2234,10 +2379,9 @@ export class Orchestrator {
     try {
       // Stopped just now, they still finish up (what they changed is being kept), and save themselves.
       await Promise.allSettled(runs.map((r) => this.executions.get(r.id)));
-      for (const id of all) await this.removeCopy(id, runs.find((r) => r.id === id));
-      await this.d.store.delete(all).catch((e: NodeJS.ErrnoException) => {
+      await this.d.store.putAway(all).catch((e: NodeJS.ErrnoException) => {
         const dir = e.path ?? this.d.store.dirOf(all[0]);
-        throw new Error(L(`紀錄刪不掉，可能有檔案正被其他程式開著。紀錄都還在；關閉那個程式，再刪除一次對話：${dir}`, `The records could not be deleted: another program may have a file of them open. They are all still there; close that program, then delete the chat again: ${dir}`));
+        throw new Error(L(`紀錄刪不掉，可能有檔案正被其他程式開著，所以什麼都沒有刪除。關閉那個程式，再刪除一次對話：${dir}`, `The records could not be deleted: another program may have a file of them open. So nothing was deleted; close that program, then delete the chat again: ${dir}`));
       });
     } catch (e) {
       this.keptRunning = this.keptRunning.filter((pid) => !processes.includes(pid));
@@ -2251,29 +2395,32 @@ export class Orchestrator {
     // Every window: the list, and a page open on one of them (it shows it was deleted).
     for (const id of all) this.d.push({ topic: 'deleted', data: { id } });
     this.d.push({ topic: 'workflows', data: this.summaries() });
+    for (const id of all) this.d.store.clear(id, await this.removeCopies(id, runs.find((r) => r.id === id)).catch(() => false));
   }
 
-  /** An isolated copy never applied, kept or discarded goes with its conversation: nothing else would lead to it any more. */
-  private async removeCopy(id: string, run: WorkflowRun | undefined) {
+  /** An isolated copy never applied, kept or discarded goes with its conversation: nothing else would lead to it any more. False: something of it is left. */
+  private async removeCopies(id: string, run?: WorkflowRun): Promise<boolean> {
+    // (One that its record should know and does not, as after the data folder was moved, is not known to be done with.)
+    if (run && !run.worktree && !copyUnfinished(run)) return true;
     const wt = run?.worktree;
-    if (wt && wt.state !== 'active') return;
-    const dir = wt?.path ?? copyPath(this.d.dataDir, id);
-    try {
-      if (run && wt) {
-        await this.closeClis(run);
-        await removeWorktree(wt);
-      } else if (!run) await removeLeftCopy(this.d.dataDir, id);
-      else if (copyUnfinished(run)) await removeLeftCopy(this.d.dataDir, id, run.config.cwd);
-    } catch (e) {
-      const why = (e as NodeJS.ErrnoException).code ?? (e as Error).message;
-      throw new Error(L(`它的隔離副本刪不掉（${why}），可能有程式還在使用。關閉那個程式，或自己刪除這個資料夾，再刪除一次對話：${dir}`, `Its isolated copy could not be removed (${why}); a program may still be using it. Close that program, or delete this folder yourself, then delete the chat again: ${dir}`));
+    if (run && wt?.state === 'active') {
+      await this.closeClis(run);
+      await removeWorktree(wt);
     }
-    if (!run || !wt) return;
-    // (Seen only when the deletion fails after this.)
-    const note = L('已捨棄隔離副本', 'Isolated copy discarded');
-    run.worktree = { ...wt, state: 'discarded', note };
-    run.config.cwd = wt.origCwd;
-    this.log(run, note, 'info', true);
+    return removeLeftCopies(this.d.dataDir, id, { cwd: wt?.origCwd ?? run?.config.cwd, known: wt?.path });
+  }
+
+  /** What is left of deleted conversations and of isolated copies dealt with: Aivenue was closed meanwhile, or a program had something of it open. */
+  private async sweep(): Promise<void> {
+    for (const id of this.d.store.putAwayBefore()) this.d.store.clear(id, await removeLeftCopies(this.d.dataDir, id));
+    for (const run of [...this.runs.values()]) {
+      const wt = run.worktree;
+      if (!wt || this.executions.has(run.id) || this.copyBusy.has(run.id)) continue;
+      if (wt.state === 'active') await this.putBackHalf(run);
+      if (wt.state === 'applied') await leftStages(wt);
+      // (`at`: the user dealt with it. Without, it was found not to be whole, and may hold work.)
+      if (wt.at && fs.existsSync(wt.path)) await (wt.state === 'kept' ? removeFolder(wt) : removeWorktree(wt));
+    }
   }
 
   /**
@@ -2312,6 +2459,7 @@ export class Orchestrator {
     // (Pressed again while it is still ending: said once.)
     if (this.stoppedByUser.has(a.id)) return;
     this.log(run, L(`你停止了 ${this.label(a)}`, `You stopped ${this.label(a)}`), 'warn', true);
+    a.stoppedByUser = true;
     this.stopWaiting(a);
     this.touch(run);
   }
@@ -2492,9 +2640,9 @@ export class Orchestrator {
   /** Those of conversations deleted since: a CLI that served one is closed only later. */
   private keptRunning: number[] = [];
 
-  /** Every stop in progress is over, and a workflow that had just ended has kept what it changed, in five seconds at most (Aivenue is closing). */
+  /** Every stop in progress is over, every isolated copy applied or kept to the end, and a workflow that had just ended has kept what it changed, in five seconds at most (Aivenue is closing). */
   async stopsDone(): Promise<void> {
-    await Promise.allSettled([...this.stops.values()]);
+    await Promise.allSettled([...this.stops.values(), ...this.copyWork]);
     // (First the CLIs: such a workflow waits for those of its sub-agents.)
     await allEnded();
     const ending = [...this.executions].filter(([id]) => !this.runs.get(id)?.stoppedAt).map(([, done]) => done);
@@ -3485,6 +3633,8 @@ export class Orchestrator {
     // A stopped message this one follows cannot go on any more: what was kept of its start for that is dropped.
     const thread = run.config.threadId ?? run.id;
     for (const r of this.runs.values()) if (r !== run && r.status === 'cancelled' && (r.config.threadId ?? r.id) === thread) void forgetStart(this.changesDir(r)).catch(() => undefined);
+    // What one that Aivenue's closing cut off here had changed is what stands here now, before this one changes anything.
+    for (const r of this.runs.values()) if (r !== run && this.isCutOff(r) && foldersMeet(r.config.cwd, run.config.cwd)) await within(START_MS, this.endCutOff(r).catch(() => undefined), () => undefined);
     const key = folderKey(run.config.cwd);
     const at = now();
     // (It never stops a workflow: without it there is only no comparison.)
@@ -3497,7 +3647,7 @@ export class Orchestrator {
           () => ({ why: L('開始前來不及讀完這個資料夾，沒有留下開始時的內容，所以沒有比較。', 'The folder could not be read in time before the start: its content was not kept, so there is no comparison.') }),
         );
     if (why && now() - at >= START_MS) this.tooBig.set(key, { why, at });
-    run.changes = why ? { why } : {};
+    run.changes = why ? { why } : began && run.changes?.undo ? { undo: run.changes.undo } : {};
     if (left) this.log(run, L(`有 ${left.toLocaleString()} 個檔案太大、太多或讀不到，沒有留下開始時的內容：之後看不到它們改了哪幾行`, `${left.toLocaleString()} file(s) were too big, too many or not readable: their content at the start was not kept, so their changed lines cannot be shown`));
     this.touch(run);
   }
@@ -3512,7 +3662,7 @@ export class Orchestrator {
       recordEnd(this.changesDir(run), run.config.cwd, base, now, run.outputs ?? [], { goesOn: run.status === 'cancelled' }).catch((e: Error) => failed(e.message)),
       () => failed(L('讀取太久', 'reading took too long')),
     );
-    run.changes = why ? { why } : {};
+    run.changes = why ? { why } : run.changes.undo ? { undo: run.changes.undo } : {};
   }
 
   /**
@@ -3638,33 +3788,49 @@ export class Orchestrator {
     await allEnded();
   }
 
+  /** …and what is at work on them: closing waits for it, or the project would be changed in part. */
+  private copyWork = new Set<Promise<unknown>>();
+
   /** Apply / keep / discard the result of an isolated (worktree) run. */
-  async worktreeAction(id: string, action: 'apply' | 'discard' | 'keep'): Promise<string> {
+  worktreeAction(id: string, action: 'apply' | 'discard' | 'keep'): Promise<string> {
+    const work = this.onCopy(id, action).finally(() => this.copyWork.delete(work));
+    this.copyWork.add(work);
+    return work;
+  }
+
+  private async onCopy(id: string, action: 'apply' | 'discard' | 'keep'): Promise<string> {
     const run = this.runs.get(id);
     const wt = run?.worktree;
     if (!run || !wt) throw new Error(L('這個工作流沒有使用隔離模式', 'This workflow does not use isolation'));
     if (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human') throw new Error(L('請等工作流結束或先停止它', 'Wait for the workflow to finish or stop it first'));
     if (wt.state !== 'active') throw new Error(L('這個隔離副本已經處理過了', 'This isolated copy was already handled'));
+    const at = action === 'apply' ? this.worksIn(wt.origCwd) : undefined;
+    if (at) throw new Error(L(`「${at.config.title}」正在這個資料夾工作，請等它結束再套用`, `"${at.config.title}" is working in this folder: wait until it has ended`));
     const w = { cwd: wt.cwd, path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, filters: wt.filters };
     this.assertCopyFree(id);
     this.copyBusy.add(id);
     // On record at once, also while Aivenue is closing: a kept result asked about again could be discarded, and with it
     // the only branch that holds it.
-    const done = (state: 'applied' | 'kept' | 'discarded') => (note: string) => {
-      run.worktree = { ...wt, state, note };
+    const done = (state: 'applied' | 'kept' | 'discarded') => (note: string, branch = wt.branch) => {
+      run.worktree = { ...wt, branch, state, note, at: now() };
       // Follow-ups and "open folder" now point back at the user's project.
       run.config.cwd = wt.origCwd;
-      if (state === 'applied') for (const o of run.outputs ?? []) o.abs = path.join(wt.origCwd, o.path);
+      if (state === 'applied') {
+        for (const o of run.outputs ?? []) o.abs = path.join(wt.origCwd, o.path);
+        // (What went with the copy, a folder for builds, is no file any more that could be opened.)
+        run.outputs = run.outputs?.filter((o) => o.status === 'deleted' || fs.existsSync(o.abs));
+      }
       this.log(run, note, 'info', true);
       this.saveNow(run, true);
     };
     try {
       await this.closeClis(run);
+      await this.putBackHalf(run);
       if (action === 'apply') return await this.applyCopy(run, w, done('applied'));
-      if (action === 'keep') return await keepWorktree(w, done('kept'));
-      await removeWorktree(w);
+      if (action === 'keep') return await keepWorktree(w, done('kept'), this.leftDir(run));
       const note = L('已捨棄隔離副本', 'Isolated copy discarded');
       done('discarded')(note);
+      if (!(await removeWorktree(w))) this.log(run, L(`副本裡有檔案正被其他程式開著，剩下的會在之後啟動 Aivenue 時刪除：${wt.path}`, `Another program has files of the copy open; what is left of it is deleted at a later start of Aivenue: ${wt.path}`), 'info', true);
       return note;
     } finally {
       this.copyBusy.delete(id);
@@ -3689,16 +3855,20 @@ export class Orchestrator {
   /** Folders whose files are being brought back right now. */
   private restoring = new Map<string, Promise<unknown>>();
 
+  /** A workflow at work in this folder; `first` is looked at before the others. */
+  private worksIn(cwd: string, first?: WorkflowRun): WorkflowRun | undefined {
+    return [...(first ? [first] : []), ...this.runs.values()].find((r) => (LIVE.has(r.status) || this.executions.has(r.id)) && [r.config.cwd, ...(r.config.extraDirs ?? [])].some((d) => foldersMeet(d, cwd)));
+  }
+
   /** The run, when its files can be brought back now: they are in the folder (not in an isolated copy) and nobody works there. */
   private restorable(id: string): WorkflowRun {
     const run = this.runs.get(id);
     if (!run) throw new Error(L('找不到工作流', 'Workflow not found'));
     const cwd = run.config.cwd;
-    const works = (r: WorkflowRun) => (LIVE.has(r.status) || this.executions.has(r.id)) && [r.config.cwd, ...(r.config.extraDirs ?? [])].some((d) => foldersMeet(d, cwd));
-    if (works(run)) throw new Error(L('這個工作流還沒結束，請等它結束再還原', 'This workflow has not ended yet: wait for it'));
+    const other = this.worksIn(cwd, run);
+    if (other === run) throw new Error(L('這個工作流還沒結束，請等它結束再還原', 'This workflow has not ended yet: wait for it'));
     if (!run.changes || run.changes.why) throw new Error(L('沒有留下可以還原的內容', 'Nothing was kept that could be brought back'));
     if (run.worktree && run.worktree.state !== 'applied') throw new Error(L('這次的變更不在你的專案裡，沒有東西要還原', 'These changes are not in your project: there is nothing to bring back'));
-    const other = [...this.runs.values()].find(works);
     if (other) throw new Error(L(`「${other.config.title}」正在這個資料夾工作，請等它結束再還原`, `"${other.config.title}" is working in this folder: wait until it has ended`));
     if ([...this.restoring.keys()].some((d) => foldersMeet(d, cwd))) throw new Error(L('正在還原檔案，請等它完成', 'Files are being brought back: wait until that is done'));
     return run;
@@ -3715,7 +3885,9 @@ export class Orchestrator {
   private async endCutOff(only?: WorkflowRun): Promise<void> {
     for (const run of only ? [only] : [...this.runs.values()]) {
       const dir = this.changesDir(run);
-      if (!this.isCutOff(run) || !run.changes || run.changes.why || run.outputs?.some((o) => o.restore) || !fs.existsSync(run.config.cwd)) continue;
+      const at = run.interruptedAt ?? run.endedAt;
+      // (Once for each time it was cut off, also when it had changed nothing: later on, others have worked there.)
+      if (!this.isCutOff(run) || !run.changes || run.changes.why || run.changes.cutAt === at || run.outputs?.some((o) => o.restore) || !fs.existsSync(run.config.cwd)) continue;
       const base = this.startFiles(run, true);
       const files = snapshot(run.config.cwd);
       const outputs = diffSnapshots(run.config.cwd, base, files);
@@ -3723,7 +3895,7 @@ export class Orchestrator {
       // (It may have been resumed, or deleted, meanwhile.)
       if (!this.isCutOff(run) || this.runs.get(run.id) !== run) continue;
       run.outputs = outputs;
-      if (why) run.changes = { why };
+      run.changes = why ? { why } : { ...run.changes, cutAt: at };
       this.touch(run, run.updatedAt);
     }
   }
@@ -3734,11 +3906,13 @@ export class Orchestrator {
     const dir = this.changesDir(run);
     const cut = this.isCutOff(run);
     await this.endCutOff(run);
-    const plan = await planRestore(dir, run.config.cwd, row);
-    // A workflow of another conversation that changed files in this folder in the same span: they cannot be told apart.
+    const plan = await planRestore(dir, run.config.cwd, row, run.outputs);
+    // A workflow of another conversation that changed files in this folder in the same span, itself or as its isolated
+    // copy was applied: they cannot be told apart.
     const until = run.endedAt ?? run.updatedAt;
     const thread = (r: WorkflowRun) => r.config.threadId ?? r.id;
-    const other = run.worktree ? undefined : [...this.runs.values()].find((r) => thread(r) !== thread(run) && !r.worktree && r.outputs?.length && r.createdAt < until && (r.endedAt ?? r.updatedAt) > run.createdAt && foldersMeet(r.config.cwd, run.config.cwd));
+    const meanwhile = (r: WorkflowRun) => (r.worktree ? r.worktree.state === 'applied' && (r.worktree.at ?? 0) > run.createdAt && r.worktree.at! < until : r.createdAt < until && (r.endedAt ?? r.updatedAt) > run.createdAt);
+    const other = run.worktree ? undefined : [...this.runs.values()].find((r) => thread(r) !== thread(run) && r.outputs?.length && meanwhile(r) && foldersMeet(r.config.cwd, run.config.cwd));
     return { ...plan, ...(cut ? { unsure: true } : {}), ...(other ? { other: other.config.title } : {}) };
   }
 
@@ -3776,7 +3950,11 @@ export class Orchestrator {
   /** While files are brought back, no workflow starts in that folder and nothing else is brought back there. */
   private async bringBack<T>(run: WorkflowRun, fn: () => Promise<T>): Promise<T> {
     const key = folderKey(run.config.cwd);
-    const work = fn();
+    const work = fn().then(async (r) => {
+      // Files other messages had brought back may hold something else now: their rows offer 還原 again.
+      for (const o of this.runs.values()) if (o !== run && folderKey(o.config.cwd) === key && o.outputs?.some((f) => f.restore === 'done') && (await recheck(this.changesDir(o), o.config.cwd, o.outputs).catch(() => false))) this.touch(o, o.updatedAt);
+      return r;
+    });
     this.restoring.set(key, work.catch(() => undefined));
     try {
       return await work;
@@ -3788,6 +3966,22 @@ export class Orchestrator {
 
   /** The run's folder for what it changed (changes.ts). */
   private changesDir = (run: WorkflowRun) => path.join(this.d.store.dirOf(run.id), 'changes');
+  /** …and for files of its isolated copy that neither the project nor git could take: deleted with the conversation. */
+  private leftDir = (run: WorkflowRun) => path.join(this.d.store.dirOf(run.id), 'left-in-copy', path.basename(run.worktree!.path));
+
+  /** Aivenue was ended while the copy of this run was being applied: the project gets back what it had. */
+  private async putBackHalf(run: WorkflowRun): Promise<void> {
+    const not = await leftStages(run.worktree!, this.leftDir(run)).catch(() => undefined);
+    if (!not) return;
+    this.log(
+      run,
+      not.length
+        ? L(`上次套用到一半 Aivenue 就結束了。專案裡的檔案已經放回原來的樣子，但這些之後又改過，所以沒有動：${not.slice(0, 5).join('、')}${not.length > 5 ? ` 等 ${not.length} 個` : ''}；它們原本的內容放在 ${this.leftDir(run)}`, `Aivenue was ended while this was being applied. The files of your project are as they were before, except these, which changed again since: ${not.slice(0, 5).join(', ')}${not.length > 5 ? ` and ${not.length - 5} more` : ''}. What they held before is in ${this.leftDir(run)}`)
+        : L('上次套用到一半 Aivenue 就結束了，專案裡的檔案已經放回原來的樣子，可以再按一次「套用」', 'Aivenue was ended while this was being applied. The files of your project are as they were before: you can press "Apply" again'),
+      'warn',
+      true,
+    );
+  }
 
   /** The run whose isolated copy still waits for the user's choice. */
   private copyWaiting(id: string): WorkflowRun & { worktree: NonNullable<WorkflowRun['worktree']> } {
@@ -3814,15 +4008,12 @@ export class Orchestrator {
   private async applyCopy(run: WorkflowRun, wt: Worktree, done: (note: string) => void): Promise<string> {
     const dir = this.changesDir(run);
     const cwd = run.worktree!.origCwd;
+    // Their paths in the working folder (it may be one below the repository's own; those outside it are not its files).
+    const below = path.relative(wt.path, wt.cwd).split(path.sep).filter(Boolean).map((d) => `${d}/`).join('');
+    const files = await copyChanges(wt, dir).then((all) => all.flatMap((f) => (f.from ? [f.from, f.path] : [f.path])).filter((p) => p.startsWith(below)), () => undefined);
     let after: ((rows: OutputFile[]) => Promise<void>) | undefined;
-    try {
-      // Their paths in the working folder (it may be one below the repository's own; those outside it are not its files).
-      const below = path.relative(wt.path, wt.cwd).split(path.sep).filter(Boolean).map((d) => `${d}/`).join('');
-      const files = (await copyChanges(wt, dir)).flatMap((f) => (f.from ? [f.from, f.path] : [f.path])).filter((p) => p.startsWith(below));
-      after = await aroundApply(dir, cwd, [...new Set(files)].map((p) => p.slice(below.length)));
-    } catch {
-      // Not kept: it is applied all the same, only without 還原.
-    }
+    // (Not kept: it is applied all the same, only without 還原.)
+    const before = async () => void (after = files && (await aroundApply(dir, cwd, [...new Set(files)].map((p) => p.slice(below.length))).catch(() => undefined)));
     return applyWorktree(wt, async (note) => {
       for (const o of run.outputs ?? []) delete o.restore;
       // (Until the files are kept as they are now, there is nothing 還原 could go by.)
@@ -3832,7 +4023,7 @@ export class Orchestrator {
       run.changes = {};
       this.touch(run);
       this.saveNow(run, true);
-    });
+    }, this.leftDir(run), before);
   }
 
   /** `held`: resumed while it waited for a quota reset, so where it goes on (`from`) is found after that. */
@@ -3843,24 +4034,28 @@ export class Orchestrator {
     this.gitStamps.set(run.id, gitStamp(run.config.cwd));
     // Resumed after its copy was discarded or kept: it goes on in a new one, not straight in the project.
     const left = run.worktree?.state === 'discarded' || run.worktree?.state === 'kept' ? run.worktree : undefined;
-    const lost = left?.state === 'discarded';
-    if (run.config.isolation === 'worktree' && (!run.worktree || left)) {
+    const lost = workLost(run);
+    if (run.config.isolation === 'worktree' && (!run.worktree || left) && from?.stage !== 'done') {
       try {
-        // Closed while it was being made: anew, what is there of it goes first.
-        if ((from ?? held) && copyUnfinished(run)) await removeLeftCopy(this.d.dataDir, run.id, run.config.cwd);
-        const name = left ? await nextCopy(run.config.cwd, this.d.dataDir, run.id) : run.id;
-        const wt = left?.state === 'kept' ? await fromKept(left, name) : await createWorktree(run.config.cwd, this.d.dataDir, name);
-        run.worktree = { path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, filters: wt.filters, origCwd: run.config.cwd, cwd: wt.cwd, state: 'active' };
+        const again = !!(from ?? held);
+        // Closed while one was being made: it is made anew.
+        if (left || (again && copyUnfinished(run))) await removeLeftCopies(this.d.dataDir, run.id, { cwd: run.config.cwd, known: left?.path, unused: true });
+        const name = again ? await nextCopy(run.config.cwd, this.d.dataDir, run.id, left ? 2 : 1) : run.id;
+        // (A kept result that was merged is in the project by now.)
+        const wt = left?.state === 'kept' && (await keptApart(left)) ? await fromKept(left, name, this.leftDir(run)) : await createWorktree(run.config.cwd, this.d.dataDir, name);
+        run.worktree = { path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, filters: wt.filters, origCwd: run.config.cwd, cwd: wt.cwd, state: 'active', ...(lost && held ? { redo: true as const } : {}) };
         run.config.cwd = wt.cwd;
         // (A CLI finds its conversations by folder, and one of the discarded copy knows files that are gone.)
         if (left) for (const st of Object.values(run.stages)) if (st) st.authorSessionId = st.reviewerSessionId = undefined;
         this.gitStamps.set(run.id, gitStamp(wt.cwd));
         this.log(run, L(`隔離模式：agent 在隔離副本中工作，分支 ${wt.branch}，完成後由你決定是否套用`, `Isolation: agents work in an isolated copy on branch ${wt.branch}; you decide whether to apply it afterwards`), 'info', true);
       } catch (e) {
-        run.status = 'failed';
+        // (One that was to go on is stopped where it was, and can be resumed again.)
+        const state = from ?? held ? 'cancelled' : 'failed';
+        run.status = state;
         run.error = (e as Error).message;
         run.endedAt = now();
-        for (const st of Object.values(run.stages)) if (st?.status === 'running') st.status = 'failed';
+        for (const st of Object.values(run.stages)) if (st?.status === 'running') st.status = state;
         this.aborts.delete(run.id);
         this.log(run, run.error, 'error', true);
         this.touch(run);
@@ -3875,7 +4070,8 @@ export class Orchestrator {
     // Beside the rest of the start; done before an agent can change anything.
     const recorded = run.config.dryRun && !(from ?? held) ? undefined : this.recordStart(run, goesOn);
     try {
-      if (held) from = await this.heldUntilReset(run, held);
+      if (held) from = await this.heldUntilReset(run, held, lost);
+      delete run.worktree?.redo;
       const entry = from?.entry;
       if (lost && entry) from = { ...from!, entry: { ...entry, prompt: (alone) => `${entry.prompt(alone)}\n\n${P.copyDiscarded()}` } };
       if (run.config.attachments?.length && !from) {
@@ -3895,13 +4091,15 @@ export class Orchestrator {
         if (prev) this.carrySessions(prev, run);
         this.touch(run);
       }
-      run.preflight = await this.preflight(run.config, run);
-      for (const p of run.preflight.filter((x) => x.level !== 'ok')) this.log(run, `${L('預檢', 'Preflight')}：${p.message}`, p.level === 'error' ? 'error' : 'warn', true);
+      // Nothing is left to do: nothing is prepared for an agent either.
+      const over = from?.stage === 'done';
+      if (!over) run.preflight = await this.preflight(run.config, run);
+      for (const p of over ? [] : run.preflight!.filter((x) => x.level !== 'ok')) this.log(run, `${L('預檢', 'Preflight')}：${p.message}`, p.level === 'error' ? 'error' : 'warn', true);
       if (run.config.dryRun && !from) {
         this.dryRun(run);
         return;
       }
-      await this.graphifyStart(run);
+      if (!over) await this.graphifyStart(run);
       await this.memoryStart(run, !from);
       if (recorded && !this.aborted(run)) await Promise.race([recorded, new Promise((r) => this.aborts.get(run.id)?.signal.addEventListener('abort', r, { once: true }))]);
       this.startWatchdog(run);
@@ -3949,8 +4147,6 @@ export class Orchestrator {
       this.graphifyEnd(run);
       this.baselines.delete(run.id);
       this.closeApprovals(run);
-      // (A sub-agent handed off may still wait for a quota reset: it ends with the workflow.)
-      for (const w of [...this.waits.values()]) if (w.run === run) this.stopWaiting(w.info);
       run.resets = undefined;
       run.pending = undefined;
       run.stopAsked = undefined;
@@ -4039,6 +4235,7 @@ export class Orchestrator {
    * surviving several fixes) back to the planner. Without goal verification it is plan → implement, as before.
    */
   private async cycle(run: WorkflowRun, from?: ResumeFrom) {
+    if (from?.stage === 'done') return;
     if (run.config.review) return this.runReview(run, from);
     let planEntry: Entry | undefined = from?.stage === 'plan' ? from.entry : undefined;
     let implEntry: Entry | undefined = from?.stage === 'implement' ? from.entry : undefined;
@@ -4049,7 +4246,7 @@ export class Orchestrator {
       if (!skipPlan && (first || planEntry)) {
         await this.runStage(run, 'plan', planEntry);
         // After a re-plan the implementer gets the revised plan (also after resuming one, once it had implemented).
-        if (planEntry && (!from || run.stages.implement.rounds.length)) implEntry = { prompt: (alone) => P.implementRevisedPrompt(run.plan, alone) };
+        if (planEntry) implEntry = this.backToWork(run);
         planEntry = undefined;
       }
       const impl = skipImpl ? {} : await this.runStage(run, 'implement', implEntry);
@@ -4059,20 +4256,35 @@ export class Orchestrator {
         planEntry = { prompt: (alone) => P.replanPrompt(run.config, impl.replan!.why, impl.replan!.detail, true, alone) };
         continue;
       }
-      const vcfg = run.config.verify;
-      if (!vcfg?.enabled) return;
-      const { route, verification } = await this.runVerify(run, vcfg);
+      const checked = run.config.verify?.enabled && (await this.runVerify(run, run.config.verify));
+      if (!checked) return;
+      const { route, verification } = checked;
       const next = nextPhase(route, run.config.plan.enabled);
       if (next === 'done') return;
       this.nextCycle(run);
       if (next === 'plan') {
         planEntry = { prompt: (alone) => P.replanPrompt(run.config, route.reason, P.verificationText(verification), !!route.rediagnose, alone) };
-      } else {
-        // No planning stage: the implementer also changes the approach.
-        const r = route.to === 'planner' ? { ...route, reason: `${route.reason} (there is no planning stage: change the approach yourself)` } : route;
-        implEntry = { prompt: (alone) => P.verifyFixPrompt(verification, r, undefined, alone) };
-      }
+      } else implEntry = this.backToWork(run);
     }
+  }
+
+  /**
+   * What brings the implementer back to work it had done: the revised plan, or when none came (the planner failed, or
+   * planning was switched off) what had asked for one, a review whose issue kept coming back or the goal verification.
+   */
+  private backToWork(run: WorkflowRun): Entry | undefined {
+    const { plan, implement, verify } = run.stages;
+    const main = Object.values(run.agents).filter((a) => a.stage && !a.parentId);
+    const since = main.slice(main.map((a) => a.stage === 'plan').lastIndexOf(false) + 1);
+    if (!implement.rounds.length) return undefined;
+    if (plan.rounds.some((r) => r.submission?.plan && since.some((a) => a.id === r.authorAgentId))) return { prompt: (alone) => P.implementRevisedPrompt(run.plan, alone) };
+    const last = implement.rounds.at(-1)!;
+    if (last.route?.to === 'planner' && last.review) return { prompt: (alone) => P.fixPrompt(last.review, undefined, alone) };
+    const { verification, route } = verify?.rounds.at(-1) ?? {};
+    if (!verification || !route || route.to === 'done') return undefined;
+    // No planning stage: the implementer also changes the approach.
+    const r = route.to === 'planner' ? { ...route, reason: `${route.reason} (there is no planning stage: change the approach yourself)` } : route;
+    return { prompt: (alone) => P.verifyFixPrompt(verification, r, undefined, alone) };
   }
 
   /** One more fix / re-plan cycle; stops the run as incomplete when a limit is reached. */
@@ -4103,26 +4315,40 @@ export class Orchestrator {
     }
   }
 
-  /** Goal verification: the planner or an independent verifier measures every metric; the router decides what is next. */
-  private async runVerify(run: WorkflowRun, vcfg: VerifyConfig): Promise<{ route: RouteDecision; verification: Verification }> {
+  /**
+   * Goal verification: the planner or an independent verifier measures every metric; the router decides what is next.
+   * Undefined: it was switched off before there was a result.
+   */
+  private async runVerify(run: WorkflowRun, vcfg: VerifyConfig): Promise<{ route: RouteDecision; verification: Verification } | undefined> {
     const stage = (run.stages.verify ??= { key: 'verify', status: 'pending', rounds: [], roundLimit: 999 });
     stage.status = 'running';
     const n = stage.rounds.length + 1;
     const round: Round = { n };
     stage.rounds.push(round);
     const earlier = stage.rounds.slice(0, -1).flatMap((r) => (r.verification ? [r.verification] : []));
-    const byPlanner = vcfg.by === 'planner';
+    let byPlanner = vcfg.by === 'planner';
     const planner = run.config.plan.enabled ? run.config.plan.author : run.config.implement.author;
     let who: RoleConfig = byPlanner ? planner : (vcfg.verifier ?? { provider: this.otherVendor(run, run.config.implement.author.provider) });
     this.log(run, L(`目標驗收 第 ${n} 次（${byPlanner ? '由計畫者' : '獨立驗收者'}：${this.providerName(who.provider)}）`, `Goal verification · check ${n} (${byPlanner ? 'by the planner' : 'independent verifier'}: ${this.providerName(who.provider)})`), 'info', true);
     this.touch(run);
     const work = [...run.stages.implement.rounds].reverse().find((r) => r.submission)?.submission?.summary ?? '';
     const tried = new Set<string>();
-    // Another one checks instead: the verifier from now on, as for every other role (the planner stays the planner).
-    const handTo = (provider: string) => {
+    // Another one checks instead: the verifier from now on, as for every other role. (Only this once where Aivenue itself
+    // puts it in the planner's place.)
+    const handTo = (provider: string, chosen = false) => {
       who = { provider };
       stage.authorSessionId = undefined;
-      if (!byPlanner && run.config.verify) run.config.verify.verifier = who;
+      if (chosen || !byPlanner) this.verifyWith(run, who);
+    };
+    /** From the start, by the settings as they are now. */
+    const anew = () => {
+      stage.rounds.pop();
+      stage.authorSessionId = undefined;
+      if (run.config.verify?.enabled) return this.runVerify(run, run.config.verify);
+      stage.status = 'skipped';
+      this.log(run, L('目標驗收已關閉：不再驗收', 'Goal verification was switched off: no more checks'), 'info', true);
+      this.touch(run);
+      return undefined;
     };
     let verification: Verification | undefined;
     for (;;) {
@@ -4145,8 +4371,9 @@ export class Orchestrator {
         task: byPlanner ? L('計畫者驗收目標', 'Planner verifies the goal') : L('獨立驗收目標', 'Verify the goal'),
       });
       round.reviewerAgentId = r.info.id;
+      // (At its usage cap it may have gone on with another account.)
       if (r.info.sessionId) {
-        if (byPlanner && who.provider === run.config.plan.author.provider && run.config.plan.enabled) run.stages.plan.authorSessionId = r.info.sessionId;
+        if (byPlanner && r.info.provider === run.config.plan.author.provider && run.config.plan.enabled) run.stages.plan.authorSessionId = r.info.sessionId;
         else stage.authorSessionId = r.info.sessionId;
       }
       verification = r.sub?.verification;
@@ -4155,26 +4382,32 @@ export class Orchestrator {
         if (basis) verification.fingerprint = basis;
         break;
       }
-      if (this.redispatch.delete(r.info.id)) {
-        stage.rounds.pop();
-        stage.authorSessionId = undefined;
-        return this.runVerify(run, run.config.verify ?? vcfg);
-      }
-      tried.add(who.provider);
+      // The settings give the check to another one now, or to nobody. (One the user stopped waits for their answer first.)
+      const changed = () => this.askedOf(run, r.info) !== r.info.asked;
+      if (this.redispatch.delete(r.info.id) || !run.config.verify?.enabled || (changed() && !this.stoppedByUser.has(r.info.id))) return anew();
+      tried.add(r.info.provider);
       const fallback = this.stoppedByUser.has(r.info.id) ? undefined : this.failoverTarget(run, 'review', new Set([...tried, run.config.implement.author.provider])) ?? this.failoverTarget(run, 'review', tried);
       if (fallback) {
-        this.log(run, L(`自動換手：驗收者 ${this.providerName(who.provider)} 失敗，改由 ${this.providerName(fallback)} 驗收`, `Auto failover: verifier ${this.providerName(who.provider)} failed; ${this.providerName(fallback)} verifies instead`), 'warn', true);
+        this.log(run, L(`自動換手：驗收者 ${this.providerName(r.info.provider)} 失敗，改由 ${this.providerName(fallback)} 驗收`, `Auto failover: verifier ${this.providerName(r.info.provider)} failed; ${this.providerName(fallback)} verifies instead`), 'warn', true);
         handTo(fallback);
         continue;
       }
       // There is no "accept as met": an unverified goal is not a met goal.
       const dec = await this.askNext(run, r.info, 'verify', L(`驗收者（${this.providerName(r.info.provider)}）沒有交出驗收結果：${r.res.error ?? '未呼叫 submit_verification'}`, `The verifier (${this.providerName(r.info.provider)}) submitted no verification: ${r.res.error ?? 'submit_verification was not called'}`), [
         { id: 'retry', label: L('重新驗收', 'Verify again') },
-        ...this.switchOptions(who.provider),
+        ...this.switchOptions(r.info.provider),
         { id: 'incomplete', label: L('停止並標為未完成', 'Stop, mark incomplete') },
       ]);
       if (dec.optionId === 'incomplete') throw new Incomplete(L('目標驗收沒有完成', 'goal verification did not finish'));
-      if (dec.optionId.startsWith('switch:')) handTo(dec.optionId.slice(7));
+      this.tellNext(run, dec.text);
+      if (dec.optionId.startsWith('switch:') && run.config.verify?.enabled) handTo(dec.optionId.slice(7), true);
+      else if (changed()) return anew();
+      else {
+        // The same one, as the settings have it now (its effort, say).
+        const role = this.roleOf(run, r.info);
+        who = role?.provider === r.info.provider ? role : { provider: r.info.provider };
+      }
+      byPlanner = run.config.verify!.by === 'planner';
     }
     round.verification = verification;
     if (run.plan?.goal) this.memoryCapture(run, fromVerification(run.id, run.plan.goal, verification, verification.evidence?.at ?? now(), n, run.projectMemory?.checkoutId));
@@ -4270,11 +4503,13 @@ export class Orchestrator {
         ],
       );
       if (dec.optionId === 'abort') throw new Cancelled();
+      this.tellNext(run, dec.text);
       if (dec.optionId.startsWith('switch:')) {
         provider = dec.optionId.slice(7);
         continue;
       }
-      if (dec.optionId === 'retry') continue;
+      // (Planning switched off meanwhile: there is nothing to rule on any more.)
+      if (dec.optionId === 'retry' && (key !== 'plan' || cfg.enabled)) continue;
       if (dec.optionId === 'dismiss') rulings = disputed.map((i) => ({ issue_id: i.id, ruling: 'dismiss' as const, reason: L('你決定駁回', 'Dismissed by you') }));
       break;
     }
@@ -4358,7 +4593,10 @@ export class Orchestrator {
           { id: 'abort', label: L('停止工作流', 'Stop the workflow') },
         ]);
         if (dec.optionId === 'abort') throw new Cancelled();
-        if (dec.optionId === 'accept') break;
+        if (dec.optionId === 'accept') {
+          this.tellNext(run, dec.text);
+          break;
+        }
         stage.roundLimit += 2;
         if (dec.text) userFeedback = dec.text;
       } else if (!stage.roundLimit && stage.rounds.length && stage.rounds.length % 10 === 0) {
@@ -4373,7 +4611,10 @@ export class Orchestrator {
           { id: 'abort', label: L('停止工作流', 'Stop the workflow') },
         ]);
         if (dec.optionId === 'abort') throw new Cancelled();
-        if (dec.optionId === 'accept') break;
+        if (dec.optionId === 'accept') {
+          this.tellNext(run, dec.text);
+          break;
+        }
         if (dec.text) userFeedback = dec.text;
       }
       if (off()) break;
@@ -4455,6 +4696,8 @@ export class Orchestrator {
           stage.authorSessionId = undefined;
           this.log(run, L(`改由 ${this.providerName(cfg.author.provider)} 擔任${roleLabel(a.info.role)}`, `${this.providerName(cfg.author.provider)} takes over as ${roleLabel(a.info.role)}`), 'info', true);
         }
+        // (No planner reads it any more: whoever implements does.)
+        if (off()) this.tellNext(run, dec.text);
         note = dec.text ? `\n\nUSER NOTE: ${dec.text}` : '';
       }
 
@@ -4544,6 +4787,7 @@ export class Orchestrator {
           { id: 'abort', label: L('停止工作流', 'Stop the workflow') },
         ]);
         if (dec.optionId === 'abort') throw new Cancelled();
+        this.tellNext(run, dec.text);
         if (dec.optionId === 'accept') {
           accepted = true;
           break;
@@ -4570,7 +4814,7 @@ export class Orchestrator {
           const dismissed = new Set(rulings.filter((x) => x.ruling === 'dismiss').map((x) => x.issue_id));
           const upheld = rulings.filter((x) => x.ruling === 'uphold');
           if (dismissed.size) review!.issues = review!.issues.filter((i) => !dismissed.has(i.id));
-          if (upheld.length) userFeedback = [userFeedback, `An independent adjudicator UPHELD these issues; fix them, do not rebut them again:\n${upheld.map((x) => `- ${x.issue_id}: ${x.reason}`).join('\n')}`].filter(Boolean).join('\n\n');
+          if (upheld.length && !off()) userFeedback = [userFeedback, `An independent adjudicator UPHELD these issues; fix them, do not rebut them again:\n${upheld.map((x) => `- ${x.issue_id}: ${x.reason}`).join('\n')}`].filter(Boolean).join('\n\n');
           if (!review!.issues.length) {
             review!.verdict = 'approve';
             review!.summary += L('（裁定者駁回了剩下的爭議問題）', ' (the adjudicator dismissed the remaining disputed issues)');
@@ -4578,6 +4822,8 @@ export class Orchestrator {
         }
       }
       round.handoff = buildHandoff(run, key, round);
+      // (Switched off while the dispute was ruled on.)
+      if (off()) break;
 
       if (review!.verdict === 'approve') {
         this.log(run, L(`${stageName}審查通過 ✅`, `${stageName} approved ✅`), 'info', true);
@@ -4603,12 +4849,17 @@ export class Orchestrator {
           { id: 'abort', label: L('停止工作流', 'Stop the workflow') },
         ]);
         if (dec.optionId === 'abort') throw new Cancelled();
-        if (dec.optionId === 'accept') break;
+        if (dec.optionId === 'accept') {
+          this.tellNext(run, dec.text);
+          break;
+        }
         if (dec.text) userFeedback = dec.text;
       }
       prevIssueKey = issueKey;
       pendingReview = review;
     }
+    // What the user wrote for a planner who does not go on: for the implementer. (Not a ruling, nor the words of Aivenue.)
+    if (off() && run.notes?.some((x) => x.agentId === 'user' && x.text === userFeedback)) this.tellNext(run, userFeedback);
     if (off()) this.log(run, L('計畫階段已關閉：不再審查或修改計畫，接著實作', 'Planning was switched off: no more plan review or revision, on to the implementation'), 'info', true);
     stage.status = off() && !run.plan ? 'skipped' : 'approved';
     this.touch(run);
@@ -4780,7 +5031,8 @@ export class Orchestrator {
       { id: 'abort', label: L('停止工作流', 'Stop the workflow') },
     ]);
     if (dec.optionId === 'abort') throw new Cancelled();
-    if (dec.optionId === 'revise') return { revise: dec.text || 'Please improve it further.' };
+    if (dec.optionId === 'revise') return { revise: dec.text || IMPROVE };
+    this.tellNext(run, dec.text);
     return {};
   }
 
@@ -4789,6 +5041,7 @@ export class Orchestrator {
     o: { role: AgentRole; roleCfg: RoleConfig; stage: PhaseKey; round: number; prompt: string; mode: 'write' | 'readonly'; resume?: string; expect: Expect; task: string },
   ): Promise<{ info: AgentRunInfo; res: RunAgentResult; sub?: Submission }> {
     const info = this.newAgent(run, { role: o.role, ...this.startWith(o.roleCfg), stage: o.stage, round: o.round, depth: 0, task: o.task });
+    info.asked = this.askedOf(run, info);
     this.adoptWaitedJobs(run, info);
     // Every turn of this role ends the same way: if it handed in nothing with a submit tool while a job whose result it
     // needs runs, it is waiting, not done (its reply text is not its result). Continue it when the job ends, before its
@@ -4922,10 +5175,10 @@ export class Orchestrator {
     // (unless its CLI compacted the conversation since: then what it did comes back with them).
     const newOnly = lean || (goesOn && !!resume && !this.recapDue.has(resume));
     // (Paused or stopped before this turn has a CLI: none starts before Continue, or at all.)
-    if (!plain) await this.waitIfPaused(run, false, info);
+    if (!plain) await this.waitIfPaused(run, info);
     if (!lean && !this.stoppedByUser.has(info.id)) {
       await this.unlessStopped(info, this.maybeAutoCompact(run).then(() => (resume ? this.agentCompactions.get(resume) : undefined)));
-      await this.waitIfPaused(run, false, info);
+      await this.waitIfPaused(run, info);
     }
     if (this.stoppedByUser.has(info.id)) return this.stoppedTurn(seqStart);
     const ac = new AbortController();
@@ -4937,6 +5190,7 @@ export class Orchestrator {
     if (wf?.signal.aborted || this.redispatch.has(info.id)) ac.abort();
     // Marked while it had no turn (it waited for a job): there is none to take up again after this one. Only a message that
     // came since this turn's prompt was written does that, at once.
+    // (A main agent's are read below, with this prompt.)
     if (this.agentNotes.has(info.id)) {
       this.pausedAgents.add(info.id);
       ac.abort();
@@ -4977,6 +5231,8 @@ export class Orchestrator {
         run.untold = undefined;
         prompt += this.userSays(run, info, told);
       }
+      // What the user said to it that stands in this prompt, or in the conversation it goes on with (unless its CLI compacted that).
+      const heard = [...(this.telling.get(info.id) ?? []).filter((x) => prompt.includes(x)), ...((resume && !this.recapDue.has(resume) && this.toldIn.get(resume)) || [])];
       const caps = this.d.capabilities;
       // Skills are announced once per conversation; a resumed session already has them.
       const skills = resume || lean ? '' : caps.skillsBlock(info.role, run.config.cwd);
@@ -5001,9 +5257,16 @@ export class Orchestrator {
       const recapIds = resume && this.recapDue.has(resume) ? this.conversationIds(run, resume) : undefined;
       const ev = (id: string) => this.events(run.id, id);
       const sharedParts = { kept: [] as { key: string; text: string }[], cut: [] as { key: string; chars: number }[] };
+      // The user's words do not come once more with the shared context: neither those, nor what an earlier turn's had.
+      const before = seenKey && !recapIds ? this.sharedSeen.get(seenKey) : undefined;
+      const here = (text: string) => ['USER NOTE: ', 'USER FEEDBACK:\n'].some((x) => `${prompt}\n`.includes(`${x}${text}\n`)) || heard.some((h) => `\n${h}\n`.includes(`\n${text}\n`));
+      const isNew = (x: { text: string; ts: number }) => !(before && x.ts <= before) && !here(x.text);
+      // (What they wrote as they sent a round back is among the notes, too.)
+      const once = (s: StageRun): StageRun => ({ ...s, rounds: s.rounds.map((x) => (x.userFeedback && (here(x.userFeedback) || run.notes?.some((n) => n.agentId === 'user' && n.text === x.userFeedback)) ? { ...x, userFeedback: undefined } : x)) });
+      const others = { ...run, stages: { ...run.stages, plan: once(run.stages.plan), implement: once(run.stages.implement) }, notes: run.notes?.filter((n) => n.agentId !== 'user' || isNew(n)), userMessages: run.userMessages?.filter(isNew) };
       const shared = newOnly
         ? ''
-        : contextBlock(run, info, ev, {
+        : contextBlock(others, info, ev, {
             measure: sharedParts,
             since: seenKey ? this.sharedSeen.get(seenKey) : undefined,
             maxChars: usable ? Math.floor(Math.min(usable * share * 4, (SHARED_PROMPT_CHARS * share) / SHARE_OF_WINDOW)) : undefined,
@@ -5128,7 +5391,10 @@ export class Orchestrator {
       // The conversation holds what this turn sent once the model answered, also when the turn was stopped (the user
       // stepping in) or failed later: its next turn gets only what is new, not the shared context again.
       const delivered = !res.error || !!res.answered;
+      // (A prompt that was not read may be said again, with these words in it.)
+      if (delivered) this.telling.delete(info.id);
       if (told && !delivered) run.untold = [told, run.untold].filter(Boolean).join('\n');
+      if (res.sessionId && delivered && heard.length) this.toldIn.set(res.sessionId, heard);
       if (res.sessionId && !newOnly && delivered) this.sharedSeen.set(`${run.id}|${res.sessionId}`, sharedAt);
       // What this conversation now holds of the user's earlier words.
       const wordsSid = res.sessionId ?? resume;
@@ -5771,15 +6037,14 @@ export class Orchestrator {
   private async readMail(run: WorkflowRun, info: AgentRunInfo, mode: 'write' | 'readonly', prev: RunAgentResult, task: string): Promise<RunAgentResult> {
     const mail = this.mail.get(info.id) ?? [];
     const open = () => mail.filter((m) => !run.messages!.some((x) => x.replyTo === m.id));
-    const said = this.agentNotes.get(info.id);
-    this.agentNotes.delete(info.id);
+    const said = this.takeSaid(run, info);
     const since = now();
     const prompt = P.lateMailPrompt([this.takeMail(run, info), said && this.userSays(run, info, said).trim()].filter(Boolean).join('\n\n'), this.waitedJobs(run, info).map((p) => `PID ${p.pid} (${p.purpose})`));
     const res = await this.invokePausable(run, info, prompt, mode, prev.sessionId, prev.lastSeq, { goesOn: true, fresh: `${task}\n\nDONE SO FAR, as another agent reported it:\n${prev.finalText}\n\n${prompt}` });
     const text = res.finalText.trim();
     if (res.error) {
       // (Not read: it comes with its next turn.)
-      if (said && !res.answered) this.agentNotes.set(info.id, [said, this.agentNotes.get(info.id)].filter(Boolean).join('\n'));
+      if (said && !res.answered) this.tellAgain(run, info, said);
       for (const m of open()) m.readAt = undefined;
       this.mail.set(info.id, [...open(), ...(this.mail.get(info.id) ?? [])]);
     } else if (text) for (const q of open()) if (q.kind === 'question') this.post(run, { from: info.id, to: q.from, kind: 'note', replyTo: q.id, text: text.slice(0, MESSAGE_CHARS) });
@@ -6836,15 +7101,17 @@ export class Orchestrator {
     for (;;) {
       // (An agent stopped while the workflow is paused: what next is asked once it goes on.) One question at a time: a
       // sub-agent's may be open, and its agent would wait for ever if this one took its place.
-      for (await this.waitIfPaused(run, false, info); run.pending && !run.pending.auto && !this.aborted(run) && !stopped(); await this.waitIfPaused(run, false, info)) await sleep(250);
+      for (await this.waitIfPaused(run, info); run.pending && !run.pending.auto && !this.aborted(run) && !stopped(); await this.waitIfPaused(run, info)) await sleep(250);
       const dec = stopped() ? { optionId: 'stop' } : await this.askOnce(run, stage, message, all, allowText, question, info);
       if (dec.optionId !== 'pause') return dec;
       const retry = options.some((o) => o.id === 'retry');
-      // (Asked again, the question has nobody to give these words to: the next agent gets them, as resume() sees to for its own.)
-      if (!retry && dec.text) run.untold = [run.untold, dec.text].filter(Boolean).join('\n');
+      // These words wait with the run for the next main agent, as those 「繼續」 comes with do (resume). A sub-agent that is
+      // tried again takes its own.
+      const own = retry && info?.parentId;
+      if (!own) this.tellNext(run, dec.text);
       this.pause(run.id);
-      const note = await this.waitIfPaused(run, retry, info);
-      if (retry) return { optionId: 'retry', text: [dec.text, note].filter(Boolean).join('\n') || undefined };
+      const note = await this.waitIfPaused(run, info);
+      if (retry) return { optionId: 'retry', text: own ? [dec.text, note].filter(Boolean).join('\n') || undefined : undefined };
     }
   }
 
@@ -6877,7 +7144,7 @@ export class Orchestrator {
         resolve({ optionId: 'stop' });
       });
       wf.signal.addEventListener('abort', onAbort, { once: true });
-      const card: HumanDecision = { id: randomUUID().slice(0, 8), stage, message, options, allowText, ...(question ? { question: true } : {}) };
+      const card = timed({ id: randomUUID().slice(0, 8), stage, message, options, allowText, ...(question ? { question: true } : {}) });
       run.pending = card;
       run.status = 'waiting_human';
       this.touch(run);
@@ -7120,7 +7387,7 @@ export class Orchestrator {
           { id: 'stop', label: L('停止並標為未完成', 'Stop, mark incomplete') },
         ])
           .then((d) => {
-            if (d.optionId !== 'stop') return;
+            if (d.optionId !== 'stop') return this.tellNext(run, d.text);
             this.incompleteWhy.set(run.id, L(`${lim.noProgressMinutes} 分鐘沒有進展`, `no progress for ${lim.noProgressMinutes} min`));
             this.cancel(run.id);
           })
@@ -7267,7 +7534,7 @@ export class Orchestrator {
   private async continueTurn(run: WorkflowRun, info: AgentRunInfo, mode: 'write' | 'readonly', res: RunAgentResult, done: (r: RunAgentResult) => boolean, task: string): Promise<RunAgentResult> {
     const report: string[] = [];
     let failed = false;
-    const called = () => !failed && this.resumes(info.provider) && !!res.sessionId && !this.stoppedByUser.has(info.id) && (this.agentNotes.has(info.id) || !!this.mail.get(info.id)?.some((m) => m.kind !== 'note' || !!m.replyTo || m.from === info.parentId));
+    const called = () => !failed && this.resumes(info.provider) && !!res.sessionId && !this.stoppedByUser.has(info.id) && (this.toldMore(run, info) || !!this.mail.get(info.id)?.some((m) => m.kind !== 'note' || !!m.replyTo || m.from === info.parentId));
     while (!res.error && !this.aborted(run)) {
       const waits = this.waitedJobs(run, info).length > 0;
       if (called() && (waits || info.role === 'subagent')) {

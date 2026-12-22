@@ -2,6 +2,7 @@ import type { AgentEvent, AgentRunInfo, ContextSharing, OpenDecision, SharedNote
 import { activityBlock, collectActivity, fit, handoffsBlock, knowledgeBlock, statusBlock, verifiedChecks } from './ledger';
 import { buildTopics, topicIndexBlock } from './topics';
 import { isPending, memoryHistory, renderMemory } from './memoryEntries';
+import { isUserNote } from './userWords';
 
 /**
  * Shared context between agents: an overview of the workflow, full transcripts on request,
@@ -342,8 +343,10 @@ export function contextBlock(run: WorkflowRun, self: AgentRunInfo, transcriptOf:
   const upto = Math.max(run.memory?.upto ?? 0, run.knowledge?.upto ?? 0);
   // Hand-offs come as hand-offs (the agent directory, the one before this agent in full); notes from an earlier
   // message only when they are decisions or the user's instructions, the rest is in the organized knowledge and searchable.
-  const inPrompt = (n: SharedNote) => !HANDOFF_NOTE.test(n.text) && (!n.carried || n.kind === 'decision' || USER_SAID.test(n.text));
-  const notes = (run.notes ?? []).filter((n) => (n.ts > upto || unfolded(run, `n:${n.id}`)) && n.ts > since && inPrompt(n)).map((n) => noteLine(run, n));
+  // (The user's own words of an earlier message come as such: earlierUserWordsBlock. Those of this one that are no message
+  // stand nowhere else: they stay, also once the other notes were condensed.)
+  const inPrompt = (n: SharedNote) => !HANDOFF_NOTE.test(n.text) && (!n.carried || (n.agentId !== 'user' && (n.kind === 'decision' || USER_SAID.test(n.text))));
+  const notes = (run.notes ?? []).filter((n) => (n.ts > upto || unfolded(run, `n:${n.id}`) || isUserNote(run, n)) && n.ts > since && inPrompt(n)).map((n) => noteLine(run, n));
   const carriedOut = !since ? (run.notes ?? []).filter((n) => n.carried && !inPrompt(n) && !HANDOFF_NOTE.test(n.text)).length : 0;
   const knowledgeDoc = run.knowledge && run.knowledge.updatedAt > since ? run.knowledge.doc : '';
   const act = collectActivity(run, transcriptOf, { since, selfId: self.id });

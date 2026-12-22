@@ -18,11 +18,16 @@ import { folderExample } from '../settingsView';
 
 export type RoleDraft = Omit<WorkflowConfig, 'goal' | 'title'>;
 
+/** What a workflow keeps as it started, whatever is chosen for the next message meanwhile. */
+export type Started = Pick<WorkflowConfig, 'cwd' | 'isolation' | 'securityReview'>;
+
 /**
  * Picking another flow: the settings after it and, when the user's own setup is left, that one (`own`), which `before`
  * is from then on. `running`: what the conversation's workflow is doing now, when it is not over.
  */
 export interface FlowControl {
+  /** What is picked from: the next message's settings, also while the controls show what a workflow at work has (Started). */
+  draft?: RoleDraft;
   before?: Setup;
   running?: 'build' | 'review';
   onChange: (d: RoleDraft, own?: RoleDraft) => void;
@@ -998,9 +1003,9 @@ export function AdvisorButton({ value, providers, onChange, onOpen, mains }: { v
   useMenuKeys(open, menu, btn, () => setOpen(false), false, '[role="radio"]');
   // Off is 「關」 after the colon, a state, not the verb.
   const who = advisorWho(t, value, providers) || t('關', 'off');
-  const label = `${t('顧問', 'Advisor')}：${who}`;
+  const label = `${t('顧問', 'Advisor')}${t('：', ': ')}${who}`;
   return (
-    <span className="perm-wrap adv-wrap" ref={ref}>
+    <span className="perm-wrap" ref={ref}>
       <button
         ref={btn}
         className={cx('wf-ctl adv-btn', value.mode !== 'off' && 'on')}
@@ -1110,8 +1115,7 @@ export function RoleSettings({
   canPickFolder,
   onReuse,
   notice,
-  lockFolder,
-  lockSecurity,
+  started,
   onApplyNow,
   onDryRun,
   runId,
@@ -1130,10 +1134,8 @@ export function RoleSettings({
   onReuse?: () => void;
   /** When the changes take effect (shown inside a conversation). */
   notice?: string;
-  /** Folder and isolation cannot change once a run started. */
-  lockFolder?: boolean;
-  /** A workflow is running: its security check stays as it started (set it before a workflow starts). */
-  lockSecurity?: boolean;
+  /** A workflow is at work: these are shown as it has them and cannot be changed (set them before a workflow starts). */
+  started?: Started;
   /** A running conversation: stop the agents whose role changed and start them again with the new settings. */
   onApplyNow?: () => void;
   /** Start a dry run with these settings. */
@@ -1343,10 +1345,10 @@ export function RoleSettings({
         <SafetySection
           disabled={readOnly}
           permission={draft.permission ?? 'auto'}
-          isolation={draft.isolation === 'worktree'}
+          isolation={(started ?? draft).isolation === 'worktree'}
           providers={providers}
           roleProviders={[draft.plan.author.provider, draft.plan.reviewer?.provider, draft.implement.author.provider, draft.implement.reviewer?.provider].filter((x): x is string => !!x)}
-          isolationLocked={lockFolder}
+          isolationLocked={!!started}
           onChange={(v) => set({ ...(v.permission ? { permission: v.permission } : {}), ...(v.isolation !== undefined ? { isolation: v.isolation ? 'worktree' : 'none' } : {}) })}
         />
 
@@ -1355,8 +1357,8 @@ export function RoleSettings({
             {t('工作資料夾', 'Working folder')}
           </h4>
           <div className="row gap">
-            <input disabled={readOnly || lockFolder} aria-labelledby={folderTitle} className="grow mono" value={draft.cwd} onChange={(e) => set({ cwd: e.target.value })} placeholder={folderExample(typeof navigator === 'undefined' ? '' : navigator.platform || navigator.userAgent)} />
-            {canPickFolder && !readOnly && !lockFolder && (
+            <input disabled={readOnly || !!started} aria-labelledby={folderTitle} className="grow mono" value={(started ?? draft).cwd} onChange={(e) => set({ cwd: e.target.value })} placeholder={folderExample(typeof navigator === 'undefined' ? '' : navigator.platform || navigator.userAgent)} />
+            {canPickFolder && !readOnly && !started && (
               <button
                 className="btn"
                 onClick={async () => {
@@ -1399,7 +1401,7 @@ export function RoleSettings({
             />
           </>
         )}
-        <SecurityCheck draft={draft} disabled={readOnly} locked={lockSecurity} onChange={(securityReview) => set({ securityReview: securityReview || undefined })} />
+        <SecurityCheck draft={{ ...draft, ...started }} disabled={readOnly} locked={!!started} onChange={(securityReview) => set({ securityReview: securityReview || undefined })} />
 
         {mode !== 'review' && <GoalSection disabled={readOnly} value={draft.verify ?? { enabled: false, by: 'planner' }} providers={providers} auto={auto} implementer={draft.implement.author.provider} onChange={(verify) => set({ verify })} />}
         <LimitsSection disabled={readOnly} value={draft.limits ?? { enabled: false }} onChange={(limits) => set({ limits })} />

@@ -10,7 +10,10 @@ const out = await build({
   stdin: {
     contents: `export { Composer, Decision, Question } from './packages/ui/src/pages/Chat';
       export { flowEntries } from './packages/ui/src/components/FlowMenu';
+      export { WorktreeCard } from './packages/ui/src/components/Safety';
       export { applyReview, applyStandard, pickFlow } from './packages/core/src/flowMode';
+      export { blockers } from './packages/ui/src/components/Progress';
+      export { msgTime } from './packages/ui/src/util';
       export * as U from './packages/ui/src/unsent';`,
     resolveDir: process.cwd(),
     loader: 'ts',
@@ -29,7 +32,7 @@ globalThis.window = { __AIVENUE__: { wsUrl: 'ws://127.0.0.1:1/ws' }, addEventLis
 globalThis.WebSocket = class {};
 const mod = { exports: {} };
 new Function('require', 'module', 'exports', out.outputFiles[0].text)(require, mod, mod.exports);
-const { applyReview, applyStandard, Composer, Decision, flowEntries, pickFlow, Question, U } = mod.exports;
+const { applyReview, applyStandard, blockers, Composer, Decision, flowEntries, msgTime, pickFlow, Question, U, WorktreeCard } = mod.exports;
 const React = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
 const draw = (component, props) => renderToStaticMarkup(React.createElement(component, props));
@@ -75,6 +78,35 @@ test('等額度重置的卡片：灰色、寫何時自己繼續，沒有一定�
   assert.match(waits, /現在就試一次[\s\S]*改用 codex[\s\S]*調整上限[\s\S]*停止工作流/);
   assert.doesNotMatch(waits, /primary|textarea/);
   assert.match(card({}), /class="decision"[\s\S]*class="btn primary"[^>]*>現在就試一次/, 'an ordinary question');
+});
+
+test('額度重置的時間由畫面自己寫：問題、「等到…」的按鈕、等待的卡片和進度，都照你的時區；放到隔天再看就加上日期', () => {
+  const now = Date.now();
+  // Last night's reset, looked at the next morning; and one in a hub whose clock is another zone's (its own text says 15:20).
+  const at = new Date(now - 86400000).setHours(23, 20, 0, 0);
+  const word = msgTime(at);
+  assert.match(word, /\d+\/\d+ 23:20$/, 'with its date');
+  const options = [{ id: 'retry', label: '重新查詢額度後繼續' }, { id: 'wait', label: '等到 15:20 重置後繼續', timed: `等到 {${at}} 重置後繼續` }];
+  const d = { id: 'q', stage: 'run', message: 'Claude Code 的 5 小時額度已用 85%，15:20 重置。', timed: `Claude Code 的 5 小時額度已用 85%，{${at}} 重置。`, options, allowText: true };
+  const asks = draw(Decision, { run: run('r2', 'r1'), d });
+  assert.ok(asks.includes(`已用 85%，${word} 重置。`) && asks.includes(`等到 ${word} 重置後繼續`), asks);
+  assert.doesNotMatch(asks, /15:20|\{\d/);
+  const waits = draw(Decision, { run: run('r2', 'r1'), d: { ...d, message: '15:20 之後自己繼續。', timed: `{${at}} 之後自己繼續。`, auto: { at, optionId: 'retry' }, allowText: false } });
+  assert.ok(waits.includes(`${word} 之後自己繼續。`), waits);
+  assert.ok(blockers({ status: 'waiting_human', agents: {}, pending: d }, [], (zh) => zh)[0].text.includes(`${word} 重置。`));
+  // From a hub before this, and with the words of a CLI that look alike.
+  assert.match(draw(Decision, { run: run('r2', 'r1'), d: { ...d, timed: undefined, message: 'error {429}, 15:20 重置' } }), /error \{429\}, 15:20 重置/);
+});
+
+test('套用過的隔離副本，檔案全部還原後寫「已套用，之後全部還原了」；有一個還沒還原、拿不回原樣，或取消還原後，照原本的說明', () => {
+  const note = '已套用到你的專案（尚未 commit，可在 git 中檢視差異）';
+  const card = (outputs, state = 'applied') => draw(WorktreeCard, { run: { ...run('r1'), status: 'completed', worktree: { state, note }, outputs } });
+  const row = (restore) => ({ path: 'a.js', abs: 'C:/p/a.js', status: 'modified', size: 1, restore });
+  const back = card([row('done'), row('done')]);
+  assert.match(back, /已套用，之後全部還原了/);
+  assert.doesNotMatch(back, /尚未 commit/);
+  for (const outputs of [[row('done'), row('can')], [row('done'), row(undefined)], [], undefined]) assert.match(card(outputs), /尚未 commit/, JSON.stringify(outputs));
+  assert.match(card([row('done')], 'kept'), /尚未 commit/, 'only what was applied');
 });
 
 test('流程選單：標出目前用的；換過流程後第一項才叫「原本的設定」，寫的是換回去誰在裡面工作；會改到權限或隔離模式的寫出來；用著的組合刪掉了，「原本的設定」還在；執行中說明獨立審查從下一則訊息起', () => {

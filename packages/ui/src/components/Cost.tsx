@@ -35,7 +35,7 @@ const BLOCK_LABEL = (t: T, key: string) =>
     'shared.knowledgeBase': t('共用：專案結構', 'Shared: project structure'),
     'shared.activity': t('共用：其他 agent 的活動', "Shared: other agents' activity"),
     'shared.instructions': t('共用：使用說明', 'Shared: how to use it'),
-    'shared.other': t('共用：標題與分隔', 'Shared: headings and separators'),
+    'shared.separators': t('共用：分隔', 'Shared: separators'),
     shared: t('共用上下文', 'Shared context'),
     rules: t('規則：資料夾、權限、背景工作…', 'Rules: folders, access, background jobs…'),
     projectMemory: t('專案記憶', 'Project memory'),

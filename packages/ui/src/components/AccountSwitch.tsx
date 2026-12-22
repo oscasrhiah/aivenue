@@ -85,7 +85,7 @@ function SwitchGroup({ tool, list, providers, usage, onChoose, disabled, primary
   const name = providerName(providers, tool);
   if (list.length === 1) {
     return (
-      <button className={cx('btn', primary && 'primary')} disabled={disabled} onClick={() => onChoose(list[0].id)}>
+      <button className={cx('btn', primary && 'primary')} aria-disabled={disabled || undefined} onClick={() => !disabled && onChoose(list[0].id)}>
         {t(`改用 ${name}`, `Use ${name} instead`)}
         <span className="switch-left"> — {quotaText(t, usageOf(list[0]))}</span>
       </button>
@@ -103,12 +103,12 @@ function SwitchGroup({ tool, list, providers, usage, onChoose, disabled, primary
       <button
         ref={btn}
         className={cx('btn', primary && 'primary')}
-        disabled={disabled}
+        aria-disabled={disabled || undefined}
         aria-haspopup="menu"
         aria-expanded={open}
-        onClick={() => setOpen(!open)}
+        onClick={() => !disabled && setOpen(!open)}
         onKeyDown={(e) => {
-          if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !open) {
+          if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !open && !disabled) {
             e.preventDefault();
             setOpen(true);
           }

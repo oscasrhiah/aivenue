@@ -48,13 +48,14 @@ export function useRestore(run: WorkflowRun) {
         return plan.cannot.length ? { files: 0, cannot: plan.cannot } : hub.call<RestoreResult>('workflows.restore', { id: run.id, row });
       }
       const many = !f || !!f.count;
-      if (many || plan.later.length || plan.unsure || plan.other) {
+      if (many || plan.later.length || plan.unsure || plan.other || plan.goes) {
         const name = f?.path.replace(/\\/g, '/');
         const detail = [
           many ? t('新增的檔案會移除，改過和刪除的會回來。', 'New files are removed; changed and deleted ones come back.') + (run.worktree ? '' : t('工作流進行中你自己改的也算在內。', ' What you changed yourself while the workflow ran is among them.')) : '',
           plan.later.length ? (many ? t(`其中 ${plan.later.length} 個之後又改過，也會蓋掉：${some(t, plan.later, 10)}。`, `${plan.later.length} of them changed again since and are overwritten too: ${some(t, plan.later, 10)}.`) : t('這個檔案之後又改過，也會蓋掉。', 'The file changed again since; that is overwritten too.')) : '',
           plan.unsure ? t('這個工作流是中斷的，不確定這些檔案之後有沒有再改過。', 'This workflow was cut off, so it is not known whether the files changed again since.') : '',
           plan.other ? t(`同一段時間「${plan.other}」也在這個資料夾工作，它改的內容分不開，會一起還原。`, `"${plan.other}" worked in this folder in the same span; what it changed cannot be told apart and goes back too.`) : '',
+          plan.goes ? t(`上次還原 ${some(t, plan.goes)} 時留下的內容會刪掉，之後拿不回來。`, `What was kept when ${some(t, plan.goes)} went back the last time is deleted: you cannot get it back.`) : '',
           plan.cannot.length ? t(`${plan.cannot.length} 個拿不回原樣，不會動：${some(t, plan.cannot.map((x) => x.path))}。`, `${plan.cannot.length} cannot be brought back exactly and are left alone: ${some(t, plan.cannot.map((x) => x.path))}.`) : '',
           t('現在的內容會先留一份，之後可以「取消還原」。', 'What is there now is kept first: you can undo this.'),
         ].filter(Boolean);
@@ -72,7 +73,7 @@ export function useRestore(run: WorkflowRun) {
 }
 
 /**
- * After 「還原」: how many files went back (or `what`) and 「取消還原」, there until the next one; and what was left alone.
+ * After 「還原」: how many files went back in all (or `what`) and 「取消還原」 for them; and what was left alone.
  * The button takes the focus when what was pressed is gone; `after`: called once it is gone itself.
  */
 export function RestoreNote({ run, r, what, after }: { run: WorkflowRun; r: ReturnType<typeof useRestore>; what?: string; after?: () => void }) {

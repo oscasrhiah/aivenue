@@ -98,7 +98,7 @@ type Settings = Omit<WorkflowConfig, 'goal' | 'title'>;
 export function runPatch(d: Settings, running: WorkflowConfig) {
   return {
     ...(!d.review === !running.review ? { implement: d.implement, assignment: d.assignment ?? (running.assignment && { ...running.assignment, mode: 'manual' as const }) } : {}),
-    ...(!d.review && !running.review ? { plan: d.plan, subagents: d.subagents, verify: d.verify ?? { enabled: false, by: 'planner' as const }, flow: d.flow ?? null, preset: d.preset ?? null } : {}),
+    ...(!d.review && !running.review ? { plan: d.plan, subagents: d.subagents, verify: d.verify ?? (running.verify ? { ...running.verify, enabled: false } : { enabled: false, by: 'planner' as const }), flow: d.flow ?? null, preset: d.preset ?? null } : {}),
     permission: d.permission ?? 'auto',
     advisor: d.advisor ?? { mode: 'off' as const },
     limits: d.limits ?? { enabled: false },

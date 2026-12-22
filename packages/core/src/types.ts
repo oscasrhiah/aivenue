@@ -1227,6 +1227,8 @@ export interface OutputFile {
   mtime?: number;
   /** What was there when the workflow started is kept, so 還原 can bring it back; or it was brought back (changes.ts). */
   restore?: 'can' | 'done';
+  /** 「取消還原」 puts this one back. (Not one somebody had put back by hand: it counts as brought back, too.) */
+  undo?: true;
 }
 
 /** A file of a comparison between two states of a folder (changes.ts). `from`: its name before, when it was renamed. */
@@ -1269,6 +1271,8 @@ export interface RestorePlan {
   unsure?: boolean;
   /** Another workflow that worked in the same folder at the same time: what it changed goes back too. */
   other?: string;
+  /** Of these files, the ones an earlier 還原 still keeps the content of: that is deleted now. */
+  goes?: string[];
 }
 
 /** What 還原 or 取消還原 did. With `later`, files not asked about yet, it did nothing. `undo`: how many files 取消還原 can now put back, where that changed. */
@@ -1342,6 +1346,8 @@ export interface AgentRunInfo {
   stalledAt?: number;
   /** The user closed it (a stopped or finished sub-agent hidden from the agent map). */
   closed?: boolean;
+  /** The user stopped this one (not the whole workflow), and the workflow was not resumed since. */
+  stoppedByUser?: boolean;
   /** A sub-agent its parent handed off instead of waiting for it: who takes over its result. */
   handoff?: string;
   /** What it wrote for whoever takes over its work (with its submission); `auto` when Aivenue put it together because it wrote none. */
@@ -1363,6 +1369,11 @@ export interface AgentRunInfo {
   servedBy?: string[];
   /** Skills put in its prompt as always on (e.g. "ponytail · level full"). */
   alwaysOn?: string[];
+  /**
+   * A main agent's role as the settings had it when it got what it runs with: whose it was, and with which model
+   * ("claude opus"). Only what they say otherwise since is a change: another one may have gone in for the one they name.
+   */
+  asked?: string;
   /** Settings it ran with (taken when its turn started), to tell what a later change did and did not reach. */
   snapshot?: AgentSnapshot;
   /** Skills it reported applying (report_skill_use): reading a skill alone does not count as following it. */
@@ -1643,8 +1654,10 @@ export interface HumanDecision {
   id: string;
   stage: PhaseKey | 'run';
   message: string;
-  /** `input`: picking it opens a number box beside the button; the number is sent as the decision's text. */
-  options: { id: string; label: string; input?: { min: number; max: number; value?: number; suffix?: string } }[];
+  /** `input`: picking it opens a number box beside the button; the number is sent as the decision's text. `timed`: as below. */
+  options: { id: string; label: string; timed?: string; input?: { min: number; max: number; value?: number; suffix?: string } }[];
+  /** The message with the reset it names as {milliseconds}, for the page to write: in the user's time zone, with the date on another day. */
+  timed?: string;
   allowText: boolean;
   /**
    * An agent's question (ask_user): its answers ("answer:<i>") are picked one at a time, with a box for what to add;
@@ -1733,7 +1746,7 @@ export interface WorkflowRun {
    * `agentId`: the main agent that waits, nothing else of the workflow starts before then; without it, a sub-agent waits.
    */
   resets?: Record<string, { at: number; agentId?: string }>;
-  /** What the user said while no agent was there to be told (all waited for a quota reset): it comes with the next main agent's turn. */
+  /** What the user said and no main agent has read yet: it comes with the next turn of the one at work, waiting or still to come. */
   untold?: string;
   /** The official quota of each account that worked on it, for what it used of it. */
   quota?: Record<string, QuotaUse>;
@@ -1747,9 +1760,10 @@ export interface WorkflowRun {
   outputsPartial?: boolean;
   /**
    * What it changed is kept line by line (changes.ts), or `why` not. None for a workflow from before this was kept.
-   * `undo`: how many files the last 還原 changed, while 取消還原 can still put them back.
+   * `undo`: how many files 還原 changed, while 取消還原 can still put them back. `cutAt`: it was cut off then, and what it had
+   * changed by that time is on record.
    */
-  changes?: { why?: string; undo?: number };
+  changes?: { why?: string; undo?: number; cutAt?: number };
   /** Shared notes board (`post_note`), visible to every later agent and in the conversation. */
   notes?: SharedNote[];
   /** The compacted shared memory: what notes and agent results up to `upto` were condensed into. */
@@ -1797,8 +1811,11 @@ export interface WorkflowRun {
   screenshots?: { path: string; url: string; agentId: string; width: number; height: number; ts: number }[];
   /** Actions waiting for the user's approval, also those no agent waits for any more (`abandoned`). */
   approvals?: ApprovalRequest[];
-  /** Worktree isolation: where the agents work and what happened to the result. */
-  worktree?: { path: string; branch: string; baseCommit: string; repo: string; filters?: string; origCwd: string; cwd: string; state: 'active' | 'applied' | 'discarded' | 'kept'; note?: string };
+  /**
+   * Worktree isolation: where the agents work and what happened to the result. `redo`: a new copy in place of a discarded
+   * one, made while the workflow still waits for a quota reset; the work is done again there first.
+   */
+  worktree?: { path: string; branch: string; baseCommit: string; repo: string; filters?: string; origCwd: string; cwd: string; state: 'active' | 'applied' | 'discarded' | 'kept'; note?: string; /** When it was applied, kept or discarded. */ at?: number; redo?: true };
   /** `chat` entries are shown as divider lines in the conversation. */
   log: { ts: number; text: string; level: 'info' | 'warn' | 'error'; chat?: boolean }[];
   /**

@@ -13,7 +13,7 @@ import type { AgentEvent, WorkflowRun } from './types';
 import { agentLabel, agentResult } from './context';
 import { collectActivity, observedChecks } from './ledger';
 import { readPending, type MaterialItem, type MemoryEntry } from './memoryEntries';
-import { ownUserWords } from './userWords';
+import { isUserNote, ownUserWords } from './userWords';
 
 export interface MemoryBatch {
   batch: MaterialItem[];
@@ -47,6 +47,8 @@ export function memoryBatch(run: WorkflowRun, eventsOf: (agentId: string) => Age
   for (const u of run.userMessages ?? []) here.push({ ref: `u:${u.ts}`, runId: run.id, strength: 'user', ts: u.ts, text: `the user's message: "${u.text.trim()}"` });
   for (const c of observedChecks(act)) here.push({ ref: `k:${c.agentId.slice(0, 8)}@${c.ts}`, runId: run.id, strength: 'strong', ts: c.ts, text: `Aivenue saw this check run: ${c.line}` });
   for (const n of run.notes ?? []) {
+    // (They stay in every prompt as they were written: context.ts.)
+    if (isUserNote(run, n)) continue;
     const a = run.agents[n.agentId];
     here.push({ ref: `n:${n.id}`, runId: run.id, strength: 'weak', ts: n.ts, text: `note by ${a ? `${a.role} ${a.provider}` : n.by ?? 'an agent'}${n.kind ? ` (it called it ${n.kind})` : ''}: ${n.text}` });
   }

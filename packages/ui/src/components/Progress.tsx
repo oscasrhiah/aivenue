@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight, Circle, CircleCheck, CircleDashed, CircleDot
 import { Ico } from '../icons';
 import type { AgentRole, AgentRunInfo, ProviderInfo, StageKey, Verification, WorkflowRun } from '../../../core/src/types';
 import { saveSettings, useAppSettings, useT } from '../i18n';
-import { askerOf, cx, modelLabel, providerName, resetWord, subTitle, waitWord } from '../util';
+import { askerOf, cx, modelLabel, providerName, resetWord, subTitle, timedText, waitWord } from '../util';
 import { batchCounts, runBatches, runOverview, stepState, verdictWords } from '../timeline';
 import { AgentWindow, GpuWindow, ProcessWindow, Window } from './DetailWindows';
 
@@ -92,20 +92,21 @@ function buildItems(run: WorkflowRun, providers: ProviderInfo[], t: ReturnType<t
         state: stateOf(running(reviewerRole), st.status === 'approved'),
       });
   }
-  // Goal verification: after the code review, until every metric is met.
+  // Goal verification: after the code review, until every metric is met. (Switched off while it ran: as above.)
   const vst = run.stages.verify;
-  if (run.config.verify?.enabled && vst) {
+  const verifies = !!run.config.verify?.enabled;
+  if (vst && (verifies || vst.rounds.length)) {
     const last = vst.rounds[vst.rounds.length - 1];
     const runningV = agents.some((a) => a.role === 'verifier' && (a.status === 'running' || a.status === 'paused' || a.status === 'queued'));
     const v = last?.verification;
     items.push({
       key: 'verify',
       label: t('目標驗收', 'Goal verification'),
-      meta: [run.config.verify.by === 'planner' ? t('由計畫者', 'by the planner') : t('獨立驗收', 'independent'), v && !runningV ? outcomeText(t, v) : vst.rounds.length > 1 ? t(`第 ${vst.rounds.length} 次`, `check ${vst.rounds.length}`) : undefined]
+      meta: [run.config.verify?.by === 'planner' ? t('由計畫者', 'by the planner') : t('獨立驗收', 'independent'), v && !runningV ? outcomeText(t, v) : vst.rounds.length > 1 ? t(`第 ${vst.rounds.length} 次`, `check ${vst.rounds.length}`) : undefined]
         .filter(Boolean)
         .join(' · '),
       title: v && !runningV && vst.rounds.length > 1 ? t(`第 ${vst.rounds.length} 次驗收`, `check ${vst.rounds.length}`) : undefined,
-      state: runningV ? 'active' : vst.status === 'approved' ? 'done' : ended ? 'failed' : 'pending',
+      state: runningV ? 'active' : vst.status === 'approved' ? 'done' : !verifies ? 'skipped' : ended ? 'failed' : 'pending',
     });
   }
   return items;
@@ -317,7 +318,11 @@ export function blockers(run: WorkflowRun, providers: ProviderInfo[], t: ReturnT
   } else if (run.pending?.auto) {
     const word = resetWord(t, run.pending.auto.at);
     out.push({ text: word, icon: TimerReset, word });
-  } else if (run.pending) out.push({ text: `${waitWord(t, 'decision')} · ${run.pending.message}`, icon: Signpost, word: waitWord(t, 'decision'), rest: run.pending.message });
+  } else if (run.pending) {
+    const word = waitWord(t, 'decision');
+    const rest = timedText(run.pending, run.pending.message);
+    out.push({ text: `${word} · ${rest}`, icon: Signpost, word, rest });
+  }
   // (Not those the agent no longer waits for: it went on.)
   const approvals = (run.approvals ?? []).filter((a) => !a.abandoned).length;
   if (approvals) {

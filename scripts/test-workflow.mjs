@@ -67,6 +67,7 @@ const bundled = await build({
       export { ownUserWords, conversationUserWords, carryUserWords, earlierUserWordsBlock, userWordsTopic } from './packages/core/src/userWords';
       export * as Nul from './packages/core/src/nulFiles';
       export * as Copy from './packages/core/src/worktree';
+      export { applyWorktree } from './packages/core/src/applyCopy';
       export * as End from './packages/core/src/endProcesses';
       export { spawnCli } from './packages/core/src/proc';
       export { killPid } from './packages/core/src/resources';
@@ -2661,7 +2662,7 @@ test('叫 nul 的檔案不會擋住隔離副本：專案裡原有的不帶過去
     // In an ignored folder too: git does not add it, but cannot remove the folder with it.
     fs.mkdirSync(path.join(wt.path, 'build'));
     put('left by 2>nul', wt.path, 'build', 'NUL');
-    await W.Copy[action](wt);
+    await (W.Copy[action] ?? W.applyWorktree)(wt);
     assert.equal(fs.existsSync(wt.path), false, action);
     assert.equal(fs.readFileSync(path.toNamespacedPath(path.join(repo, 'nul')), 'utf8'), 'mine', action);
     assert.equal(git('worktree', 'list').trim().split('\n').length, 1, action);
@@ -2774,6 +2775,11 @@ test('執行中換流程：原本沒有的設定也換回去，常用組合的�
   const preset = { ...run, permission: 'ask', advisor: { mode: 'cross', provider: 'qwen' }, limits: { enabled: true, maxMinutes: 5 }, context: { capacity: 64000 }, contextSharing: 'summary', extraDirs: ['C:/lib'], assignment: { ...run.assignment, mode: 'auto' } };
   const now = takes(bare, preset);
   assert.deepEqual([now.permission, now.advisor.mode, now.limits.enabled, now.context, now.contextSharing, now.extraDirs, now.assignment.mode, now.verify.enabled], ['auto', 'off', false, {}, 'on_demand', [], 'manual', false]);
+  // Goal verification switched off by a setup without one: who does it stays, the one at work now is not another's.
+  const verify = { enabled: true, by: 'independent', verifier: { provider: 'gemini' }, repeatLimit: 2 };
+  assert.deepEqual(W.runPatch(bare, { ...run, verify }).verify, { ...verify, enabled: false });
+  const off = { ...run, verify: { ...verify, enabled: false } };
+  assert.deepEqual(W.runChange(off, { ...off, verify: undefined }, off), {}, 'off already: nothing to send');
   // It builds, without a code reviewer. The review picked for the next message gives it none; coming back shows the review.
   const building = { ...run, implement: { ...run.implement, reviewer: null } };
   const review = { ...W.applyReview(building, { provider: 'gemini' }), permission: 'ask' };
@@ -3969,6 +3975,31 @@ test('使用者原文：舊資料（續接但沒有分開保存原文）標明�
   assert.match(W.userWordsTopic(r2, 'g:r2'), /^THE USER'S OWN WORDS[^\n]*\n- \[g:r2\][^\n]*"Do X\."\n- \[u:3\]/);
 });
 
+test('按「繼續」時或在詢問裡寫的話：共用筆記整理過之後，提示裡仍原樣留著一次；下一則訊息以「先前的話」帶入，不再列在筆記；送出的訊息照舊', () => {
+  const { run, a1, a2, eventsOf } = sharedRun('/p');
+  const note = (id, ts, o) => ({ id, ts, agentId: 'user', by: 'USER (sent while you were working — follow it)', ...o });
+  run.createdAt = 1;
+  run.userMessages = [{ ts: 21, text: 'also update the README' }];
+  run.notes = [{ id: 'n1', agentId: a1.id, kind: 'fact', text: 'uses port 8080', ts: 20 }, note('n2', 22, { text: 'also update the README; files: a' }), note('n3', 22, { text: '不要動正式資料庫' })];
+  const notesOf = (r) => (/Shared notes[^\n]*:\n((?:- [^\n]*\n?)*)/.exec(W.contextBlock(r, r.agents[a2.id], eventsOf, { maxChars: 200000 }))?.[1] ?? '').split('\n').filter(Boolean).map((l) => l.replace(/^- (?:FACT )?\[[^\]]*\] /, ''));
+  assert.deepEqual(notesOf(run), ['uses port 8080', 'also update the README; files: a', '不要動正式資料庫']);
+  assert.deepEqual(W.memoryBatch(run, eventsOf, 1000).batch.map((i) => i.ref).filter((x) => /^[nu]:/.test(x)), ['n:n1', 'u:21', 'n:n2'], 'what is condensed');
+  run.memory = { summary: 'condensed', upto: 1000, updatedAt: 1000 };
+  assert.deepEqual(notesOf(run), ['不要動正式資料庫']);
+  // Words that begin like a message sent long before are not that message's note. (0.4.3 wrote that one some ms after it.)
+  const alike = { ...run, userMessages: [{ ts: 21, text: '好' }, { ts: 9000, text: '改用英文' }], notes: [note('n2', 25, { text: '好；檔案：a' }), note('n4', 5000, { text: '好，但不要動正式資料庫' })] };
+  assert.deepEqual(notesOf(alike), ['好，但不要動正式資料庫']);
+  // …and in the next message they stand where they were said, before what was sent later.
+  assert.deepEqual(W.conversationUserWords(alike).map((w) => w.id), ['g:r', 'u:21', 'n:n4', 'u:9000']);
+  // The next message of the conversation. (A message's own note, with its files, is not one more.)
+  assert.deepEqual(W.ownUserWords(run).map((w) => [w.id, w.text]), [['g:r', 'g'], ['u:21', 'also update the README'], ['n:n3', '不要動正式資料庫']]);
+  const next = { ...sharedRun('/p').run, id: 'r2', createdAt: 2000 };
+  W.applyCarried(next, W.carriedState({ ...run, memory: undefined, steps: [] }, { now: 2000, lastEditSeen: 0, agentLabel: () => 'x' }));
+  assert.deepEqual(next.earlierUserWords.map((w) => w.id), ['g:r', 'u:21', 'n:n3']);
+  assert.deepEqual(notesOf(next), []);
+  assert.deepEqual(W.ownUserWords(next).map((w) => w.id), ['g:r2'], 'they are not its own');
+});
+
 test('使用者原文區塊回歸：大量舊訊息時整個區塊（標頭、省略清單、讀取說明）都在預算內；原文仍完整保存', () => {
   const words = Array.from({ length: 60 }, (_, i) => ({ id: `g:run-${String(i).padStart(2, '0')}`, runId: `run-${i}`, ts: 1000 + i * 60000, text: `Message ${i}: keep rule ${i}. ${'(detail) '.repeat(20)}`, kind: 'request' }));
   const run = { id: 'now', createdAt: 9e12, config: { goal: 'current' }, earlierUserWords: words };
@@ -4917,6 +4948,13 @@ test('關閉前的提問：寫出幾個工作流在執行（自己等額度重�
   assert.match(q.detail, /自己接續/);
   assert.deepEqual(q.buttons, ['關閉', '取消']);
   assert.match(closeQuestion(busy, false).detail, /按「接續」才會繼續/);
+  // One that waits for a quota reset is taken up after more than a day, too; not where only a sub-agent waits.
+  const agents = { a: { id: 'a', role: 'executor' }, r: { id: 'r', role: 'adjudicator' } };
+  const waits = (agentId) => run('running', { agents, resets: { codex: { at: 5, ...(agentId ? { agentId } : {}) } }, pending: { id: 'd', auto: { at: 5, optionId: 'retry' } } });
+  const more = /等額度重置的不限一天/;
+  assert.deepEqual([[...busy, waits('a')], busy, [waits()], [waits('r')]].map((list) => more.test(closeQuestion(list, true).detail)), [true, false, false, false]);
+  assert.doesNotMatch(closeQuestion([waits('a')], false).detail, more);
+  assert.equal(closeQuestion([run('paused', { agents, resets: { codex: { at: 5, agentId: 'a' } } })], true), undefined);
   W.setLocale('en');
   try {
     assert.equal(closeQuestion([run('running')], true).message, '1 workflow is still running');
@@ -5291,7 +5329,7 @@ test('長工作流的總覽：本輪狀態、子代理批次與背景程序分�
     processes: [{ pid: 1, alive: true }, { pid: 2, alive: false }],
     stages: {},
   };
-  assert.deepEqual(W.runOverview(tr, run, (a) => a.title), ['This round of the workflow is complete', 'sub-agent batches 1/3 done, 1 running, 1 blocked', '1 background process(es) still running']);
+  assert.deepEqual(W.runOverview(tr, run, (a) => a.title), ['This round of the workflow is complete', 'sub-agent batches 1/3 done, 1 in progress, 1 blocked', '1 background process(es) still running']);
   // Waiting for you: in the header's word for what it waits for (a decision, an agent's question, an approval).
   assert.equal(W.runOverview(tr, { ...run, status: 'running', pending: { id: 'd' } }, (a) => a.title)[0], 'Waiting for your decision');
   assert.equal(W.runOverview(tr, { ...run, status: 'waiting_human', pending: { id: 'q', question: true } }, (a) => a.title)[0], 'Waiting for your answer');

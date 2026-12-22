@@ -7,8 +7,9 @@ import { QuotaLine, SwitchChoices } from '../components/AccountSwitch';
 import { quotaLeft, quotaText, quotaUsers } from '../quota';
 import { profileForInputs, readability, type Reason } from '../../../core/src/readability';
 import { decideProblemText, decideProblems } from '../../../core/src/reviewDecide';
+import { heldBy } from '../../../core/src/quotaWait';
 import { goOn, navigate, pageNow, useWide } from '../App';
-import { AgentMap } from '../components/AgentMap';
+import { AgentMap, agentState } from '../components/AgentMap';
 import { WorkDetailWindow, WorkPanel, type WorkDetail } from '../components/WorkPanel';
 import { GraphWindow, useGraphViews } from '../components/GraphWindow';
 import { DamagedRecord } from '../components/Damaged';
@@ -21,7 +22,7 @@ import { Approvals, FullAccessBanner, OutsideChanges, WorktreeCard } from '../co
 import { CompactFailedAsk, ContextAsk, ContextPie } from '../components/ContextPie';
 import { ProgressList, ProgressPanel, ProgressToggle, progressSettled } from '../components/Progress';
 import { RenameInput } from '../components/Rename';
-import { defaultDraft, isAuto, RolePills, RoleSettings, useAssignPreview, type FlowControl, type RoleDraft } from '../components/RoleSettings';
+import { defaultDraft, isAuto, RolePills, RoleSettings, useAssignPreview, type FlowControl, type RoleDraft, type Started } from '../components/RoleSettings';
 import { saveSettings, useAppSettings, useT, type T } from '../i18n';
 import { draftInit, forNewConversations, forNextMessage, onceOnly, runChange, runPatch, withKept, type DraftInit } from '../draftInit';
 import { flowInUse, settingsOf, setupOf, withSettings, type Setup } from '../../../core/src/flowMode';
@@ -30,7 +31,7 @@ import { chatLines, deliverableRows, isLive, procAlive, resultText, verification
 import { CheckRows } from '../components/Checks';
 import { QuotaUsed } from '../components/QuotaUsed';
 import { FinalWho, ReviewResult, reviewShown } from '../components/ReviewResult';
-import { cx, duration, folderName, fullTime, modelLabel, msgTime, providerName, recentFolders, resetAt, resetWord, roleLabel, saidOwner, waitKind, waitWord, wfStatus, type WaitKind } from '../util';
+import { cx, duration, folderName, fullTime, modelLabel, msgTime, providerName, recentFolders, resetAt, resetWord, roleLabel, saidOwner, timedText, waitKind, waitWord, wfStatus, type WaitKind } from '../util';
 import { Markdown } from '../components/Markdown';
 import { CopyButton } from '../components/CopyButton';
 import { headClickToggles, isFolded, previewLine, setFolded } from '../finalFold';
@@ -50,6 +51,8 @@ for (const ev of ['pointerdown', 'keydown']) window.addEventListener(ev, (e) => 
 
 /** The conversation a workflow belongs to: what is written for it is kept by this, the same for each of its messages. */
 const threadOf = (run: WorkflowRun) => run.config.threadId ?? run.id;
+/** How it uses the project memory. A workflow at work takes another mode by a call of its own, not with its settings. */
+const memoryMode = (c: Pick<WorkflowConfig, 'memory'>) => c.memory?.mode ?? 'full';
 
 type Item = { ts: number; key: string } & ({ type: 'user'; text: string; midRun?: boolean; files?: Attachment[]; delivered?: number; replies?: Reply[]; planUpdated?: boolean } | { type: 'agent'; agent: AgentRunInfo } | { type: 'divider'; line: ChatLine });
 
@@ -338,6 +341,7 @@ export function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   const own = picked === 'answer';
   const ready = !!picked && (!own || !!text.trim()) && !sending;
   const send = (optionId: string, value: string) => {
+    if (sending) return;
     setSending(true);
     setError(undefined);
     hub.call('workflows.decide', { id: run.id, decisionId: d.id, optionId, text: value }).then(
@@ -382,11 +386,12 @@ export function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
         }}
       />
       <div className="row gap wrap">
-        <button className="btn primary" disabled={!ready} onClick={submit}>
+        {/* (On its way: off, but not disabled, which would take the focus from it; so on every card that asks.) */}
+        <button className="btn primary" disabled={!ready && !sending} aria-disabled={sending || undefined} onClick={submit}>
           {t('送出回答', 'Send the answer')}
         </button>
         {actions.map((o) => (
-          <button key={o.id} className={cx('btn', o.id === 'abort' && 'danger')} disabled={sending} onClick={() => send(o.id, text)}>
+          <button key={o.id} className={cx('btn', o.id === 'abort' && 'danger')} aria-disabled={sending || undefined} onClick={() => send(o.id, text)}>
             {o.label}
           </button>
         ))}
@@ -433,9 +438,10 @@ export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   const entering = begun?.picked;
   const num = begun?.num ?? '';
   const [opened, setOpened] = useState(false);
+  const options = d.options.map((o) => ({ ...o, label: timedText(o, o.label) }));
   // "Use … instead": one button per tool, its accounts in a menu with the quota each has left.
-  const switches = d.options.filter((o) => o.id.startsWith('switch:'));
-  const at = d.options.findIndex((o) => o.id.startsWith('switch:'));
+  const switches = options.filter((o) => o.id.startsWith('switch:'));
+  const at = options.findIndex((o) => o.id.startsWith('switch:'));
   return (
     <div className={cx('decision', d.auto && 'auto')}>
       <div className="decision-q">
@@ -444,19 +450,20 @@ export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
             <Ico i={TimerReset} size={16} />{' '}
           </>
         )}
-        {d.message}
+        {timedText(d, d.message)}
       </div>
       {d.allowText && <textarea rows={2} placeholder={t('給 agent 的意見，選填', 'A note for the agent, optional')} value={text} onChange={(e) => keep({ text: e.target.value })} />}
       <div className="row gap wrap">
-        {d.options.map((o, i) =>
+        {options.map((o, i) =>
           o.id.startsWith('switch:') ? (
             i === at && <SwitchChoices key="switch" options={switches} providers={providers} usage={usage} onChoose={choose} disabled={sending} first={at === 0 && !d.auto} />
           ) : o.input ? (
             <span key={o.id} className={cx('choice-input', entering === o.id && 'open')}>
               <button
                 className={cx('btn', i === 0 && !d.auto && 'primary', entering === o.id && 'active')}
-                disabled={sending}
+                aria-disabled={sending || undefined}
                 onClick={() => {
+                  if (sending) return;
                   setOpened(true);
                   keep({ picked: entering === o.id ? undefined : o.id, num: String(o.input!.value ?? '') });
                 }}
@@ -475,14 +482,14 @@ export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
                 >
                   <input type="number" className="choice-num" autoFocus={opened} min={o.input.min} max={o.input.max} value={num} onChange={(e) => keep({ num: e.target.value })} aria-label={o.label} />
                   {o.input.suffix && <span className="muted">{o.input.suffix}</span>}
-                  <button type="submit" className="btn primary" disabled={sending}>
+                  <button type="submit" className="btn primary" aria-disabled={sending || undefined}>
                     {t('確定', 'OK')}
                   </button>
                 </form>
               )}
             </span>
           ) : (
-            <button key={o.id} className={cx('btn', i === 0 && !d.auto && 'primary', o.id === 'abort' && 'danger')} disabled={sending} onClick={() => choose(o.id)}>
+            <button key={o.id} className={cx('btn', i === 0 && !d.auto && 'primary', o.id === 'abort' && 'danger')} aria-disabled={sending || undefined} onClick={() => choose(o.id)}>
               {o.label}
             </button>
           ),
@@ -1258,7 +1265,8 @@ export function Chat({ id }: { id?: string }) {
   const threadKey = run ? run.config.threadId ?? run.id : '';
   const earlierIds = run
     ? summaries
-        .filter((s) => (s.threadId ?? s.id) === threadKey && s.createdAt < run.createdAt && !s.replacedBy)
+        // (One that cannot be read is asked for once it can.)
+        .filter((s) => (s.threadId ?? s.id) === threadKey && s.createdAt < run.createdAt && !s.replacedBy && !s.damaged)
         .sort((a, b) => a.createdAt - b.createdAt)
         .map((s) => s.id)
     : [];
@@ -1431,6 +1439,23 @@ export function Chat({ id }: { id?: string }) {
     () => (run && runShown && origCwd && runShown.cwd === run.config.cwd ? { ...runShown, cwd: origCwd } : runShown),
     [run, runShown, origCwd],
   );
+  // What a workflow keeps as it started: while it is at work the controls show its own. What was chosen here instead waits
+  // for the next message (`shown` has it, so nothing of it is lost), and is said.
+  const own: Started | undefined = run ? { cwd: origCwd ?? run.config.cwd, isolation: run.config.isolation, securityReview: run.config.securityReview } : undefined;
+  const started = active ? own : undefined;
+  const apart = shown?.isolation === 'worktree';
+  const waits =
+    own && shown
+      ? [
+          apart !== (own.isolation === 'worktree') && (apart ? t('改用隔離模式', 'isolation on') : t('不用隔離模式', 'isolation off')),
+          shown.cwd !== own.cwd && t(`工作資料夾改成 ${folderName(shown.cwd)}`, `working folder ${folderName(shown.cwd)}`),
+          !shown.securityReview !== !own.securityReview && (shown.securityReview ? t('開啟安全檢查', 'security check on') : t('關閉安全檢查', 'security check off')),
+        ]
+          .filter(Boolean)
+          .join(t('、', ', '))
+      : '';
+  // Said where a stopped workflow is taken up again, before its agents start.
+  const asBefore = waits && t(` 這些改動從下一則訊息起才生效，接續的工作流不會套用：${waits}。`, ` These changes apply from the next message on, not to the resumed workflow: ${waits}.`);
   // Who automatic assignment would pick for the next message: a new one, or the follow-up of one that is over.
   const preview = useAssignPreview(active ? null : shown, providers);
   const changeSettings = (d: RoleDraft, own?: RoleDraft) => {
@@ -1440,6 +1465,7 @@ export function Chat({ id }: { id?: string }) {
     // (Whole-computer access for the next message shows here only: it is not kept.)
     setNext(!active && d.permission === 'full' ? { ...later, permission: 'full' } : later);
     keepUnsent(draftKey, () => ({ settings: later, picked: d, ...(own ? { own: setupOf(own) } : {}) }));
+    if (active && memoryMode(d) !== memoryMode(shown)) hub.call('workflows.setMemoryMode', { id: run.id, mode: memoryMode(d) }).catch((e) => setError((e as Error).message));
     const patch = active ? runChange(shown, d, run.config) : {};
     if (!Object.keys(patch).length) return;
     const change = { settings: Object.fromEntries(Object.keys(patch).map((k) => [k, d[k as keyof RoleDraft]])) };
@@ -1471,17 +1497,21 @@ export function Chat({ id }: { id?: string }) {
   // Takes up a stopped or interrupted workflow again, with what the page shows: settings changed here meanwhile were kept
   // for the next message, so they are handed over first.
   const resumeStopped = async () => {
-    if (!run) return;
+    if (!run || resuming.current) return;
+    resuming.current = true;
     setError(undefined);
     const now = runDraft ?? run.config;
     const patch = runChange(run.config, now, run.config);
     try {
       if (Object.keys(patch).length) await hub.call('workflows.updateConfig', { id: run.id, patch });
+      if (memoryMode(now) !== memoryMode(run.config)) await hub.call('workflows.setMemoryMode', { id: run.id, mode: memoryMode(now) });
       await hub.call('workflows.resumeInterrupted', { id: run.id });
+      setTimeout(() => (resuming.current = false), 1000);
       const later = forNextMessage(now, run.config, true);
       setNext(later);
       keepUnsent(draftKey, () => ({ settings: later }));
     } catch (e) {
+      resuming.current = false;
       setError((e as Error).message);
     }
   };
@@ -1701,7 +1731,8 @@ export function Chat({ id }: { id?: string }) {
               onClick={() => {
                 pre.decide(false);
                 const errors = pre.items.filter((c) => c.level === 'error');
-                if (!errors.length) return;
+                // (Back to writing. The question is gone, and the button with it.)
+                if (!errors.length) return void (tapped || document.querySelector<HTMLElement>('.composer textarea')?.focus());
                 setRolesOpen(pre.items);
                 setError(errors.map((c) => c.message).join('\n'));
               }}
@@ -1718,7 +1749,7 @@ export function Chat({ id }: { id?: string }) {
       <Composer
         draftKey={draftKey}
         focusOnOpen={!id}
-        draft={shown}
+        draft={{ ...shown, ...started }}
         providers={providers}
         preview={run ? undefined : preview.result}
         roleProviders={roleProviders}
@@ -1743,7 +1774,7 @@ export function Chat({ id }: { id?: string }) {
         // VS Code keeps the composer minimal: attach, permission, roles.
         compact={host?.host === 'vscode'}
         onAdvisor={(advisor) => changeSettings({ ...shown, advisor })}
-        flow={{ before, running: active ? (run.config.review ? 'review' : 'build') : undefined, onChange: changeSettings }}
+        flow={{ draft: shown, before, running: active ? (run.config.review ? 'review' : 'build') : undefined, onChange: changeSettings }}
         extra={run ? <ContextPie run={run} providers={providers} /> : undefined}
         onSafety={(v) => changeSettings({ ...shown, ...(v.permission ? { permission: v.permission } : {}), ...(v.isolation !== undefined && !active ? { isolation: v.isolation ? 'worktree' : 'none' } : {}) })}
         placeholder={
@@ -1760,6 +1791,7 @@ export function Chat({ id }: { id?: string }) {
               : t('描述要完成的任務…', 'Describe the task…')
         }
       />
+      {active && waits && <div className="muted tiny next-line" role="status">{t(`從下一則訊息起生效：${waits}。目前的工作流不受影響`, `From the next message on: ${waits}. The workflow at work is not affected`)}</div>}
       {/* Where the next message starts a workflow (one at work already has its accounts), and once it is known whom auto
           assignment would pick. */}
       {!active && !noProvider && !(auto && !preview.result) && <QuotaLine ids={quotaUsers(shown, roleProviders.map((r) => r.provider))} providers={providers} onOpen={() => setRolesOpen(true)} />}
@@ -1790,7 +1822,7 @@ export function Chat({ id }: { id?: string }) {
           <h1 className="home-title">{lost.title}</h1>
           <DamagedRecord w={lost}>
             {lost.held
-              ? t('這段對話的紀錄現在讀不出來，可能有別的程式正在使用。過一會兒再開啟這段對話，讀得出來就會回到清單。', 'The record of this chat cannot be read right now; another program may be using it. Open this chat again in a while: once it can be read, it is back in the list.')
+              ? t('這段對話的紀錄現在讀不出來，可能有別的程式正在使用。過一會兒按「再讀一次」，讀得出來就會顯示，也回到清單。', 'The record of this chat cannot be read right now; another program may be using it. Press "Read again" in a while: once it can be read, the chat is shown and back in the list.')
               : t('這段對話的紀錄讀不出來，所以看不到內容。', 'The record of this chat could not be read, so there is nothing to show.')}
           </DamagedRecord>
           <div className="row gap">
@@ -2017,6 +2049,7 @@ export function Chat({ id }: { id?: string }) {
                 !summaries.some((s) => (s.threadId ?? s.id) === threadKey && s.createdAt > run.createdAt) && (
                   <div className="note">
                     {t('這個工作流已停止。按「接續原工作流」會從停下的階段與輪次繼續，計畫、步驟進度、審查與共用上下文都保留。在下方送出新訊息會用相同設定開始下一段工作流，之後就不能再接續這一個。', 'This workflow was stopped. "Resume this workflow" continues it from the stage and round it stopped in, keeping the plan, step progress, reviews and shared context. A new message below starts the next workflow with the same setup, after which this one can no longer be resumed.')}
+                    {asBefore}
                     <div className="row gap" style={{ marginTop: 8 }}>
                       <button className="btn small" onClick={() => void resumeStopped()}>
                         {t('接續原工作流', 'Resume this workflow')}
@@ -2041,8 +2074,15 @@ export function Chat({ id }: { id?: string }) {
                       ` 中斷時有 ${(run.waits ?? []).filter((w) => w.state === 'waiting').length} 個條件在等待：${(run.waits ?? []).filter((w) => w.state === 'waiting').map((w) => w.check.slice(0, 40)).join('、')}。接續時會交給 agent 用同一個 wait_id 繼續等，原本的逾時時間不變。`,
                       ` ${(run.waits ?? []).filter((w) => w.state === 'waiting').length} condition wait(s) were open; continuing hands them to the agents to keep waiting with the same wait_id and deadline.`,
                     )}
-                  {Object.entries(run.resets ?? {}).map(([id, r]) => t(` 中斷時在等 ${providerName(providers, id)} 的額度重置（${msgTime(r.at)}），接續後還沒到就繼續等。`, ` It was waiting for ${providerName(providers, id)}'s quota to reset (${msgTime(r.at)}); if that is still to come, it waits on.`))}
+                  {Object.entries(run.resets ?? {}).map(([id, r]) =>
+                    heldBy(run)?.account === id
+                      ? t(` 中斷時在等 ${providerName(providers, id)} 的額度重置（${msgTime(r.at)}），接續後還沒到就繼續等。`, ` It was waiting for ${providerName(providers, id)}'s quota to reset (${msgTime(r.at)}); if that is still to come, it waits on.`)
+                      : run.agents[r.agentId ?? '']
+                        ? t(` 中斷時裁定者在等 ${providerName(providers, id)} 的額度重置（${msgTime(r.at)}）；接續後不等裁定，由作者繼續修改。`, ` The one who rules on a dispute was waiting for ${providerName(providers, id)}'s quota to reset (${msgTime(r.at)}); on Resume no ruling is waited for, and the author goes on fixing.`)
+                        : t(` 中斷時有子 agent 在等 ${providerName(providers, id)} 的額度重置（${msgTime(r.at)}）；接續後，派它的 agent 會馬上開始。`, ` A sub-agent was waiting for ${providerName(providers, id)}'s quota to reset (${msgTime(r.at)}); on Resume, the agent that started it begins at once.`),
+                  )}
                   {!!doneOutside && t(` 已做過的 ${doneOutside} 個對外動作不會重做。`, ` The ${doneOutside} external action(s) already done will not be repeated.`)}
+                  {!!run.interruptedFrom && asBefore}
                   {!!run.interruptedFrom && (
                     <div className="row gap" style={{ marginTop: 8 }}>
                       <button className="btn primary small" onClick={() => void resumeStopped()}>
@@ -2071,7 +2111,7 @@ export function Chat({ id }: { id?: string }) {
           </div>
           {panel && !isWide && <div className="panel-scrim" onClick={() => showPanel(false)} />}
           {panel && <WorkPanel run={run} items={work} providers={providers} onImage={setLightbox} onOpen={setDetail} onClose={() => showPanel(false)} over={!isWide} />}
-          {detail && <WorkDetailWindow detail={detail} runs={[...earlier, run]} providers={providers} onGo={showCard} onClose={() => setDetail(undefined)} />}
+          {detail && <WorkDetailWindow detail={detail} runs={[...earlier, run]} providers={providers} opener={panelBtn} onGo={showCard} onClose={() => setDetail(undefined)} />}
         </>
       )}
 
@@ -2082,8 +2122,7 @@ export function Chat({ id }: { id?: string }) {
         <RoleSettings
           draft={shown}
           providers={providers}
-          lockFolder={active}
-          lockSecurity={active}
+          started={started}
           onApplyNow={active ? applyNow : undefined}
           onDryRun={!run ? dryRun : undefined}
           runId={run?.id}
@@ -2111,7 +2150,7 @@ export function Chat({ id }: { id?: string }) {
             const from = pageNow();
             setRolesOpen(false);
             if (run) {
-              const d = forNewConversations({ ...shown, cwd: run.worktree?.origCwd ?? run.config.cwd });
+              const d = forNewConversations({ ...shown, ...started, cwd: run.worktree?.origCwd ?? run.config.cwd });
               // The user's own setup for new conversations is kept when this one brings another flow. Saved first: the
               // new page starts with the settings there are when it opens.
               if (!(await updateDraft(d, draft && flowInUse(draft) === 'custom' && flowInUse(d) !== 'custom' ? draft : undefined))) return;
@@ -2136,7 +2175,7 @@ function AgentMapButton({ run, onOpen, thread }: { run: WorkflowRun; onOpen: () 
   // Also for background processes: once ended they are listed there, next to the round that started them.
   const procs = run.processes ?? [];
   if (!thread && !run.config.subagents?.enabled && helpers.length === 0 && !procs.length) return null;
-  const running = helpers.filter((a) => a.status === 'running' || a.status === 'queued').length;
+  const running = helpers.filter((a) => agentState(t, run, a).works).length;
   const alive = procs.filter((p) => p.alive !== false && !p.endedAt).length;
   const title = [
     t('查看所有 agent 與子 agent：誰、用什麼模型、正在做什麼', 'See every agent and sub-agent: who, which model, what it is doing'),
