@@ -367,6 +367,7 @@ test('訂閱方式：Aivenue 環境裡的 ANTHROPIC_API_KEY 不會傳給 Claude 
     assert.ok(!Object.keys(env).some((k) => /^anthropic_(api_key|base_url)$/i.test(k)), 'the CLI does not see the key');
     // API mode with a key entered in Aivenue: that key goes in, nothing is taken out.
     const keyed = registry();
+    keyed.checkAuth = async () => undefined; // (it would run the claude this computer may have)
     keyed.secrets = { ...keyed.secrets, get: async () => 'sk-ant-entered-in-aivenue' };
     keyed.setAuthMode('claude', 'api');
     const api = await keyed.runAuth('claude');

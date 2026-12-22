@@ -2521,6 +2521,7 @@ test('自動指派：續接上一則訊息時正在等登入檢查，此時重�
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(first.orch.runs.get(r2.id).assignment, undefined, 'still waiting for the checks');
   // What does not depend on the providers is in the run already, so it is saved with it.
+  await until(() => r2.earlierUserWords && r2.notes);
   assert.ok(r2.earlierUserWords?.some((w) => w.text.includes('FIRSTWORDS')), JSON.stringify(r2.earlierUserWords));
   assert.ok(r2.notes?.some((n) => n.text.includes('NOTE1') && n.carried), JSON.stringify(r2.notes));
   first.orch.d.store.saveNow(first.orch.runs.get(r2.id));

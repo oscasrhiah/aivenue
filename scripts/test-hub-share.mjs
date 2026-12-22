@@ -372,10 +372,12 @@ test('關閉一個視窗：其他視窗的工作照常進行；那個視窗沒�
     const id = await vb.call('workflows.start', { config: cfg(b.cwd) });
     await until(() => fake.turns.length === 1, 'the agent to start');
     // A asked the hub for a folder dialog of its own and closes before answering it.
-    const slow = await openChannel(ep, 'win-c', { pickFolder: () => new Promise(() => {}) });
+    let open;
+    const opened = new Promise((r) => (open = r));
+    const slow = await openChannel(ep, 'win-c', { pickFolder: () => (open(), new Promise(() => {})) });
     const vc = new View(ep, 'win-c');
     const dialog = vc.call('host.pickFolder');
-    await sleep(100);
+    await opened;
     slow.close();
     await assert.rejects(dialog, /已經關閉|has closed/);
     // Window A closes (its view and its channel) while B's work runs.

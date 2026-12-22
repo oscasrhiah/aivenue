@@ -1552,7 +1552,9 @@ test('shell 輸出解碼：合法 UTF-8 照 UTF-8；不是 UTF-8 時用主控台
   assert.equal(W.decodeShellOutput(Buffer.from('plain ascii'), 950), 'plain ascii');
 });
 
-test('wait_for：Windows PowerShell 5.1 以主控台代碼頁輸出的中文，檢查結果讀得正確', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+// PowerShell 5.1 prints in the console's code page: an English Windows (437) has no Chinese characters to print.
+const noChinese = process.platform !== 'win32' ? 'Windows only' : ![950, 936, 54936, 65001].includes(W.consoleCodePage()) && `the console's code page (${W.consoleCodePage()}) has no Chinese`;
+test('wait_for：Windows PowerShell 5.1 以主控台代碼頁輸出的中文，檢查結果讀得正確', { skip: noChinese }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-cp-'));
   const rm = new W.ResourceManager(dir);
   const c = await rm.check(rm.newWait('a', { check: "Write-Output '中文測試 完成'", shell: 'powershell', contains: '中文測試 完成' }), dir);

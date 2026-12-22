@@ -3,7 +3,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { gone } from './lib/gone.mjs';
+import { gone } from './lib/wait.mjs';
 import { test } from './lib/test-shard.mjs';
 
 // scripts/run-tests.mjs and scripts/lib/test-shard.mjs: a file split across processes reports the same tests, with

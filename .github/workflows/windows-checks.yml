@@ -1,0 +1,31 @@
+# The type check and the whole test suite on Windows. Nothing is built, tagged or published here. Started by hand
+# (Actions → Windows checks → Run workflow, on any branch or tag), or called by release.yml for the commit it releases.
+name: Windows checks
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'The commit to check'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test

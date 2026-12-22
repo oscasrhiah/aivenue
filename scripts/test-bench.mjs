@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { test } from './lib/test-shard.mjs';
+import { gone } from './lib/wait.mjs';
 import { fileURLToPath } from 'node:url';
 
 // 效率基準跑法（scripts/bench/run.mjs）本身的測試：用替身 CLI／hub，不呼叫任何模型。
@@ -29,15 +30,6 @@ function runBench(args, env = {}, status = 0) {
   const started = fs.existsSync(pids) ? fs.readFileSync(pids, 'utf8').split('\n').filter(Boolean).map(Number) : [];
   return { report, started, stdout: r.stdout, out };
 }
-
-const alive = (pid) => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e.code === 'EPERM';
-  }
-};
 
 test('成功要隱藏驗收與可見測試都過：可見測試失敗時不算解題成功', () => {
   const dir = path.join(work, 'accept');
@@ -79,18 +71,18 @@ test('直接 CLI：可見測試被改壞時不算成功；模型被限流時整�
   assert.equal(report.runs[0].outcome, 'invalid');
 });
 
-test('逾時：CLI 卡住時記為「逾時」（算未解出，不排除），並結束它啟動的程序', () => {
+test('逾時：CLI 卡住時記為「逾時」（算未解出，不排除），並結束它啟動的程序', async () => {
   const { report, started } = runBench(['--configs', 'direct-cli', '--tasks', 'duration-units', '--timeout-min', '0.05'], { FAKE_MODE: 'hang' });
   assert.equal(report.runs[0].outcome, 'timeout');
   assert.ok(started.length >= 1);
-  for (const pid of started) assert.equal(alive(pid), false, `pid ${pid} still running`);
+  for (const pid of started) assert.ok(await gone(pid), `pid ${pid} still running`);
 });
 
-test('逾時：hub 不回應 RPC 時，同一個期限也會到，hub 程序被結束', () => {
+test('逾時：hub 不回應 RPC 時，同一個期限也會到，hub 程序被結束', async () => {
   const { report, started } = runBench(['--configs', 'aivenue-single', '--tasks', 'duration-units', '--timeout-min', '0.08'], { BENCH_HUB_ENTRY: path.join(bench, 'test-doubles', 'fake-hub.mjs') });
   assert.equal(report.runs[0].outcome, 'timeout');
   assert.ok(started.length >= 1);
-  for (const pid of started) assert.equal(alive(pid), false, `pid ${pid} still running`);
+  for (const pid of started) assert.ok(await gone(pid), `pid ${pid} still running`);
 });
 
 test('審查能力：審查者改了 checkout 裡任何檔案（不只 src）整次無效；沒改就比對找到的缺陷', () => {
