@@ -1786,6 +1786,119 @@ details[open] > summary .fold-chev {
   word-break: break-word;
 }
 
+/* ---- the changed lines of a file (Diff.tsx): a box that scrolls both ways, + and − staying in sight beside a long
+   line; the background is laid over an opaque one, so the text does not show through them ---- */
+.diff {
+  max-height: 60vh;
+  overflow: auto;
+  border-radius: var(--r-md);
+  background: var(--sunken);
+  font-family: var(--mono);
+  font-size: var(--fs-12);
+  line-height: var(--lh-body);
+}
+
+.diff-rows {
+  width: max-content;
+  min-width: 100%;
+  padding: var(--sp-1) 0;
+}
+
+.diff-row {
+  display: flex;
+  background: var(--sunken);
+}
+
+.diff-row.add {
+  background: linear-gradient(var(--ok-bg), var(--ok-bg)) var(--sunken);
+}
+
+.diff-row.del {
+  background: linear-gradient(var(--err-bg), var(--err-bg)) var(--sunken);
+}
+
+.diff-row.apart {
+  padding: 0 var(--sp-2);
+  color: var(--muted);
+}
+
+.diff-at {
+  position: sticky;
+  left: 0;
+  flex-shrink: 0;
+  display: flex;
+  gap: var(--sp-1);
+  padding: 0 var(--sp-1) 0 var(--sp-2);
+  background: inherit;
+  color: var(--muted);
+  user-select: none;
+}
+
+.diff-n {
+  min-width: 3ch;
+  text-align: right;
+}
+
+.diff-sign {
+  width: 1ch;
+}
+
+.diff-row.add .diff-sign,
+.diff-count .add {
+  color: var(--ok);
+}
+
+.diff-row.del .diff-sign,
+.diff-count .del {
+  color: var(--err);
+}
+
+.diff-text {
+  padding-right: var(--sp-3);
+  white-space: pre;
+  tab-size: 4;
+}
+
+.diff-count {
+  font-family: var(--mono);
+  font-size: var(--fs-12);
+  white-space: nowrap;
+}
+
+.diff-note {
+  margin: 0;
+  line-height: var(--lh-body);
+  overflow-wrap: anywhere;
+}
+
+/* The files of a comparison, each a fold with its lines under it. */
+.diff-files,
+.diff-file {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.diff-file {
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--line);
+}
+
+.diff-file > .fold-btn {
+  max-width: 100%;
+  flex-wrap: wrap;
+  gap: 2px var(--sp-2);
+  text-align: left;
+}
+
+.diff-path {
+  min-width: 0;
+  color: var(--text);
+  font-size: var(--fs-13);
+  overflow-wrap: anywhere;
+}
+
 /* ---- approvals ---- */
 .approvals {
   display: flex;

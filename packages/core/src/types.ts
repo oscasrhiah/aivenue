@@ -1173,6 +1173,24 @@ export interface OutputFile {
   mtime?: number;
 }
 
+/** A file of a comparison between two states of a folder (changes.ts). `from`: its name before, when it was renamed. */
+export interface ChangedFile {
+  path: string;
+  from?: string;
+  status: 'added' | 'modified' | 'deleted' | 'renamed';
+  /** Lines added and removed; none for a picture or another binary file. */
+  add?: number;
+  del?: number;
+}
+
+/** What is shown of one file's changes (changes.ts). */
+export interface FileChange {
+  /** The changed lines with a few around them: hunks of a unified diff, each line starting with a space, + or -. */
+  diff?: string;
+  /** Why there are no lines to show, or that not all of them are here. */
+  note?: string;
+}
+
 export type AttachmentKind = 'text' | 'image' | 'image-other' | 'pdf' | 'office' | 'legacy-office' | 'notebook' | 'archive' | 'audio' | 'video' | 'binary';
 
 export interface WorkflowPreset {

@@ -44,6 +44,8 @@ import type {
   MemoryView,
   RunMemoryView,
   ProjectMemory,
+  ChangedFile,
+  FileChange,
   SharedNote,
   GraphifyStatus,
 } from './types';
@@ -95,6 +97,7 @@ import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneL
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
 import { applyWorktree, createWorktree, gitStamp, keepWorktree, removeWorktree, safeGit } from './worktree';
+import { copyChanges, copyFileChange } from './changes';
 import * as P from './prompts';
 import { advisorPairing } from './advisorPairing';
 import { taskTitle } from './taskTitle';
@@ -2591,6 +2594,27 @@ export class Orchestrator {
     const head = buf.subarray(0, 200 * 1024);
     if (head.includes(0)) throw new Error(L('這是二進位檔，無法預覽', 'Binary file, no preview'));
     return { text: head.toString('utf8'), truncated: buf.length > head.length };
+  }
+
+  /** The run's folder for what it changed (changes.ts). */
+  private changesDir = (run: WorkflowRun) => path.join(this.d.store.dirOf(run.id), 'changes');
+
+  /** The run whose isolated copy still waits for the user's choice. */
+  private copyWaiting(id: string): WorkflowRun & { worktree: NonNullable<WorkflowRun['worktree']> } {
+    const run = this.runs.get(id);
+    if (!run?.worktree) throw new Error(L('這個工作流沒有使用隔離模式', 'This workflow does not use isolation'));
+    if (run.worktree.state !== 'active') throw new Error(L('這個隔離副本已經處理過了', 'This isolated copy was already handled'));
+    return run as WorkflowRun & { worktree: NonNullable<WorkflowRun['worktree']> };
+  }
+
+  /** What 「套用」 would bring into the project, file by file; and the changed lines of one of those files. */
+  async copyChanges(id: string): Promise<ChangedFile[]> {
+    const run = this.copyWaiting(id);
+    return copyChanges(run.worktree, this.changesDir(run));
+  }
+  async copyFileChange(id: string, file: string, from?: string): Promise<FileChange> {
+    const run = this.copyWaiting(id);
+    return copyFileChange(run.worktree, this.changesDir(run), { path: file, from });
   }
 
   /** Apply / keep / discard the result of an isolated (worktree) run. */
