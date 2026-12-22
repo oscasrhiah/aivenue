@@ -398,6 +398,30 @@ test('套用到一半 Aivenue 被強制結束：之後把專案放回原來的�
   }
 });
 
+test('套用完，換下來的檔案正被別的程式開著：成果照樣都在，留下的暫存資料夾 git 看不到，之後啟動時清掉，不會把專案換回去', async () => {
+  const p = project({ 'a.txt': 'a\n', 'b.txt': 'b\n' });
+  const wt = await copyOf(p);
+  write(wt.cwd, { 'a.txt': 'agent\n', 'b.txt': 'agent\n' });
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const real = nfs.promises.rm;
+  let held;
+  nfs.promises.rm = async (f, ...o) => {
+    if (/[\\/]\.aivenue-\w+[\\/][0-9a-f]{16}$/.test(f) && (held ??= f) === f) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' });
+    return real(f, ...o);
+  };
+  try {
+    await C.applyWorktree(wt, undefined, path.join(p.dir, 'left'));
+  } finally {
+    nfs.promises.rm = real;
+  }
+  const stages = () => fs.readdirSync(p.cwd).filter((f) => f.startsWith('.aivenue'));
+  assert.deepEqual([stages().length, fs.existsSync(held), git(p.cwd, 'status', '--porcelain').includes('.aivenue')], [1, true, false]);
+  assert.equal(await C.leftStages(wt, path.join(p.dir, 'left')), undefined);
+  const now = filesIn(p.cwd);
+  assert.deepEqual([stages(), now['a.txt'], now['b.txt']], [[], 'agent\n', 'agent\n']);
+  fs.rmSync(p.dir, { recursive: true, force: true });
+});
+
 test('放回原樣的紀錄只管專案裡面的檔案：寫著外面路徑的一概不動', async () => {
   const p = project({ 'a.txt': 'a\n' });
   const wt = await copyOf(p);

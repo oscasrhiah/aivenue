@@ -141,7 +141,7 @@ export async function applyWorktree(wt: Worktree, done?: (note: string) => void 
       await done?.(note);
       return note;
     } finally {
-      await dropStage(stage);
+      await dropStage(stage, wt.path);
     }
   });
   await removeWorktree(wt).catch(() => undefined);
@@ -274,10 +274,17 @@ async function writePlan(stage: string, plan: Plan): Promise<void> {
   }
 }
 
-/** The staging folder goes, its plan first: without one, nothing in it says any more that something is to be put back. */
-async function dropStage(stage: string): Promise<void> {
-  await fsp.rm(path.join(stage, PLAN), { force: true, maxRetries: 5, retryDelay: 100 }).catch(() => undefined);
-  await fsp.rm(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => undefined);
+/**
+ * The staging folder goes. Its plan says first that nothing is to be put back any more, and goes last: what a program has
+ * open there, or Aivenue's end leaves over, is found by it at a later start (leftStages), and git does not see it.
+ */
+async function dropStage(stage: string, copy: string): Promise<void> {
+  const rm = (p: string) => fsp.rm(p, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).then(() => true, () => false);
+  // (No room for that on the disk: without a plan nothing is put back either.)
+  await writePlan(stage, { copy, steps: [], dirs: [] }).catch(() => rm(path.join(stage, PLAN)));
+  let all = true;
+  for (const f of await fsp.readdir(stage).catch(() => [])) if (f !== PLAN && f !== '.gitignore') all = (await rm(path.join(stage, f))) && all;
+  if (all) await rm(stage);
 }
 
 /** Puts it all into the project, or puts back what it had done. What stands there is kept in `stage` until the end. */
@@ -374,7 +381,7 @@ export async function leftStages(wt: Pick<Worktree, 'repo' | 'path'>, left?: str
     const names = plan.steps.flatMap((s) => [s.ready, s.aside]).filter((n) => n !== undefined);
     if (![...plan.steps.map((s) => s.path), ...plan.dirs].every(isWithin) || !names.every((n) => /^[0-9a-f]{16}$/.test(n))) continue;
     if (left && plan.steps.length) not = [...(not ?? []), ...(await putBack(wt.repo, stage, plan, left))];
-    await dropStage(stage);
+    await dropStage(stage, wt.path);
   }
   return not;
 }
