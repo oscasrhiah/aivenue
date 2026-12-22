@@ -32,7 +32,7 @@ function Content({ path, data }: { path: string; data: FileText }) {
  * One file in a window of its own: which lines the message's workflow changed (first, when that is known), its content,
  * to take the change back, to open it, to find it in its folder.
  */
-export function FileWindow({ run, path, abs, onClose }: { run: WorkflowRun; path: string; abs: string; onClose: () => void }) {
+export function FileWindow({ run, path, abs, onClose, returnFocus }: { run: WorkflowRun; path: string; abs: string; onClose: () => void; returnFocus?: () => HTMLElement | null }) {
   const t = useT();
   const [change, setChange] = useState<FileChange>();
   const [data, setData] = useState<FileText>();
@@ -63,6 +63,7 @@ export function FileWindow({ run, path, abs, onClose }: { run: WorkflowRun; path
       size="xl"
       back="detail-back"
       onClose={onClose}
+      returnFocus={returnFocus}
       foot={
         <>
           {row?.restore === 'can' && canRestore(run) && (

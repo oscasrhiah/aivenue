@@ -2071,7 +2071,7 @@ export function Chat({ id }: { id?: string }) {
           </div>
           {panel && !isWide && <div className="panel-scrim" onClick={() => showPanel(false)} />}
           {panel && <WorkPanel run={run} items={work} providers={providers} onImage={setLightbox} onOpen={setDetail} onClose={() => showPanel(false)} over={!isWide} />}
-          {detail && <WorkDetailWindow detail={detail} runs={[...earlier, run]} providers={providers} onGo={showCard} onClose={() => setDetail(undefined)} />}
+          {detail && <WorkDetailWindow detail={detail} runs={[...earlier, run]} providers={providers} opener={panelBtn} onGo={showCard} onClose={() => setDetail(undefined)} />}
         </>
       )}
 

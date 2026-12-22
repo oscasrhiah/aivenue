@@ -15,9 +15,9 @@ import { Transcript } from './Transcript';
  * A small window over the conversation: Esc or a click outside closes it (only this one, not a window it was opened
  * from, such as the agent map), and the focus goes back to what opened it. `foot`: its buttons, under what scrolls.
  */
-export function Window({ title, onClose, children, foot }: { title: ReactNode; onClose: () => void; children: ReactNode; foot?: ReactNode }) {
+export function Window({ title, onClose, children, foot, returnFocus }: { title: ReactNode; onClose: () => void; children: ReactNode; foot?: ReactNode; returnFocus?: () => HTMLElement | null }) {
   return (
-    <Dialog title={title} onClose={onClose} className="detail-window" back="detail-back" foot={foot}>
+    <Dialog title={title} onClose={onClose} className="detail-window" back="detail-back" foot={foot} returnFocus={returnFocus}>
       {children}
     </Dialog>
   );
@@ -86,7 +86,7 @@ function StopButton({ onStop, busy }: { onStop: () => void; busy?: boolean }) {
 }
 
 /** A working agent: what it is doing now and its latest steps, and stopping it. `onGo`: show its card in the conversation. */
-export function AgentWindow({ run, agentId, providers, onClose, onGo }: { run: WorkflowRun; agentId: string; providers: ProviderInfo[]; onClose: () => void; onGo: (a: AgentRunInfo) => void }) {
+export function AgentWindow({ run, agentId, providers, onClose, onGo, returnFocus }: { run: WorkflowRun; agentId: string; providers: ProviderInfo[]; onClose: () => void; onGo: (a: AgentRunInfo) => void; returnFocus?: () => HTMLElement | null }) {
   const t = useT();
   const a = run.agents[agentId];
   const events = useAgentEvents(a?.workflowId ?? run.id, agentId);
@@ -109,6 +109,7 @@ export function AgentWindow({ run, agentId, providers, onClose, onGo }: { run: W
   return (
     <Window
       onClose={onClose}
+      returnFocus={returnFocus}
       title={
         <>
           <span className="mark" style={{ background: providerColor(a.provider) }} /> {providerName(providers, a.provider)} · {a.role === 'subagent' ? subTitle(a) : agentRole(t, a)}

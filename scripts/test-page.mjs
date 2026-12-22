@@ -1716,6 +1716,63 @@ test('只能看的工作流設定也分層：同樣收成一行並寫出值，�
   }
 });
 
+test('從工作面板開的視窗關掉時，那一列已經不在（檔案還原了、agent 停下了），焦點到接替它位置的那一列；都沒有了就到面板的按鈕，面板也收起來了就到開啟它的按鈕', onPage, async () => {
+  const agent = { id: 'main', workflowId: 'a', role: 'executor', provider: 'codex', stage: 'implement', round: 1, depth: 0, status: 'running', task: '', startedAt: NOW, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] } };
+  const run = (o) => chat('a', 'a', { run: { changes: {}, outputs: ['a.js', 'b.js', 'c.js'].map((x) => file(x, 'modified')), ...o } });
+  const at = "(document.activeElement.querySelector('.wp-name')?.textContent ?? document.activeElement.getAttribute('aria-label') ?? document.activeElement.tagName)";
+  const rows = "[...document.querySelectorAll('.wp-row .wp-name')].map((e) => e.textContent).join()";
+  /** Opens the row's window by keyboard. */
+  const opened = async (p, name) => {
+    await p.until(`${rows}.split(',').includes('${name}')`);
+    await p.at(`[...document.querySelectorAll('.wp-row')].find((e) => e.querySelector('.wp-name').textContent === '${name}').focus()`);
+    await p.press('Enter');
+    await p.until("!!document.activeElement.closest('.dialog')");
+  };
+  /** These files are restored, the others are as the message left them. */
+  const taken = (p, ...names) => p.at(`window.show('a', { outputs: window.hub.runs[0].outputs.map((o) => ({ ...o, restore: ${JSON.stringify(names)}.includes(o.path) ? 'done' : 'can' })) })`);
+  const closed = async (p) => {
+    await p.press('Escape');
+    await p.until("!document.querySelector('.dialog')");
+    return p.at(at);
+  };
+  let p = await open({ runs: [run()], files: {} }, { hash: '#/run/a', width: 1440 });
+  await opened(p, 'b.js');
+  await taken(p, 'b.js');
+  await p.until(`${rows} === 'a.js,c.js'`);
+  assert.equal(await closed(p), 'c.js', 'the next one');
+  await opened(p, 'c.js');
+  await taken(p, 'b.js', 'c.js');
+  await p.until(`${rows} === 'a.js'`);
+  assert.equal(await closed(p), 'a.js', 'the one before the last');
+  await opened(p, 'a.js');
+  await taken(p, 'a.js', 'b.js', 'c.js');
+  // (Nothing left to show, and the user never chose to have the panel open: it goes by itself.)
+  await p.until("!document.querySelector('.work-panel')");
+  assert.equal(await closed(p), '工作面板');
+  // Undone while the window was open: back to its own row.
+  await taken(p);
+  await opened(p, 'b.js');
+  await taken(p, 'b.js');
+  await p.until(`${rows} === 'a.js,c.js'`);
+  await taken(p);
+  await p.until(`${rows} === 'a.js,b.js,c.js'`);
+  assert.equal(await closed(p), 'b.js');
+  // Over the chat in a narrow window it stays open: the focus stays in it.
+  await p.width(900);
+  await p.click('[aria-label="工作面板"]');
+  await opened(p, 'a.js');
+  await taken(p, 'a.js', 'b.js', 'c.js');
+  await p.until(`${rows} === ''`);
+  assert.equal(await closed(p), '收起工作面板');
+
+  // An agent's window, and the agent stops meanwhile.
+  p = await open({ runs: [run({ ...LIVE, agents: { main: agent } })], files: {}, providers: PROVIDERS }, { hash: '#/run/a', width: 1440 });
+  await opened(p, '實作');
+  await p.at(`window.show('a', { agents: { main: ${JSON.stringify({ ...agent, status: 'cancelled', endedAt: NOW })} } })`);
+  await p.until(`${rows} === 'a.js,b.js,c.js'`);
+  assert.equal(await closed(p), 'c.js');
+});
+
 test('窄視窗的對話清單蓋住頁面時，Tab 只在清單裡繞；Esc 一次關一層：篩選的字、選單、重新命名、刪除確認，最後才是清單；工作面板也一樣', onPage, async () => {
   const runs = Array.from({ length: 9 }, (_, i) => chat(`c${i}`, `對話 ${i}`));
   const p = await open({ runs }, { width: 900, hash: '#/run/c0' });
