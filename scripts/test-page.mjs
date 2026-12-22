@@ -971,6 +971,42 @@ const working = (o) => {
 };
 const patches = asked('workflows.updateConfig', 'c.patch');
 
+test('「用這組設定開新對話」打開的新對話就是這組設定，存檔慢也一樣；存檔途中去看別的對話就留在那裡；沒存成時留在原處並寫出原因', onPage, async () => {
+  const draft = { cwd: '/work/old', plan: { ...stage, enabled: false }, implement: stage, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' }, permission: 'auto' };
+  const mine = chat('a', 'a', { cwd: '/work/mine' });
+  Object.assign(mine.config, { permission: 'ask', implement: { ...stage, author: { provider: 'claude' } }, assignment: { mode: 'manual' } });
+  const p = await open({ runs: [mine, chat('b', 'b')], providers: PROVIDERS, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', draft } }, { hash: '#/run/a' });
+  const shown = "['.wf-folder', '.perm-label', '.wf-btn'].map((s) => document.querySelector('.composer ' + s).innerText.trim()).join('|')";
+  const go = async (id) => {
+    await p.at(`location.hash = '#/run/${id}'`);
+    await p.until(`document.querySelector('.title-text')?.textContent === '${id}'`);
+  };
+  const reuse = async () => {
+    await p.click('.composer .wf-folder');
+    await p.until("!!document.querySelector('.wf-modal')");
+    await p.at("[...document.querySelectorAll('.wf-modal button')].find((b) => b.textContent === '用這組設定開新對話').click()");
+  };
+  await p.at("window.hold = ['settings.set']");
+  await reuse();
+  await new Promise((r) => setTimeout(r, 150));
+  await p.at('window.hold = []; window.go()');
+  await p.until(`location.hash === '#/new' && !!${BOX} && !document.querySelector('.topbar')`);
+  assert.equal(await p.at(shown), 'mine|手動核准|直接實作 · Claude Code');
+  await go('a');
+  await p.at("window.hold = ['settings.set']");
+  await reuse();
+  await p.until("window.calls.filter((c) => c.method === 'settings.set').length === 2");
+  await go('b');
+  await p.at('window.hold = []; window.go()');
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(await p.at('location.hash'), '#/run/b');
+  await go('a');
+  await p.at("window.refuse = '磁碟滿了'");
+  await reuse();
+  assert.equal(await p.until(NOTE), '磁碟滿了');
+  assert.equal(await p.at('location.hash'), '#/run/a');
+});
+
 test('執行中改設定只送出這次改的那一項：自動換手把實作者換到別的帳號後，改權限或輪數不會把它換回來，設定視窗也照工作流現在的樣子顯示；連著改的，畫面不會跳回前一個', onPage, async () => {
   const p = await open({ runs: [working()], providers: PROVIDERS }, { hash: '#/run/a' });
   await choose(p, '.perm-btn', '手動核准');
@@ -1119,11 +1155,7 @@ test('送出前的提醒還開著時改了文字、檔案或設定，就當作�
   const draft = { cwd: '/work/app', plan: { ...stage, enabled: false }, implement: stage, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' } };
   const checks = [{ level: 'warn', area: 'path', ask: true, message: '另一段對話也在這個資料夾' }];
   const SENT = "(({ params: { config: c } }) => [c.userText, c.permission ?? 'auto', c.isolation ?? 'none', c.attachments.map((a) => a.name).join()])(window.calls.filter((c) => c.method === 'workflows.start').at(-1))";
-  const manual = async (p) => {
-    await p.click('.perm-btn');
-    await p.until("!!document.querySelector('.perm-menu')");
-    await p.at("[...document.querySelectorAll('.perm-menu .perm-item')].find((b) => b.textContent.startsWith('手動核准')).click()");
-  };
+  const manual = (p) => choose(p, '.perm-btn', '手動核准');
   const isolated = async (p) => {
     await p.click('.perm-btn');
     await p.click('.perm-iso');

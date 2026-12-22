@@ -1376,14 +1376,18 @@ export function Chat({ id }: { id?: string }) {
   const ownNew = useRef<Setup | undefined>(undefined);
   const ownKept = useUnsent(draftKey, (u) => u.own);
   const before = (run ? ownKept : ownNew.current) ?? settings.flowBefore;
-  const updateDraft = (d: RoleDraft, own?: RoleDraft) => {
+  /** Whether it was saved. */
+  const updateDraft = (d: RoleDraft, own?: RoleDraft): Promise<boolean> => {
     setError(undefined);
     setDraft(d);
     if (own) ownNew.current = forNewConversations(setupOf(own));
     keepUnsent(NEW_CHAT, () => ({ settings: onceOnly(d), picked: d }));
     // What is for one conversation only (whole-computer access, the security check, an independent review) is not kept
     // for new ones.
-    saveSettings({ draft: forNewConversations(d, settings.draft ?? ownNew.current), ...(own ? { flowBefore: ownNew.current } : {}) }).catch((e) => setError((e as Error).message));
+    return saveSettings({ draft: forNewConversations(d, settings.draft ?? ownNew.current), ...(own ? { flowBefore: ownNew.current } : {}) }).then(
+      () => true,
+      (e) => (setError((e as Error).message), false),
+    );
   };
 
   const active = !!run && (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human');
@@ -1409,7 +1413,7 @@ export function Chat({ id }: { id?: string }) {
   // Who automatic assignment would pick for the next message: a new one, or the follow-up of one that is over.
   const preview = useAssignPreview(active ? null : shown, providers);
   const changeSettings = (d: RoleDraft, own?: RoleDraft) => {
-    if (!run || !shown) return updateDraft(d, own);
+    if (!run || !shown) return void updateDraft(d, own);
     setError(undefined);
     const later = forNextMessage(d, run.config, active);
     // (Whole-computer access for the next message shows here only: it is not kept.)
@@ -2052,14 +2056,16 @@ export function Chat({ id }: { id?: string }) {
             setRolesOpen(false);
             setError(undefined);
           }}
-          onReuse={() => {
+          onReuse={async () => {
+            const from = pageNow();
+            setRolesOpen(false);
             if (run) {
               const d = forNewConversations({ ...shown, cwd: run.worktree?.origCwd ?? run.config.cwd });
-              // The user's own setup for new conversations is kept when this one brings another flow.
-              updateDraft(d, draft && flowInUse(draft) === 'custom' && flowInUse(d) !== 'custom' ? draft : undefined);
+              // The user's own setup for new conversations is kept when this one brings another flow. Saved first: the
+              // new page starts with the settings there are when it opens.
+              if (!(await updateDraft(d, draft && flowInUse(draft) === 'custom' && flowInUse(d) !== 'custom' ? draft : undefined))) return;
             }
-            setRolesOpen(false);
-            navigate('new');
+            if (pageNow() === from) navigate('new');
           }}
         />
       )}
