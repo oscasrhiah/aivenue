@@ -386,8 +386,8 @@ export function capture(command: string, args: string[], opts: { cwd?: string; t
 }
 
 function quoteWin(arg: string): string {
-  // (A backslash before the closing quote would make it part of the argument.)
-  return !arg || /[\s"&|<>^()]/.test(arg) ? `"${arg.replace(/"/g, '""').replace(/\\+$/, '$&$&')}"` : arg;
+  // cmd.exe also ends a program's path at a comma, a semicolon or an equals sign. (A backslash before the closing quote would make it part of the argument.)
+  return !arg || /[\s"&|<>^(),;=]/.test(arg) ? `"${arg.replace(/"/g, '""').replace(/\\+$/, '$&$&')}"` : arg;
 }
 
 function quotePosix(arg: string): string {

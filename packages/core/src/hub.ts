@@ -725,7 +725,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
   });
 
   const wss = new WebSocketServer({ noServer: true });
-  const ops = new OpLog(path.join(dataDir, `hub-ops-${side}.json`));
+  const ops = new OpLog(path.join(dataDir, `hub-ops-${side}.json`), (op) => store.unsavedOp(op));
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     if (url.pathname !== '/ws' || !tokenOk(url.searchParams.get('token'), token)) {
@@ -762,7 +762,8 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
       if (!fn) return reply({ id: req.id, error: `unknown method: ${req.method}` });
       try {
         // Runs as the window whose webview called (its folder dialog, its project); a change runs once per `op`. A change
-        // is on disk before it is answered or kept as done: a hub that stops right after loses nothing it confirmed.
+        // is on disk before it is answered or kept as done: a hub that stops right after loses nothing it confirmed. (One
+        // that cannot be saved took effect all the same, and is answered so; its conversation says that it is not saved.)
         // The operation's id and answer are written into the runs it changed, with the change (store.ts): a hub that
         // stops before its operation log is saved still answers a resend from them instead of running it again.
         const change = !READ_ONLY.has(req.method);
@@ -777,7 +778,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
             if (op) store.endOp(op, { error: (e as Error).message });
             throw e;
           } finally {
-            if (change) store.flush(op);
+            if (change) store.flush();
           }
         };
         // A kept answer that stands for a workflow is answered with that workflow as it is now.

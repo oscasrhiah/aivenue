@@ -2478,6 +2478,56 @@ test('按了「停止」、agent 還沒停好就關閉 Aivenue：重新開啟後
   await orch.executions.get(left.id);
 });
 
+test('工作流剛完成或剛停好、還在留存它改了哪些檔案時就關閉 Aivenue（或 Aivenue 當掉）：重新開啟後照樣有結束時間，不會一直算到現在；停止時還沒回答的問題，不會一直列成等你回答', async () => {
+  for (const [state, how] of [['completed', 'closed'], ['completed', 'killed'], ['cancelled', 'closed']]) {
+    const s = setup();
+    let kept;
+    s.orch.recordEnd = () => new Promise((r) => (kept = r));
+    fakeAgents(s.orch, state === 'cancelled' ? { executor: [async (o, secret) => void (await o.callTool(secret, 'ask_user', { question: 'which one?' }))] } : {});
+    const { id } = s.orch.start(config(s.cwd, noPlan));
+    if (state === 'cancelled') {
+      await until(() => s.orch.runs.get(id).pending);
+      s.orch.cancel(id);
+    }
+    await until(() => kept);
+    const file = path.join(s.orch.d.store.dirOf(id), 'run.json');
+    if (how === 'closed') s.orch.suspendAll();
+    else {
+      await until(() => fs.existsSync(file) && JSON.parse(fs.readFileSync(file, 'utf8')).status === state);
+      s.orch.d.store.frozen = true;
+    }
+    const { orch } = setup({ dir: s.dir });
+    const run = orch.runs.get(id);
+    kept();
+    await s.orch.executions.get(id);
+    assert.deepEqual([run.status, orch.summaries()[0].waiting], [state, undefined], how);
+    assert.ok(run.endedAt >= run.createdAt && run.endedAt <= Date.now(), `${state}, ${how}: ended at ${run.endedAt}`);
+  }
+});
+
+test('工作流剛完成、還在留存它改了哪些檔案時就關閉 Aivenue：等它留好才結束，重新開啟後看得到改了哪幾行，也能還原', async () => {
+  const s = setup();
+  gitProject(s.cwd);
+  const { recordEnd } = s.orch;
+  let keeps;
+  // (It takes a moment, as in a large project.)
+  s.orch.recordEnd = async function (...args) {
+    keeps = true;
+    await new Promise((r) => setTimeout(r, 100));
+    return recordEnd.apply(this, args);
+  };
+  fakeAgents(s.orch, { executor: [writesOne] });
+  const { id } = s.orch.start(config(s.cwd, noPlan));
+  await until(() => keeps);
+  s.orch.suspendAll();
+  await s.orch.stopsDone();
+  const { orch } = setup({ dir: s.dir });
+  const run = orch.runs.get(id);
+  assert.deepEqual([run.status, run.outputs.map((o) => [o.path, o.restore])], ['completed', [['one.txt', 'can']]]);
+  assert.match((await orch.fileChange(id, 'one.txt')).diff ?? '', /^\+1/m);
+  assert.equal((await orch.restorePlan(id)).files, 1);
+});
+
 test('隔幾天重開：三天前中斷的工作流不會自己接續，兩小時前中斷的會；中斷時間是真的中斷的時候，不是重新開啟的時候', async () => {
   // A crash: the last save is all there is.
   const old = await working();
@@ -6757,7 +6807,7 @@ test('工作到一半硬碟滿了：Aivenue 不會跟著結束，對話裡說一
   }
 });
 
-test('存不進去的對話：你的操作第一次會收到原因；刪掉它之後不會又被寫回來；試跑說得出存不進去', async () => {
+test('存不進去的對話：不擋住同時等著存的另一段，也不算你的操作失敗；刪掉它之後不會又被寫回來；試跑說得出存不進去', async () => {
   const { orch, cwd } = setup();
   const { store } = orch.d;
   store.retryMs = 60;
@@ -6766,11 +6816,12 @@ test('存不進去的對話：你的操作第一次會收到原因；刪掉它�
   store.flush();
   let d = fullDisk(a.id);
   try {
-    // Two are waiting: the one that can be saved is, and the reason of the other goes to who asked.
+    // Two are waiting: the one that can be saved is, and what was done to the other stands.
     const { updatedAt } = a;
     orch.rename(a.id, 'first');
     orch.rename(b.id, 'second');
-    assert.throws(() => store.flush(), /ENOSPC/);
+    store.flush();
+    assert.equal(a.config.title, 'first');
     assert.equal(JSON.parse(fs.readFileSync(path.join(store.dirOf(b.id), 'run.json'), 'utf8')).config.title, 'second');
     // Said in the conversation, which does not become a recent one by it.
     assert.deepEqual([a.log.filter((l) => NOT_SAVED.test(l.text)).length, a.updatedAt], [1, updatedAt]);
@@ -7830,6 +7881,36 @@ test('你先拒絕、agent 再問一次時又允許的對外動作：做完就�
   // Another conversation is not touched, whatever is done in this one.
   const other = await finished(orch, orch.start(withSubs(cwd)).id);
   assert.deepEqual([other.deniedActions.length, first.deniedActions.length], [1, 1]);
+});
+
+test('你拒絕的發布版本或 PR：之後允許了同一個 repository 的另一個，它照樣列著，還能改成允許；內容相同的那一個才算做了', async () => {
+  for (const [kind, denied, other] of [['release', 'gh release create v2.0.0', 'gh release create v1.9.1'], ['pull_request', 'close PR #12', 'create PR "Fix the login"']]) {
+    const { orch, cwd } = setup();
+    let first;
+    /** One message that asks for these, one after another, each with your answer: its id, and what the first message then lists. */
+    const message = async (...list) => {
+      fakeAgents(orch, {
+        executor: [
+          async (o, secret) => {
+            const run = [...o.runs.values()].at(-1);
+            for (const [details, answer] of list) {
+              const said = o.callTool(secret, 'confirm_external_action', { kind, target: 'owner/repo', details });
+              o.approve(run.id, (await until(() => run.approvals?.[0])).id, answer);
+              await said;
+            }
+            await o.callTool(secret, 'submit_work', { summary: 'done' });
+          },
+        ],
+      });
+      const r = await finished(orch, orch.start(withSubs(cwd, first && { continueFrom: [...orch.runs.keys()].at(-1), goal: 'next' })).id);
+      first ??= r;
+      return [r.id, first.deniedActions.map((d) => [d.details, d.continuedIn])];
+    };
+    assert.deepEqual((await message([denied, 'deny'], [other, 'allow']))[1], [[denied, undefined]], `${kind}, in the same message`);
+    assert.deepEqual((await message([`${other}, with notes`, 'allow']))[1], [[denied, undefined]], `${kind}, in a later one`);
+    const [id, listed] = await message([denied, 'allow']);
+    assert.deepEqual(listed, [[denied, id]], `${kind}, the very same`);
+  }
 });
 
 test('停止時還沒回覆或太晚才允許的對外動作也列出；接續後回到卡片與「允許一次」，agent 再要求就接上，不再留在清單', async () => {

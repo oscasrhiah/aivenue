@@ -2464,9 +2464,11 @@ export class Orchestrator {
   /** Those of conversations deleted since: a CLI that served one is closed only later. */
   private keptRunning: number[] = [];
 
-  /** Every stop in progress is over (Aivenue is closing). */
+  /** Every stop in progress is over, and a workflow that had just ended has kept what it changed, in five seconds at most (Aivenue is closing). */
   async stopsDone(): Promise<void> {
     await Promise.allSettled([...this.stops.values()]);
+    const ending = [...this.executions].filter(([id]) => !this.runs.get(id)?.stoppedAt).map(([, done]) => done);
+    await within<unknown>(5000, Promise.allSettled(ending), () => undefined);
     await allEnded();
   }
 
@@ -2840,14 +2842,16 @@ export class Orchestrator {
   /**
    * An external action was allowed and is recorded as done. The same one, denied or not answered before, leaves the list of
    * those that were not done: "allow and continue" there would do it a second time. In an earlier message of the
-   * conversation its entry leads to this one instead.
+   * conversation its entry leads to this one instead. A release or a PR has only its repository as the target: described
+   * in other words it may be another one, and what was not done stays listed.
    */
   private settleDenied(run: WorkflowRun, x: { kind: string; target: string; details: string }) {
     const same = sameAsk('external_action', externalInput(x));
+    const inWords = x.kind === 'release' || x.kind === 'pull_request';
     const thread = (r: WorkflowRun) => r.config.threadId ?? r.id;
     for (const r of this.runs.values()) {
       if (thread(r) !== thread(run)) continue;
-      const list = (r.deniedActions ?? []).filter((d) => !d.continuedIn && sameAsk('external_action', externalInput({ ...d, kind: normalizeKind(d.kind) })) === same);
+      const list = (r.deniedActions ?? []).filter((d) => !d.continuedIn && (!inWords || d.details === x.details) && sameAsk('external_action', externalInput({ ...d, kind: normalizeKind(d.kind) })) === same);
       if (!list.length) continue;
       if (r === run) r.deniedActions = r.deniedActions!.filter((d) => !list.includes(d));
       else for (const d of list) d.continuedIn = run.id;
@@ -3915,6 +3919,10 @@ export class Orchestrator {
         }
       }
     } finally {
+      // Saved together with its state: Aivenue may be closed before the rest here is done, and it would then never have
+      // ended, or go on waiting for the user's answer.
+      run.pending = undefined;
+      run.endedAt = now();
       await this.memoryEnd(run);
       this.endRunResources(run);
       // The idle countdown of the CLIs it kept starts now.
@@ -3933,7 +3941,8 @@ export class Orchestrator {
       run.endedAt = now();
       this.aborts.delete(run.id);
       this.touch(run);
-      this.saveNow(run);
+      // (Also while Aivenue closes, unless that stopped it: it goes on after the next start.)
+      this.saveNow(run, this.closing && !run.stoppedAt);
       this.quotaAtEnd(run);
       // Only a stopped one can go on from here (the list is up to 5 MB in a folder of many files).
       if (run.status !== 'cancelled') fs.rm(this.startList(run), { force: true }, () => undefined);
