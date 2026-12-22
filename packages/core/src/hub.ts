@@ -204,6 +204,12 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
   const githubMcpOn = () => capabilities.get().mcpServers.some((s) => s.id === GITHUB_MCP_ID && s.enabled);
   // The VS Code extension's chats are its own; the app (and its browser preview) keeps its own.
   const store = new RunStore(dataDir, side);
+  try {
+    // Read once at the start, like the other files: the settings page then names a damaged one from the beginning.
+    store.loadPresets();
+  } catch {
+    // cannot be read right now: read when it is asked for
+  }
   const attachments = new AttachmentStore(dataDir, side);
   // Built-in extensions (Ponytail, Agent Skills, Graphify, OmniRoute): off until the user turns them on.
   const extensions = new ExtensionService({ dataDir, bundledDir: opts.bundledDir ?? path.join(path.dirname(opts.bridgePath), 'bundled'), capabilities, registry, secrets, onChange: (data) => push({ topic: 'extensions', data }), onPackChange: (data) => push({ topic: 'packSkills', data }), openExternal: (url) => opts.hooks.openExternal?.(url) });

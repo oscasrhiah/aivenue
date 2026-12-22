@@ -511,6 +511,8 @@ test('App 與 VS Code 分流：App 的 hub 列不出、也讀不到 VS Code 對�
 test('App 與 VS Code 同時開著：在 App 改的能力，幾秒內出現在 VS Code 的畫面，不用重新啟動；讀不出來的設定檔列在 host.info，兩邊都看得到', async () => {
   const dir = tmp('follow');
   fs.writeFileSync(path.join(dir, 'capabilities.json'), '{"mcpServers":[{"id":"lost');
+  // Nothing has asked for the presets yet when the settings page is the first one opened.
+  fs.writeFileSync(path.join(dir, 'presets.json'), '[{"id":"p1","name":"mi');
   const { hub, ep } = await sharedHub(dir);
   const app = await startHub({ uiDir, bridgePath: 'x', dataDir: dir, hooks: { host: 'desktop' } });
   try {
@@ -518,8 +520,9 @@ test('App 與 VS Code 同時開著：在 App 改的能力，幾秒內出現在 V
     const va = new View(ep, a.id);
     const vapp = new View({ port: app.port, token: app.token }, 'app');
     const [mine, theirs] = [await va.call('host.info'), await vapp.call('host.info')];
-    assert.equal(mine.brokenFiles.length, 1, 'kept once, though both hubs met it');
+    assert.equal(mine.brokenFiles.length, 2, 'each kept once, though both hubs met it');
     assert.match(mine.brokenFiles[0], /^capabilities\.json\.broken-\d{8}-\d{6}-\d{3}$/);
+    assert.match(mine.brokenFiles[1], /^presets\.json\.broken-/);
     assert.deepEqual(theirs.brokenFiles, mine.brokenFiles);
     // VS Code's page has its list; then the app gets another server and an extension's setting.
     assert.deepEqual((await va.call('capabilities.get')).config.mcpServers, []);
