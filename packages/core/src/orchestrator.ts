@@ -856,7 +856,8 @@ export class Orchestrator {
     run.stoppedAt = undefined;
     run.stopAsked = undefined;
     if (stopped) this.reopenApprovals(run);
-    // What a sub-agent waited for counts until then only: the agent that started it goes on now.
+    // What a sub-agent waited for counts until then only: the agent that started it goes on now. (Nor is a ruling waited for.)
+    if (!held) for (const r of Object.values(run.resets ?? {})) delete r.agentId;
     if (!held && !Object.values(run.resets ?? {}).some((r) => r.at > now())) run.resets = undefined;
     run.status = 'running';
     run.endedAt = undefined;
@@ -879,6 +880,9 @@ export class Orchestrator {
       'info',
       true,
     );
+    // The review goes back to its author from here (resumePoint), without the ruling that was being made or waited for.
+    const last = Object.values(run.agents).filter((a) => a.stage && !a.parentId).at(-1);
+    if (last?.role === 'adjudicator' && !run.rulings?.some((x) => x.by === last.id)) this.log(run, L('審查者與作者的爭議還沒有裁定就停下了：不等裁定，維持審查者的意見，由作者繼續修改', "The dispute between the reviewer and the author was not ruled on before this stopped: no ruling is waited for, the reviewer's view stands and the author goes on fixing"), 'warn', true);
     run.interruptedFrom = undefined;
     run.fromCopy = undefined;
     this.touch(run);
@@ -1957,8 +1961,8 @@ export class Orchestrator {
    * the settings can do what it offers. Only then is the round that was cut off taken up: Aivenue may close again meanwhile.
    */
   private async heldUntilReset(run: WorkflowRun, { account, at, info }: { account: string; at: number; info: AgentRunInfo }): Promise<ResumeFrom> {
-    // (Not one held for its sub-agent's account; nobody gives an account to rule on a dispute.)
-    const own = info.provider === account && info.role !== 'adjudicator';
+    // (Not one held for its sub-agent's account.)
+    const own = info.provider === account;
     const abort = { id: 'abort', label: L('停止工作流', 'Stop the workflow') };
     let dec: Chosen;
     if (info.failure?.kind === 'quota') {

@@ -23,10 +23,14 @@ export const resetsAt = (run: Pick<WorkflowRun, 'status' | 'pending' | 'agents'>
 
 /**
  * The account whose reset holds up a whole workflow, as it is saved with it: a main agent waits for that, and nothing else
- * of the workflow starts before then. Undefined where only a sub-agent waits: the agent that started it works.
+ * of the workflow starts before then. Undefined where only a sub-agent waits: the agent that started it works. Nor is a
+ * ruling on a dispute waited for once Aivenue was started again: the work goes on from the review.
  */
 export function heldBy(run: Pick<WorkflowRun, 'resets' | 'agents'>): { account: string; at: number; info: AgentRunInfo } | undefined {
-  for (const [account, { at, agentId }] of Object.entries(run.resets ?? {})) if (agentId && run.agents[agentId]) return { account, at, info: run.agents[agentId] };
+  for (const [account, { at, agentId }] of Object.entries(run.resets ?? {})) {
+    const info = run.agents[agentId ?? ''];
+    if (info && info.role !== 'adjudicator') return { account, at, info };
+  }
   return undefined;
 }
 

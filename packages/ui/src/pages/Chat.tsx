@@ -2045,7 +2045,9 @@ export function Chat({ id }: { id?: string }) {
                   {Object.entries(run.resets ?? {}).map(([id, r]) =>
                     heldBy(run)?.account === id
                       ? t(` 中斷時在等 ${providerName(providers, id)} 的額度重置（${msgTime(r.at)}），接續後還沒到就繼續等。`, ` It was waiting for ${providerName(providers, id)}'s quota to reset (${msgTime(r.at)}); if that is still to come, it waits on.`)
-                      : t(` 中斷時有子 agent 在等 ${providerName(providers, id)} 的額度重置（${msgTime(r.at)}）；接續後，派它的 agent 會馬上開始。`, ` A sub-agent was waiting for ${providerName(providers, id)}'s quota to reset (${msgTime(r.at)}); on Resume, the agent that started it begins at once.`),
+                      : run.agents[r.agentId ?? '']
+                        ? t(` 中斷時裁定者在等 ${providerName(providers, id)} 的額度重置（${msgTime(r.at)}）；接續後不等裁定，由作者繼續修改。`, ` The one who rules on a dispute was waiting for ${providerName(providers, id)}'s quota to reset (${msgTime(r.at)}); on Resume no ruling is waited for, and the author goes on fixing.`)
+                        : t(` 中斷時有子 agent 在等 ${providerName(providers, id)} 的額度重置（${msgTime(r.at)}）；接續後，派它的 agent 會馬上開始。`, ` A sub-agent was waiting for ${providerName(providers, id)}'s quota to reset (${msgTime(r.at)}); on Resume, the agent that started it begins at once.`),
                   )}
                   {!!doneOutside && t(` 已做過的 ${doneOutside} 個對外動作不會重做。`, ` The ${doneOutside} external action(s) already done will not be repeated.`)}
                   {!!run.interruptedFrom && (

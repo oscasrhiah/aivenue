@@ -3976,6 +3976,43 @@ test('重新啟動時只有子 agent 在等重置：主 agent 照一般規則，
   n.orch.cancel(id);
 });
 
+test('重新啟動時在等裁定者的額度：不等裁定，對話裡寫明爭議還沒有裁定，作者照審查意見接著修；中斷超過一天的照一般規則，不自己開始', async () => {
+  const issue = [{ id: 'R1', severity: 'major', title: 'use a mutex' }];
+  const review = (verdict, issues) => ({ tool: 'submit_review', args: { verdict, summary: verdict, issues } });
+  const rebut = { tool: 'submit_work', args: { summary: 'no change', responses: [{ issue_id: 'R1', action: 'rebutted', note: 'one thread' }] } };
+  const roles = { ...noPlan, implement: { enabled: true, author: { provider: 'fake2' }, reviewer: { provider: 'fake3' }, maxRounds: 6, humanGate: false } };
+  const ids = ['fake', 'fake2', 'fake3'];
+  for (const why of ['cli', 'cap']) {
+    // (fake rules: the only one left beside the author's and the reviewer's account.)
+    const disputed = async () => {
+      const { q, windows } = quota(why === 'cap' ? 85 : 100);
+      const s = setup({ windows, ids, caps: why === 'cap' ? { fake: { '300:': 80 } } : {} });
+      fakeAgents(s.orch, { executor: [defaults.executor, rebut], code_reviewer: [review('revise', issue)], adjudicator: [{ error: LIMIT }] });
+      const id = s.orch.start(config(s.cwd, roles)).id;
+      const r = await waitPending(s.orch, id);
+      s.orch.decide(id, r.pending.id, 'wait');
+      await until(() => r.pending?.auto);
+      return { ...s, q, windows, id, r };
+    };
+    const s = reopen(await disputed(), { ids });
+    const prompts = [];
+    const calls = fakeAgents(s.orch, { executor: [async (o, secret, a) => (prompts.push(a.prompt), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))], code_reviewer: [review('approve', [])] });
+    assert.deepEqual(s.orch.autoResume(), [s.id]);
+    assert.equal(s.r.pending, undefined, `${why}: it does not wait`);
+    // (That account's reset still counts for an agent of it that is at the cap, but holds up nobody.)
+    assert.deepEqual(s.r.resets, { fake: { at: s.q.at } });
+    assert.equal((await settle(s.orch, s.id)).status, 'completed', s.r.error);
+    assert.deepEqual([calls, s.r.rulings], [['executor', 'code_reviewer'], undefined], why);
+    assert.match(prompts[0], /use a mutex/);
+    assert.equal(s.r.log.filter((l) => l.chat && /審查者與作者的爭議還沒有裁定/.test(l.text)).length, 1, why);
+
+    const old = Date.now() - 72 * HOUR;
+    const late = reopen(await disputed(), { ids }, { put: () => ({ stoppedAt: old, updatedAt: old }) });
+    fakeAgents(late.orch, {});
+    assert.deepEqual([late.orch.autoResume(), late.r.status], [[], 'interrupted'], why);
+  }
+});
+
 // ---------- 工作流用掉多少額度：開始與結束時的讀數 ----------
 
 /** Accounts with a made-up quota; `last`: the hub's last reading of each, `at`: when a new one is from, `asked`: whose quota was read anew. */
