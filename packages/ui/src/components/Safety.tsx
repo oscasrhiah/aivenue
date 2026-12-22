@@ -18,14 +18,15 @@ const LEVELS: PermissionLevel[] = ['plan', 'ask', 'edit', 'auto', 'full'];
 /**
  * Whether a list that opens upwards from a composer control (the permission and advisor menus) must open downwards
  * instead: when the room above it, inside the scrolling page that holds it (the new chat's page, its composer near the
- * top), is smaller than the list and there is more room below. Measured once it is drawn, and again on `again`.
+ * top), is smaller than the list and there is more room below. `room`: how high it can be there; a
+ * longer list scrolls. Measured once it is drawn, and again on `again`.
  */
-export function useOpensDown(open: boolean, menu: RefObject<HTMLElement | null>, again?: unknown): boolean {
-  const [down, setDown] = useState(false);
+export function useOpensDown(open: boolean, menu: RefObject<HTMLElement | null>, again?: unknown): { down: boolean; room?: string } {
+  const [side, setSide] = useState<{ down: boolean; room?: string }>({ down: false });
   useLayoutEffect(() => {
     const el = menu.current;
     const anchor = el?.parentElement;
-    if (!open || !el || !anchor) return setDown(false);
+    if (!open || !el || !anchor) return setSide({ down: false });
     let top = 0;
     let bottom = window.innerHeight;
     for (let p = anchor.parentElement; p; p = p.parentElement) {
@@ -38,9 +39,19 @@ export function useOpensDown(open: boolean, menu: RefObject<HTMLElement | null>,
     const a = anchor.getBoundingClientRect();
     const above = a.top - top;
     const below = bottom - a.bottom;
-    setDown(above < el.offsetHeight + 6 && below > above);
+    // Its own height, not what an earlier measure left of it.
+    const was = el.style.maxHeight;
+    el.style.maxHeight = 'none';
+    const down = above < el.offsetHeight + 10 && below > above;
+    el.style.maxHeight = was;
+    // (6 px from its button, 4 px from the edge.)
+    setSide({ down, room: `${Math.max(120, Math.floor(down ? below : above) - 10)}px` });
   }, [open, again]); // eslint-disable-line react-hooks/exhaustive-deps
-  return down;
+  // The entry in use had the focus before the list became shorter.
+  useLayoutEffect(() => {
+    if (side.room && menu.current?.contains(document.activeElement)) document.activeElement!.scrollIntoView({ block: 'nearest' });
+  }, [side]); // eslint-disable-line react-hooks/exhaustive-deps
+  return side;
 }
 
 export const permissionLabel = (t: T, p: PermissionLevel) =>
@@ -222,7 +233,7 @@ export function PermissionButton({ permission, isolation, onChange, onOpen }: { 
     };
   }, [open]);
   useMenuKeys(open, list, btn, () => setOpen(false));
-  const down = useOpensDown(open, list);
+  const { down, room } = useOpensDown(open, list);
   const label = `${t('權限', 'Permissions')}：${permissionLabel(t, permission)}${isolation ? ` · ${t('隔離模式', 'Isolation')}` : ''}`;
   return (
     <span className="perm-wrap" ref={ref}>
@@ -240,7 +251,7 @@ export function PermissionButton({ permission, isolation, onChange, onOpen }: { 
         {onChange && <Ico i={ChevronDown} size={14} className="wf-chev" />}
       </button>
       {open && onChange && (
-        <div className={cx('perm-menu', down && 'down')} role="menu" aria-label={t('權限', 'Permissions')} ref={list}>
+        <div className={cx('perm-menu', down && 'down')} role="menu" aria-label={t('權限', 'Permissions')} ref={list} style={{ maxHeight: room }}>
           {LEVELS.map((p) => (
             <button
               key={p}

@@ -1998,8 +1998,13 @@ details[open] > summary .fold-chev {
   word-break: break-all;
 }
 
-/* (What it covers may be long: a program by its path.) */
-.approval .btn {
+/* (What it covers may be long, a program by its path, and the side bar narrow.) */
+.decision .switch-prov {
+  max-width: 100%;
+}
+
+.approval .btn,
+.decision .btn {
   max-width: 100%;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -2132,7 +2137,7 @@ details[open] > summary .fold-chev {
 .switch-menu.left {
   left: 0;
   right: auto;
-  min-width: 340px;
+  min-width: min(340px, calc(100vw - 48px));
 }
 
 /* ---- composer ---- */
@@ -3253,6 +3258,12 @@ textarea.code {
   background: var(--hover-bg);
 }
 
+/* The preset in use, marked as a menu's option in use is. */
+.chip-btn.on {
+  background: var(--accent-soft);
+  border-color: var(--accent-text);
+}
+
 .chip-check {
   position: relative;
   display: inline-flex;
@@ -3578,24 +3589,29 @@ textarea.code {
 }
 
 .wf-row .wf-folder {
-  flex-shrink: 0;
+  flex-shrink: 1;
   max-width: min(160px, 30%);
 }
 
-/* A wrapper (permission, advisor) is never narrower than its button: else the next control is drawn over it. */
+/* A wrapper (permission) is never narrower than its button: else the next control is drawn over it. */
 .wf-row > .perm-wrap {
   flex-shrink: 0;
   min-width: min-content;
 }
 
-/* The workflow gives way first (nearly alone, down to its icon and the chevron), then the folder's name; the permission
-   and the advisor are never cut. */
+/* The workflow gives way first (nearly alone, down to its icon and the chevron), then the names of the folder and of the
+   advisor; the permission is never cut. */
 .wf-row > .flow-wrap {
   flex-shrink: 100;
   min-width: 50px;
 }
 
-.wf-row .wf-btn {
+.wf-row > .adv-wrap {
+  flex-shrink: 1;
+  min-width: 50px;
+}
+
+.wf-row :is(.adv-btn, .wf-btn) {
   flex-shrink: 1;
   min-width: 0;
 }
@@ -3773,6 +3789,7 @@ textarea.code {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-y: auto;
 }
 
 .perm-menu.down {
@@ -3797,8 +3814,8 @@ textarea.code {
   padding: var(--sp-1);
 }
 
-.flow-menu .perm-item,
-.flow-note {
+.perm-menu > *:not(.flow-list),
+.flow-list > * {
   flex-shrink: 0;
 }
 
@@ -6560,6 +6577,11 @@ label > input[type="radio"] {
   gap: var(--sp-1);
   margin: var(--sp-2) 0;
 }
+/* The question before sending: many of them scroll, so that its buttons and the message box stay in view. */
+.note[role='alert'] > .preflight {
+  max-height: 25vh;
+  overflow-y: auto;
+}
 .pf-item {
   display: flex;
   gap: var(--sp-2);
@@ -7729,6 +7751,10 @@ label > input[type="radio"] {
   flex: 1 1 140px;
 }
 @media (max-width: 400px) {
+  /* Never narrower than its state, a longer word in English, beside the least of the title. */
+  .topbar-title {
+    min-width: min-content;
+  }
   .topbar-title:has(.status.reset) {
     flex-wrap: wrap;
     row-gap: 0;
@@ -9726,6 +9752,11 @@ label > input[type="radio"] {
   flex: 0 0 72px;
 }
 
+/* (Only holds its lines together: they are laid out as the rest of the row's.) */
+.cli-place {
+  display: contents;
+}
+
 .prow-body .sub-switch {
   border: 0;
   padding: 0;
@@ -9994,6 +10025,7 @@ label > input[type="radio"] {
   .settings-nav a.active,
   .perm-item.on,
   .cat-item.on,
+  .chip-btn.on,
   .chip-check.on,
   .seg button.on {
     outline: 2px solid Highlight;

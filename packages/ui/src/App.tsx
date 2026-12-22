@@ -9,7 +9,7 @@ import { RenameInput } from './components/Rename';
 import { deleteConversation, MoreMenu } from './components/RunTools';
 import { UpdateLink } from './components/UpdateLink';
 import { saveSettings, useDarkTheme, useT } from './i18n';
-import { Chat } from './pages/Chat';
+import { Chat, tapped } from './pages/Chat';
 import { Settings } from './pages/Settings';
 import { setShown, useJustEnded } from './seen';
 import { attention, attentionLabel, cx, matchesFilter, relativeDay, resetWord, summaryWait, waitWord, wfStatus, type WaitKind } from './util';
@@ -425,7 +425,14 @@ export function App() {
       const a = (e.target as Element | null)?.closest?.('a[href^="#/"]');
       if (!a) return;
       e.preventDefault();
-      location.hash = a.getAttribute('href')!;
+      const to = a.getAttribute('href')!;
+      // 「新對話」 on the new chat's own page: nothing opens anew, so the cursor goes into the box from here (as there, not
+      // after a tap) and the drawer closes.
+      if (to === '#/new' && pageNow() === to) {
+        if (!tapped) document.querySelector<HTMLElement>('.composer textarea')?.focus();
+        setMenu(false);
+      }
+      location.hash = to;
     };
     window.addEventListener('hashchange', on);
     document.addEventListener('click', onClick, true);

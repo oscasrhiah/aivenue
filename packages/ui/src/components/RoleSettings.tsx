@@ -994,13 +994,13 @@ export function AdvisorButton({ value, providers, onChange, onOpen, mains }: { v
   }, [open]);
   const shift = useFitsRight(open, menu, value.mode);
   // No room above (the new chat's composer near the top of its page): it opens downwards.
-  const down = useOpensDown(open, menu, value.mode);
+  const { down, room } = useOpensDown(open, menu, value.mode);
   useMenuKeys(open, menu, btn, () => setOpen(false), false, '[role="radio"]');
   // Off is 「關」 after the colon, a state, not the verb.
   const who = advisorWho(t, value, providers) || t('關', 'off');
   const label = `${t('顧問', 'Advisor')}：${who}`;
   return (
-    <span className="perm-wrap" ref={ref}>
+    <span className="perm-wrap adv-wrap" ref={ref}>
       <button
         ref={btn}
         className={cx('wf-ctl adv-btn', value.mode !== 'off' && 'on')}
@@ -1014,7 +1014,7 @@ export function AdvisorButton({ value, providers, onChange, onOpen, mains }: { v
         {onChange && <Ico i={ChevronDown} size={14} className="wf-chev" />}
       </button>
       {open && onChange && (
-        <div className={cx('perm-menu adv-menu', down && 'down')} role="dialog" aria-label={t('顧問模式', 'Advisor')} ref={menu} style={shift ? { left: -shift } : undefined}>
+        <div className={cx('perm-menu adv-menu', down && 'down')} role="dialog" aria-label={t('顧問模式', 'Advisor')} ref={menu} style={{ left: shift ? -shift : undefined, maxHeight: room }}>
           <div role="radiogroup" aria-label={t('顧問模式', 'Advisor')} className="adv-modes">
           {(['off', 'claude', 'cross'] as const).map((m) => (
             <button key={m} type="button" role="radio" tabIndex={m === value.mode ? 0 : -1} aria-checked={m === value.mode} className={cx('perm-item', m === value.mode && 'on')} onClick={() => onChange(withMode(value, m, providers))}>
@@ -1165,7 +1165,7 @@ export function RoleSettings({
   const presetAlert = (method: string) => presetError?.method === method && <div className="err-text small" role="alert">{presetError.text}</div>;
   // A change away from the standard layout drops the mode mark, so the settings then show as custom.
   const set = (patch: Partial<RoleDraft>) => onChange(editFlow(draft, patch));
-  const { pick, dialog } = useFlowPick(draft, before, presets, providers, onChange);
+  const { pick, dialog } = useFlowPick(draft, before, providers, onChange);
   const mode = flowModeOf(draft);
   const sub = draft.subagents;
   const auto = isAuto(draft) && !readOnly;
@@ -1173,7 +1173,10 @@ export function RoleSettings({
   const setPrefs = (patch: Partial<AutoAssignPrefs>) => set({ assignment: { mode: 'auto', auto: { ...prefs, ...patch } } });
   const preview = useAssignPreview(readOnly ? null : draft, providers);
   // What the check before sending or 「立即預檢」 found, for the sections it is about.
-  const [checks, setChecks] = useState(found);
+  // Kept with the settings they were found for: once those were changed, nothing is known yet.
+  const asDrawn = JSON.stringify(draft);
+  const [checked, setChecked] = useState({ items: found, of: asDrawn });
+  const checks = checked.of === asDrawn ? checked.items : undefined;
   useEffect(() => {
     const first = found?.find((c) => c.level === 'error');
     if (!first) return;
@@ -1282,7 +1285,8 @@ export function RoleSettings({
               className="flow-radio"
               labelledBy={flowTitle}
               hints="chosen"
-              value={mode}
+              // On a preset none of the three: its chip below is marked, and "Custom" can be chosen to come back.
+              value={draft.preset ? undefined : mode}
               onChange={pick}
               choices={[
                 {
@@ -1324,7 +1328,7 @@ export function RoleSettings({
           <div className="presets">
             {presets.map((p) => (
               <span key={p.id} className="preset">
-                <button className="chip-btn" onClick={() => pick(p)}>
+                <button className={cx('chip-btn', draft.preset === p.id && 'on')} aria-pressed={draft.preset === p.id} onClick={() => pick(p)}>
                   {p.name}
                 </button>
                 <button className="icon-btn tiny" title={t(`刪除組合「${p.name}」`, `Delete the preset "${p.name}"`)} onClick={() => changePresets('presets.delete', { id: p.id })} aria-label={t(`刪除組合「${p.name}」`, `Delete the preset "${p.name}"`)}>
@@ -1495,7 +1499,7 @@ export function RoleSettings({
 
         <AdvisorSection disabled={readOnly} providers={providers} value={draft.advisor ?? { mode: 'off' }} onChange={(advisor) => set({ advisor })} mains={claudeMains(t, draft, providers, preview.result)} />
 
-        {!readOnly && <PreflightSection draft={draft} onDryRun={onDryRun} items={checks} setItems={setChecks} runId={runId} />}
+        {!readOnly && <PreflightSection draft={draft} onDryRun={onDryRun} items={checks} setItems={(items) => setChecked({ items, of: asDrawn })} runId={runId} />}
 
         {!readOnly && (
           <section className="sect">

@@ -81,6 +81,18 @@ test('核准卡的「這則訊息都允許」寫出涵蓋什麼；舊紀錄沒�
   assert.match(html(run([], [card({})])), /這則訊息都允許「對外動作」/);
 });
 
+test('「設定未套用」和真正在驗收的角色比：沒有計畫階段時由實作者驗收，看實作者的設定，不看計畫者的', () => {
+  const r = run([], undefined);
+  Object.assign(r.agents.main, { role: 'verifier', stage: 'verify', provider: 'codex', snapshot: { at: 1, model: 'm1', permission: 'ask', skills: [], userMessages: 0 } });
+  const role = (provider, model) => ({ author: { provider, model } });
+  Object.assign(r.config, { plan: { enabled: false, ...role('claude', 'm2') }, implement: { enabled: true, ...role('codex', 'm1') }, verify: { enabled: true, by: 'planner' } });
+  assert.doesNotMatch(html(r), /設定未套用/);
+  r.config.implement.author.model = 'm3';
+  assert.match(html(r), /設定未套用：這一回合開始後你改了模型，/);
+  r.config.plan.enabled = true;
+  assert.match(html(r), /設定未套用：這一回合開始後你改了模型、供應商，/);
+});
+
 test('等額度重置的 agent：卡片寫等到幾點，不寫失敗、已暫停或啟動中，也不寫「改用其他供應商」；子 agent 那一列不轉圈；進度寫等到幾點，不算卡在你這裡；工作流暫停時照樣寫已暫停', () => {
   const at = new Date();
   at.setHours(23, 20, 0, 0);

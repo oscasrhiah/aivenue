@@ -246,12 +246,13 @@ export function relativeDay(t: T, ts: number, now = Date.now()): string {
 /**
  * Whether a conversation fits what is typed in the chat list's filter: every word is in its title or its folder, in any
  * case. The start most folders share (C:\Users\me, /home/me) counts only once a path is typed: "home" would fit them all.
+ * A path fits as it is copied, too: in quotes, or with a slash at its end.
  */
 export function matchesFilter(w: Pick<WorkflowSummary, 'title' | 'cwd'>, filter: string): boolean {
   const flat = (s = '') => s.toLowerCase().replace(/\\/g, '/');
-  const typed = flat(filter).trim();
+  const typed = flat(filter).trim().replace(/(^|\s)["']+|["']+(?=\s|$)/g, '$1');
   const folder = flat(w.cwd);
-  const text = `${flat(w.title)}\n${typed.includes('/') ? folder : folder.replace(/^([a-z]:)?\/(users|home)\/[^/]+(?=\/.)/, '')}`;
+  const text = `${flat(w.title)}\n${typed.includes('/') ? `${folder}/` : folder.replace(/^([a-z]:)?\/(users|home)\/[^/]+(?=\/.)/, '')}`;
   return typed.split(/\s+/).every((word) => text.includes(word));
 }
 

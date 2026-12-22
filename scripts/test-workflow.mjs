@@ -1889,7 +1889,7 @@ test('標準模式：改掉任何角色配置就變成「自訂」；既有設�
 function flowDesk(first) {
   const desk = { now: first, own: undefined, presets: [] };
   desk.pick = (choice) => {
-    const own = W.ownLeft(desk.now, choice, desk.presets);
+    const own = W.ownLeft(desk.now, choice);
     if (own) desk.own = W.setupOf(own);
     desk.now = W.pickFlow(desk.now, choice, { before: desk.own, reviewer: { provider: 'gemini' } });
     return desk.now;
@@ -1939,7 +1939,7 @@ test('換流程只動流程：用標準時另外改的權限、顧問不會被�
   }
 });
 
-test('目前是哪一個流程：改掉配置就變成自訂，之後換別的流程記住的是改過的；組合換了人也算改過，只改權限不算；組合刪掉後是自訂', () => {
+test('目前是哪一個流程：改掉配置就變成自訂，之後換別的流程記住的是改過的；組合換了人也算改過，只改權限不算；組合刪掉後，原本的設定照樣換得回來', () => {
   const d = flowDesk(ownSetup());
   d.presets = [quick];
   d.pick('standard');
@@ -1960,12 +1960,14 @@ test('目前是哪一個流程：改掉配置就變成自訂，之後換別的�
   d.pick('standard');
   d.edit({ plan: { ...d.now.plan, enabled: true } });
   assert.deepEqual([d.inUse(), 'preset' in d.now], ['custom', false]);
-  // The preset deleted while it is in use: what it set is the user's own now, and is remembered as that.
+  // The preset deleted while it is in use: what it set does not become the user's own, and that is still remembered.
   d.pick(quick);
+  const mine = d.own;
   d.presets = [];
   assert.equal(d.inUse(), 'custom');
   d.pick('standard');
-  assert.deepEqual([d.own.implement.author.provider, 'preset' in d.own], ['codex', false]);
+  assert.equal(d.own, mine);
+  assert.deepEqual([d.pick('custom').implement, d.now.plan, d.now.limits], [mine.implement, mine.plan, mine.limits]);
   // A setup saved as a preset, or set alike by hand, is still the user's own: nobody picked the preset.
   assert.equal(W.flowInUse({ ...quick.config, cwd: 'C:/p' }, [quick]), 'custom');
 });
@@ -5035,10 +5037,14 @@ test('對話清單的日期標題：今天、昨天、過去 7 天之後依月�
   assert.deepEqual([at(2026, 10, 30), at(2025, 11, 31)].map(en), ['November', 'December 2025']);
 });
 
-test('篩選對話：每個詞都要出現在標題或資料夾裡，不分大小寫與斜線方向；多數資料夾共有的家目錄開頭不算，貼上路徑時才算', () => {
+test('篩選對話：每個詞都要出現在標題或資料夾裡，不分大小寫與斜線方向；多數資料夾共有的家目錄開頭不算，貼上路徑時才算，前後的引號和最後的斜線不影響', () => {
   const w = { title: '修正 CSV 匯入的編碼', cwd: 'C:\\Users\\Ann Lee\\work\\Billing' };
   const fits = (f, x = w) => W.matchesFilter(x, f);
   for (const f of ['', '  ', 'csv', '編碼 csv', 'billing', 'csv　BILLING', 'work/bill', 'C:\\Users\\Ann Lee\\work', 'c:/users/ann lee/work/billing']) assert.equal(fits(f), true, f);
+  // As it is copied: in quotes, or with the slash at its end.
+  for (const f of ['"C:\\Users\\Ann Lee\\work\\Billing"', 'C:\\Users\\Ann Lee\\work\\Billing\\', "'c:/users/ann lee/work/'", '"work\\billing\\" csv']) assert.equal(fits(f), true, f);
+  assert.equal(fits('/work/bill/'), false, 'a whole name, with its slash');
+  assert.equal(fits("don't", { title: "Don't cache" }), true);
   for (const f of ['pdf', 'csv pdf', 'users', 'ann', 'D:\\work']) assert.equal(fits(f), false, f);
   assert.equal(fits('home', { title: 'x', cwd: '/home/ann/csv' }), false, 'every folder on Linux starts with /home');
   assert.equal(fits('home', { title: 'Home page', cwd: '/home/ann/csv' }), true);

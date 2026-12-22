@@ -104,8 +104,8 @@ export function flowInUse(c: Layout & Pick<WorkflowConfig, 'preset'>, presets?: 
   return c.preset && (!presets || presets.some((p) => p.id === c.preset)) ? c.preset : flowModeOf(c);
 }
 
-/** The user's own setup, when this pick leaves it for another flow: to be kept for coming back (left already: undefined). */
-export const ownLeft = <T extends Layout & Pick<WorkflowConfig, 'preset'>>(c: T, pick: FlowPick, presets?: Pick<WorkflowPreset, 'id'>[]): T | undefined => (pick !== 'custom' && flowInUse(c, presets) === 'custom' ? (without(c, ['preset']) as T) : undefined);
+/** The user's own setup, when this pick leaves it for another flow: to be kept for coming back (left already, also for a preset deleted since: undefined). */
+export const ownLeft = <T extends Layout & Pick<WorkflowConfig, 'preset'>>(c: T, pick: FlowPick): T | undefined => (pick !== 'custom' && flowInUse(c) === 'custom' ? (without(c, ['preset']) as T) : undefined);
 
 /**
  * The settings after a pick. A mode changes the flow only; a preset brings all of its settings but the folder. "custom"
