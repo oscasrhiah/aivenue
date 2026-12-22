@@ -5061,6 +5061,19 @@ test('背景程序：工作流結束時由 Aivenue 停掉的、保留執行但�
   assert.deepEqual(reopened('interrupted'), [false, undefined]);
 });
 
+test('同一張圖重畫後，下一則訊息的檔案清單記下新的寫入時間（大小相同也一樣），畫面才會換成新的圖', async () => {
+  const { orch, cwd } = setup();
+  const draw = (text, at) => async (o, secret) => {
+    fs.writeFileSync(path.join(cwd, 'chart.png'), text);
+    fs.utimesSync(path.join(cwd, 'chart.png'), at, at);
+    await o.callTool(secret, 'submit_work', { summary: 'drawn' });
+  };
+  fakeAgents(orch, { executor: [draw('one', 1000), draw('two', 2000)] });
+  const first = await settle(orch, orch.start(config(cwd)).id);
+  const again = await settle(orch, orch.start(config(cwd, { continueFrom: first.id })).id);
+  assert.deepEqual([first, again].map((r) => r.outputs.map((f) => [f.path, f.status, f.mtime])), [[['chart.png', 'added', 1000000]], [['chart.png', 'modified', 2000000]]]);
+});
+
 test('隔離副本套用後：檔案清單指向專案裡的檔案；停止後再接續，清單仍只有它改過的檔案，不把整個專案列成修改', async () => {
   const { orch, cwd, dir } = setup();
   const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args], { cwd, encoding: 'utf8' });
