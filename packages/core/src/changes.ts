@@ -654,12 +654,15 @@ export function forgetStart(dir: string): Promise<void> {
 
 const GONE = () => new Error(L('沒有留下可以還原的內容', 'Nothing was kept that could be brought back'));
 
+/** Whether a path, with "/", stays inside the folder it is counted from. (On Windows "\\" separates folders too, and ":" ends a drive.) */
+export const isWithin = (p: string) => !path.isAbsolute(p) && !(process.platform === 'win32' && p.includes(':')) && !p.split(process.platform === 'win32' ? /[\\/]/ : '/').some((x) => !x || x === '.' || x === '..');
+
 /**
  * The folders above a path, from the working folder down, have to be real ones: a link could lead out of it. `made`:
  * the missing ones are made, and named there.
  */
 export async function reach(cwd: string, p: string, made?: Set<string>): Promise<void> {
-  if (p.split('/').some((x) => !x || x === '.' || x === '..') || path.isAbsolute(p)) throw new Error(L('不在工作資料夾裡', 'It is not inside the working folder'));
+  if (!isWithin(p)) throw new Error(L('不在工作資料夾裡', 'It is not inside the working folder'));
   for (const d of above(p)) {
     const abs = path.join(cwd, d);
     const st = await fsp.lstat(abs).catch(() => undefined);
@@ -773,16 +776,22 @@ async function endOf(dir: string, cwd: string): Promise<End> {
 export function planRestore(dir: string, cwd: string, row?: RestoreRow, rows?: RestoreRow[]): Promise<RestorePlan> {
   return inTurn(dir, async () => {
     const { todo, later, cannot } = await look(dir, cwd, await endOf(dir, cwd), row, rows);
-    // Brought back before and changed again since: of one file only the last content taken away stays kept.
-    const goes: string[] = [];
-    for (const f of (await readJson<Undo>(dir, 'undo.json'))?.files ?? []) if (todo.some((c) => c.path === f.path) && !(await holds(dir, path.join(cwd, f.path), f.was))) goes.push(f.path);
+    const goes = await dropped(dir, cwd, todo);
     return { files: todo.length, later, cannot, ...(goes.length ? { goes } : {}) };
   });
 }
 
+/** Of these files, those brought back before and changed again since: of one file only the last content taken away stays kept. */
+async function dropped(dir: string, cwd: string, todo: Change[]): Promise<string[]> {
+  const now = new Set(todo.map((c) => c.path));
+  const goes: string[] = [];
+  for (const f of (await readJson<Undo>(dir, 'undo.json'))?.files ?? []) if (now.has(f.path) && !(await holds(dir, path.join(cwd, f.path), f.was))) goes.push(f.path);
+  return goes;
+}
+
 /**
- * Brings files back to how they were when the workflow started. Files changed again since then and not named in
- * `anyway` stop it before it does anything. What is there now is kept first, all of it; then `ready` is called, and
+ * Brings files back to how they were when the workflow started. Files changed again since then, or of which an earlier
+ * one still keeps something that would go now (dropped), and not named in `anyway` stop it before it does anything. What is there now is kept first, all of it; then `ready` is called, and
  * only then a file is touched. `rows`: the list, marked with what was done.
  */
 export function restore(dir: string, cwd: string, rows: OutputFile[], o: { row?: RestoreRow; anyway?: string[]; ready: (files: number) => void }): Promise<RestoreResult> {
@@ -790,7 +799,8 @@ export function restore(dir: string, cwd: string, rows: OutputFile[], o: { row?:
     const end = await endOf(dir, cwd);
     const { todo, back, later, cannot } = await look(dir, cwd, end, o.row, rows);
     const known = new Set(o.anyway);
-    if (later.some((p) => !known.has(p))) return { files: 0, later, cannot };
+    const asked = [...new Set([...later, ...(await dropped(dir, cwd, todo))])];
+    if (asked.some((p) => !known.has(p))) return { files: 0, later: asked, cannot };
     const { kept, left } = await keepFiles(dir, cwd, todo.map((c) => c.path), { bytes: MAX_KEPT, files: MAX_FILES });
     const items = todo.filter((c) => {
       if (left[c.path]) cannot.push({ path: c.path, why: left[c.path] === 'big' ? L('太大或太多，沒辦法先留一份，所以沒有動', 'Too big or too many to keep a copy first, so it was left alone') : L('讀不到現在的內容，沒辦法先留一份，所以沒有動', 'What is there now could not be read to keep a copy first, so it was left alone') });

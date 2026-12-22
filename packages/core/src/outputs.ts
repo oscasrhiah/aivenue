@@ -5,6 +5,8 @@ import type { OutputFile } from './types';
 // graphify-out and .codegraph: the Graphify graph and the CodeGraph index Aivenue rebuilds around agent turns
 // (graphify.ts, codegraph.ts), not something an agent produced.
 export const SKIP = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', '.gradle', '.idea', '.next', '.nuxt', '.turbo', '.cache', '.aivenue', '.playwright-mcp', 'graphify-out', '.codegraph']);
+/** The folder a copy's files are made ready in, for the moment it is applied (applyCopy.ts): nobody's result. */
+export const STAGE = /^\.aivenue-[0-9a-f]{12}$/;
 const MAX_FILES = 50000;
 
 export interface Snapshot {
@@ -53,7 +55,7 @@ export function snapshot(root: string, maxFiles = MAX_FILES): Snapshot {
       }
       const abs = path.join(dir, e.name);
       if (e.isDirectory()) {
-        if (!SKIP.has(e.name)) walk(abs);
+        if (!SKIP.has(e.name) && !STAGE.test(e.name)) walk(abs);
       } else if (e.isFile()) {
         try {
           const st = fs.statSync(abs);

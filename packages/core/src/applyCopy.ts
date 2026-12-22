@@ -1,8 +1,9 @@
 import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { each, inTurn, reach, renameOver } from './changes';
+import { each, inTurn, isWithin, reach, renameOver } from './changes';
 import { L } from './i18n';
+import { STAGE } from './outputs';
 import { copyAside, extraFiles, git, leftNote, named, readyToStore, removeWorktree, safeGit, stageAll, type Worktree } from './worktree';
 
 const fsp = fs.promises;
@@ -102,6 +103,8 @@ export async function applyWorktree(wt: Worktree, done?: (note: string) => void 
     const stage = path.join(wt.repo, `.aivenue-${randomBytes(6).toString('hex')}`);
     await fsp.mkdir(stage);
     try {
+      // (Git, and whoever asks it for the project's files, does not see this folder.)
+      await fsp.writeFile(path.join(stage, '.gitignore'), '*\n');
       await writePlan(stage, { copy: wt.path, steps: [], dirs: [] });
       const { steps, kept } = await prepare(wt, eol, files, stage);
       const brought = await prepareExtra(wt, extra, stage, steps, kept);
@@ -363,10 +366,13 @@ async function putBack(repo: string, stage: string, plan: Plan, left: string): P
 export async function leftStages(wt: Pick<Worktree, 'repo' | 'path'>, left?: string): Promise<string[] | undefined> {
   let not: string[] | undefined;
   for (const f of await fsp.readdir(wt.repo).catch(() => [])) {
-    if (!/^\.aivenue-[0-9a-f]{12}$/.test(f)) continue;
+    if (!STAGE.test(f)) continue;
     const stage = path.join(wt.repo, f);
     const plan = await fsp.readFile(path.join(stage, PLAN), 'utf8').then((t) => JSON.parse(t) as Plan).catch(() => undefined);
     if (plan?.copy !== wt.path) continue;
+    // (Written by Aivenue; but it names what is moved and removed in the project, so nothing else is acted on.)
+    const names = plan.steps.flatMap((s) => [s.ready, s.aside]).filter((n) => n !== undefined);
+    if (![...plan.steps.map((s) => s.path), ...plan.dirs].every(isWithin) || !names.every((n) => /^[0-9a-f]{16}$/.test(n))) continue;
     if (left && plan.steps.length) not = [...(not ?? []), ...(await putBack(wt.repo, stage, plan, left))];
     await dropStage(stage);
   }

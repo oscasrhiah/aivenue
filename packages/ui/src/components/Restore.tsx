@@ -62,7 +62,7 @@ export function useRestore(run: WorkflowRun) {
         const yes = await ask(many ? t(`把 ${plan.files.toLocaleString()} 個檔案還原成${zh}的樣子？`, `Bring ${plan.files.toLocaleString()} file(s) back to how they were ${en}?`) : t(`把「${name}」還原成${zh}的樣子？`, `Bring "${name}" back to how it was ${en}?`), { detail: detail.join('\n'), ok: t('還原', 'Restore'), danger: true });
         if (!yes) return undefined;
       }
-      const r = await hub.call<RestoreResult>('workflows.restore', { id: run.id, row, anyway: plan.later });
+      const r = await hub.call<RestoreResult>('workflows.restore', { id: run.id, row, anyway: [...plan.later, ...(plan.goes ?? [])] });
       // Changed while the question was open: nothing was done.
       if (r.later) throw new Error(t(`沒有還原：${some(t, r.later)} 剛剛又改過，請再按一次。`, `Nothing was brought back: ${some(t, r.later)} changed just now. Try again.`));
       if (r.files) setDone((n) => n + 1);

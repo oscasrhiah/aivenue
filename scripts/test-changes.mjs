@@ -378,6 +378,8 @@ test('套用到一半 Aivenue 被強制結束：之後把專案放回原來的�
       fs.promises.rename = real;
     }
     assert.notDeepEqual(looks(cwd), before);
+    // (Its own folder is in nobody's list meanwhile.)
+    assert.deepEqual([[...C.snapshot(cwd).files.keys()].filter((f) => f.startsWith('.aivenue')), git(cwd, 'status', '--porcelain').includes('.aivenue')], [[], false]);
     if (touched) fs.appendFileSync(path.join(cwd, 'b.txt'), 'written after that\n');
     assert.deepEqual(await C.leftStages(wt, left), touched ? ['b.txt'] : []);
     if (touched) {
@@ -394,6 +396,26 @@ test('套用到一半 Aivenue 被強制結束：之後把專案放回原來的�
     assert.deepEqual(filesIn(cwd), { 'a.txt': 'a\nmine\nagent\n', 'b.txt': 'b\nagent\n', 'new/deep/d.txt': 'd\n' });
     fs.rmSync(p.dir, { recursive: true, force: true });
   }
+});
+
+test('放回原樣的紀錄只管專案裡面的檔案：寫著外面路徑的一概不動', async () => {
+  const p = project({ 'a.txt': 'a\n' });
+  const wt = await copyOf(p);
+  const win = process.platform === 'win32';
+  const outside = path.join(p.dir, 'outside.txt');
+  fs.writeFileSync(outside, 'not in the project\n');
+  const [ready, aside] = ['0'.repeat(16), '1'.repeat(16)];
+  const { size, mtimeMs: mtime } = fs.statSync(outside);
+  for (const [at, dirs, names] of [['../outside.txt', [], {}], [outside.replace(/\\/g, '/'), [], {}], ...(win ? [['..\\outside.txt', [], {}]] : []), ['a.txt', ['../outside.txt'], {}], ['new.txt', [], { ready: '../../outside.txt' }]]) {
+    const stage = path.join(p.cwd, '.aivenue-0123456789ab');
+    write(stage, { [aside]: 'planted\n', 'plan.json': JSON.stringify({ copy: wt.path, steps: [{ path: at, ready, aside, size, mtime, ...names }], dirs }) });
+    assert.equal(await C.leftStages(wt, path.join(p.dir, 'left')), undefined, at);
+    assert.deepEqual([fs.readFileSync(outside, 'utf8'), filesIn(p.cwd)['a.txt']], ['not in the project\n', 'a\n'], at);
+    fs.rmSync(stage, { recursive: true });
+  }
+  assert.deepEqual(['a/b.txt', ' a', '..', 'a/../b', '/a', 'a//b', ''].map((f) => C.isWithin(f)), [true, true, false, false, false, false, false]);
+  assert.deepEqual(['..\\a', 'C:a', 'a\\..\\..\\b'].map((f) => C.isWithin(f)), win ? [false, false, false] : [true, true, true]);
+  fs.rmSync(p.dir, { recursive: true, force: true });
 });
 
 test('套用時才發現的狀況：你剛好存檔、換不回去、唯讀、.gitignore 裡的資料夾是連結、agent 把 .env 移出 .gitignore，都不會弄丟你的內容，也不會因為一個擋住就全部拒絕', async () => {
@@ -946,6 +968,14 @@ test('同一個檔案還原過、又改過，再還原一次之前先說出上�
   const now = C.snapshot(cwd);
   await C.recordEnd(changes, cwd, w.base, now, C.diffSnapshots(cwd, w.base, now));
   assert.deepEqual(await C.planRestore(changes, cwd), { files: 1, later: [], cannot: [], goes: ['a.txt'] });
+  // Not agreed to: nothing is done, and what was kept is still there.
+  const bytes = () => fs.readdirSync(path.join(changes, 'bytes')).map((f) => fs.readFileSync(path.join(changes, 'bytes', f), 'utf8'));
+  assert.deepEqual(await restoreAll(changes, cwd, w.rows), { files: 0, later: ['a.txt'], cannot: [] });
+  assert.equal(fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), 'second try\n');
+  assert.ok(bytes().includes('A\ntwo hours of my own\n'));
+  assert.equal((await restoreAll(changes, cwd, w.rows, { anyway: ['a.txt'] })).files, 1);
+  assert.equal(fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), 'a\n');
+  assert.ok(bytes().includes('second try\n'));
 });
 
 test('資料夾的一列只還原它自己的檔案：裡面另外成一列的資料夾不動', async () => {

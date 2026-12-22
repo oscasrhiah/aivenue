@@ -1275,7 +1275,7 @@ export interface RestorePlan {
   goes?: string[];
 }
 
-/** What 還原 or 取消還原 did. With `later`, files not asked about yet, it did nothing. `undo`: how many files 取消還原 can now put back, where that changed. */
+/** What 還原 or 取消還原 did. With `later`, files not asked about yet (RestorePlan's `later` and `goes`), it did nothing. `undo`: how many files 取消還原 can now put back, where that changed. */
 export interface RestoreResult {
   files: number;
   undo?: number;
