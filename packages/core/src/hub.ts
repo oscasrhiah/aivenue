@@ -69,6 +69,8 @@ export interface HubOptions {
   exclusive?: boolean;
   /** The VS Code windows this hub serves (the shared VS Code hub): their control channels, and hooks that run in them. */
   windows?: WindowRegistry;
+  /** How often the connection of a running tool call gets a space, so it is not given up on (default 1 minute; tests set less). */
+  callBeatMs?: number;
 }
 
 /** Another hub already serves this data folder and side. */
@@ -538,6 +540,30 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     res.end(JSON.stringify(data));
   };
 
+  /**
+   * One tool call of an agent. It may wait for the user much longer than the bridge's fetch waits for an answer to begin
+   * (5 minutes), so the headers go out at once and a space every minute; the JSON after them reads the same. When the
+   * connection closes before the answer, nobody waits for it any more: the tool is told.
+   */
+  const bridgeCall = async (secret: string, body: any, res: http.ServerResponse) => {
+    const caller = new AbortController();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.flushHeaders();
+    const beat = setInterval(() => res.write(' '), opts.callBeatMs ?? 60_000);
+    res.on('close', () => {
+      clearInterval(beat);
+      if (!res.writableFinished) caller.abort();
+    });
+    let answer: { text: string } | { error: string };
+    try {
+      answer = { text: await orchestrator.callTool(secret, String(body.name), body.arguments ?? {}, caller.signal) };
+    } catch (e) {
+      answer = { error: (e as Error).message };
+    }
+    clearInterval(beat);
+    res.end(JSON.stringify(answer));
+  };
+
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     // MCP bridge API (authenticated by the per-agent session secret)
@@ -546,11 +572,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
       try {
         if (url.pathname === '/bridge/tools' && req.method === 'GET') return json(res, 200, { tools: orchestrator.toolsFor(secret) });
         if (url.pathname === '/bridge/servers' && req.method === 'GET') return json(res, 200, { servers: orchestrator.proxyServersFor(secret) });
-        if (url.pathname === '/bridge/call' && req.method === 'POST') {
-          const body = JSON.parse(await readBody(req));
-          const text = await orchestrator.callTool(secret, String(body.name), body.arguments ?? {});
-          return json(res, 200, { text });
-        }
+        if (url.pathname === '/bridge/call' && req.method === 'POST') return bridgeCall(secret, JSON.parse(await readBody(req)), res);
         return json(res, 404, { error: 'not found' });
       } catch (e) {
         return json(res, 200, { error: (e as Error).message });

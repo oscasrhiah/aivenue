@@ -20,12 +20,14 @@ const HUB = env('AIVENUE_URL');
 const SESSION = env('AIVENUE_SESSION') ?? '';
 const PROXY = env('AIVENUE_PROXY') === '1';
 
-async function hub(pathname: string, body?: unknown): Promise<any> {
+/** `signal`: ends the request, and with it the connection, which is how Aivenue learns that nobody waits for the answer. */
+async function hub(pathname: string, body?: unknown, signal?: AbortSignal): Promise<any> {
   if (!HUB) throw new Error('AIVENUE_URL is not set');
   const res = await fetch(HUB + pathname, {
     method: body === undefined ? 'GET' : 'POST',
     headers: { 'content-type': 'application/json', 'x-aivenue-session': SESSION },
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   });
   return res.json();
 }
@@ -77,7 +79,7 @@ async function main() {
     return { tools: [...own, ...extra] };
   });
 
-  server.setRequestHandler(CallToolRequestSchema, async (req) => {
+  server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     const name = req.params.name;
     const sep = name.indexOf('__');
     if (sep > 0) {
@@ -85,7 +87,8 @@ async function main() {
       if (target) return target.client.callTool({ name: name.slice(sep + 2), arguments: req.params.arguments ?? {} });
     }
     try {
-      const r = await hub('/bridge/call', { name, arguments: req.params.arguments ?? {} });
+      // The CLI cancelled this call (its own time limit passed), or the bridge ends.
+      const r = await hub('/bridge/call', { name, arguments: req.params.arguments ?? {} }, extra.signal);
       if (r.error) return { content: [{ type: 'text', text: `Error: ${r.error}` }], isError: true };
       return { content: [{ type: 'text', text: String(r.text ?? '') }] };
     } catch (e) {
@@ -95,6 +98,8 @@ async function main() {
 
   await server.connect(new StdioServerTransport());
   const shutdown = async () => {
+    // First the calls still open: closing the servers below can take seconds.
+    await server.close().catch(() => undefined);
     for (const p of await (proxied ?? Promise.resolve([]))) await p.client.close().catch(() => undefined);
     process.exit(0);
   };

@@ -472,7 +472,7 @@ export const TOOL_DEFS: Record<string, ToolDef> = {
   confirm_external_action: {
     name: 'confirm_external_action',
     description:
-      'Ask the user to approve an action that changes something outside this computer BEFORE doing it: git push, creating/merging/closing a pull request, commenting on or creating/closing an issue, publishing a release, triggering a deployment or workflow, or any other write to GitHub or another external service. Blocks until the user decides. Returns "approved" or "denied" (with the user\'s note). Reading (git fetch/pull, gh pr view, listing issues, viewing CI) needs no approval.',
+      'Ask the user to approve an action that changes something outside this computer BEFORE doing it: git push, creating/merging/closing a pull request, commenting on or creating/closing an issue, publishing a release, triggering a deployment or workflow, or any other write to GitHub or another external service. Waits for the user. Returns "approved", "denied" (with the user\'s note) or no answer. Reading (git fetch/pull, gh pr view, listing issues, viewing CI) needs no approval.',
     inputSchema: {
       type: 'object',
       properties: {

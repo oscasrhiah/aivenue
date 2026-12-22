@@ -9,6 +9,7 @@ import type {
   ApprovalRequest,
   Attachment,
   AssignmentResult,
+  DeniedAction,
   PermissionLevel,
   ProviderInfo,
   ProviderSpec,
@@ -283,6 +284,47 @@ function alwaysKey(tool: string, input: unknown): string {
 }
 
 /**
+ * What counts as asking for the same again: the tool and its input. A push, PR, merge, release or deployment is its kind
+ * and target, since agents word the details anew; a comment or an issue is its text too (several on one PR are several).
+ */
+function sameAsk(tool: string, input: unknown): string {
+  const x = (input ?? {}) as { command?: string; target?: string };
+  return tool === 'external_action' && /^(push|pull_request|merge|release|deploy)$/.test(x.command ?? '') ? `${tool}\0${x.command}\0${x.target}` : `${tool}\0${JSON.stringify(input)}`;
+}
+
+/** An external action as confirm_external_action asks for it. */
+const externalInput = (x: { kind: string; target: string; details: string }) => ({ command: x.kind, target: x.target, details: x.details });
+
+/** What an agent reads when its request ends before the user decided. */
+const NO_ANSWER =
+  'No answer from the user yet. This is neither an approval nor a denial: do not do it now. Go on with what does not depend on it; if the user allows it later, one of your next tool results says so. If nothing else is left, ask for the same again to keep waiting, at most three times; then finish, and say in your report that it still waits for the user.';
+
+/** One call of a tool: when it began, and `gone`, aborted when nobody waits for its result any more (the CLI gave up on it, or the turn or the workflow was stopped). */
+interface ToolCall {
+  since: number;
+  gone: AbortSignal;
+}
+
+/** The end of a request for approval. */
+interface Decision {
+  allow: boolean;
+  message?: string;
+  /** Nobody waited for the answer any more: the user decided nothing. */
+  gone?: boolean;
+  /** An external action the user allowed earlier, in the words they read then (it is worded differently now). */
+  allowed?: string;
+}
+
+/** A call that waits for the user's answer to a request. */
+interface WaitingCall {
+  agentId: string;
+  since: number;
+  end: (d: Decision) => void;
+  /** Nobody reads the answer any more. */
+  leave: () => void;
+}
+
+/**
  * Extra folders as given by the user: absolute, existing folders, not the working folder itself,
  * without duplicates (max 20). Throws with a clear message for one that can't be used.
  */
@@ -446,7 +488,10 @@ export class Orchestrator {
   private incompleteWhy = new Map<string, string>();
 
   constructor(private d: OrchestratorDeps) {
-    for (const r of d.store.loadAll()) this.runs.set(r.id, r);
+    for (const r of d.store.loadAll()) {
+      this.runs.set(r.id, r);
+      this.loadApprovals(r);
+    }
     this.resources = new ResourceManager(d.dataDir, d.gpuQuery, d.gpuSmi);
     this.capTimer = setInterval(() => {
       void this.checkCaps().catch(() => undefined);
@@ -578,6 +623,8 @@ export class Orchestrator {
     // The follow-up's notes, the user's earlier words and the rest go in now (and are saved with the run); which CLI
     // conversations go on depends on each role's provider, so with the roles picked later, that waits for them.
     if (prev) this.carryState(prev, run);
+    // One that was interrupted does not go on any more: what it still asked the user goes to its list.
+    if (prev && this.closeApprovals(prev)) this.touch(prev, prev.updatedAt);
     if (prev && !assignLater) this.carrySessions(prev, run);
     this.runs.set(id, run);
     this.aborts.set(id, new AbortController());
@@ -674,6 +721,7 @@ export class Orchestrator {
     const wasStopped = !!stopped;
     const from = this.resumePoint(run);
     if (!from) throw new Error(L('這個工作流沒有可以接續的階段，請送出新訊息接著做', 'There is no stage to resume; send a new message to go on'));
+    if (stopped) this.reopenApprovals(run);
     run.status = 'running';
     run.endedAt = undefined;
     run.error = undefined;
@@ -1440,9 +1488,11 @@ export class Orchestrator {
       .filter((a) => (a.role === 'executor' || a.role === 'planner') && a.finalText)
       .sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))[0]?.finalText;
     const goal = [
-      L(`先前被我拒絕的對外動作，現在改成允許：${label}`, `I now allow the external action I denied before: ${label}`),
+      denied.missed ? L(`先前沒有執行的對外動作，現在允許：${label}`, `I now allow the external action that was not done before: ${label}`) : L(`先前被我拒絕的對外動作，現在改成允許：${label}`, `I now allow the external action I denied before: ${label}`),
       L(`內容：${denied.details}`, `Details: ${denied.details}`),
-      L('請完成這個動作，以及先前因為它被拒絕而略過的後續步驟，然後回報結果。執行前一樣呼叫 confirm_external_action（這一次會直接通過）；其他對外動作仍要另外核准。', 'Do it, plus the steps that were skipped because it was denied, then report. Still call confirm_external_action first (this one goes through directly); any other external action needs its own approval.'),
+      denied.missed
+        ? L('請完成這個動作，以及先前因為它沒有執行而略過的後續步驟，然後回報結果。執行前一樣呼叫 confirm_external_action（這一次會直接通過）；其他對外動作仍要另外核准。', 'Do it, plus the steps that were skipped because it was not done, then report. Still call confirm_external_action first (this one goes through directly); any other external action needs its own approval.')
+        : L('請完成這個動作，以及先前因為它被拒絕而略過的後續步驟，然後回報結果。執行前一樣呼叫 confirm_external_action（這一次會直接通過）；其他對外動作仍要另外核准。', 'Do it, plus the steps that were skipped because it was denied, then report. Still call confirm_external_action first (this one goes through directly); any other external action needs its own approval.'),
     ].join('\n');
     const next = this.start({
       ...run.config,
@@ -1450,7 +1500,7 @@ export class Orchestrator {
       title: L(`改成允許並繼續：${label}`, `Allowed and continued: ${label}`).slice(0, 60),
       goal: `${goal}\n\n(Context: this continues an earlier task in the same folder: "${run.config.goal.slice(0, 800)}". Its outcome: ${(prev ?? run.status).slice(0, 1500)})`,
       userText: goal,
-      userTextNote: 'written by Aivenue when the user allowed an action they had denied',
+      userTextNote: denied.missed ? 'written by Aivenue when the user allowed an action that had not been done' : 'written by Aivenue when the user allowed an action they had denied',
       replaces: undefined,
       continueFrom: run.id,
     });
@@ -1939,60 +1989,200 @@ export class Orchestrator {
     return s.permission === 'ask' ? [...tools, TOOL_DEFS.approval_prompt] : tools;
   }
 
-  /** `gone`: the agent that asked has ended, nobody decided. */
-  private approvalWaiters = new Map<string, (d: { allow: boolean; always?: boolean; message?: string; gone?: boolean }) => void>();
+  /** The requests on screen (run.approvals), by id: what each counts as, and the calls that wait for the answer (none: abandoned). */
+  private asked = new Map<string, { same: string; always: string; calls: Set<WaitingCall> }>();
   private allowAlways = new Map<string, Set<string>>();
+  /** Per workflow: what the user allowed when no agent waited any more; the next request for the same goes through. (External actions: config.preApproved.) */
+  private allowedOnce = new Map<string, Set<string>>();
+  /** That the user allowed something late, by agent and request: told with its next tool result, unless it was asked for again before. */
+  private lateNews = new Map<string, Map<string, string>>();
 
-  /** Ask the user to approve one tool call ("ask" permission level). Resolves when they decide or the run stops. */
-  private requestApproval(run: WorkflowRun, info: AgentRunInfo, tool: string, input: unknown): Promise<{ allow: boolean; message?: string }> {
-    // Aivenue's own tools and anything the user already allowed for this run go through.
-    const key = alwaysKey(tool, input);
-    if (/^mcp__aivenue__/.test(tool) || this.allowAlways.get(run.id)?.has(key)) return Promise.resolve({ allow: true });
-    if (tool === 'external_action') {
-      // "Allow and continue": the action the user approved after denying it goes through once, without asking again.
-      const kind = (input as { command?: string })?.command;
-      const left = run.config.preApproved ?? [];
-      const i = left.findIndex((p) => p.kind === kind);
-      if (i >= 0) {
-        const [p] = left.splice(i, 1);
-        this.log(run, L(`依你的「改成允許並繼續」執行：${externalLabel(input).title}`, `Done as you allowed afterwards: ${externalLabel(input).title}`), 'info', true);
-        this.touch(run);
-        return Promise.resolve({ allow: true, message: L(`使用者先前允許的動作：${p.details.slice(0, 300)}`, `The action the user allowed: ${p.details.slice(0, 300)}`) });
-      }
-    }
+  /** What a request for approval says on its card. */
+  private cardOf(run: WorkflowRun, tool: string, input: unknown): Pick<ApprovalRequest, 'tool' | 'summary' | 'input' | 'external'> {
     const ask = tool === 'ask_role' ? (input as { to: string; question: string }) : undefined;
     const c = tool === 'external_action' ? externalLabel(input) : ask ? { name: L('向其他角色提問', 'Ask another role'), title: `${ask.to}：${oneLine(ask.question, 300)}` } : classifyTool(tool, input, run.config.cwd);
-    const req: ApprovalRequest = { id: randomUUID().slice(0, 8), agentId: info.id, provider: info.provider, tool: c.name, summary: c.title, input: JSON.stringify(input ?? {}, null, 2).slice(0, 4000), ts: now() };
-    run.approvals = [...(run.approvals ?? []), req];
+    const x = input as { command: string; target: string; details: string };
+    return { tool: c.name, summary: c.title, input: JSON.stringify(input ?? {}, null, 2).slice(0, 4000), external: tool === 'external_action' ? { kind: x.command, target: x.target, details: x.details } : undefined };
+  }
+
+  /**
+   * Ask the user to approve one tool call ("ask" permission level, and every external action). Resolves when they decide,
+   * or once nobody waits for the answer any more (`gone`): the card then stays, and allowing it lets the next request
+   * for the same through.
+   */
+  private requestApproval(run: WorkflowRun, info: AgentRunInfo, tool: string, input: unknown, call: ToolCall): Promise<Decision> {
+    const noAnswer: Decision = { allow: false, gone: true, message: NO_ANSWER };
+    if (call.gone.aborted) return Promise.resolve(noAnswer);
+    const key = alwaysKey(tool, input);
+    const same = sameAsk(tool, input);
+    const card = this.cardOf(run, tool, input);
+    const like = (run.approvals ?? []).filter((a) => this.asked.get(a.id)?.same === same);
+    // Cards of the same request nobody waits for: this request takes one over, or settles them when it goes through.
+    const left = like.filter((a) => a.abandoned);
+    const through = (d: Omit<Decision, 'allow'> = {}): Promise<Decision> => {
+      for (const a of left) this.removeCard(run, a.id);
+      for (const id of Object.keys(run.agents)) this.lateNews.get(id)?.delete(same);
+      this.touch(run);
+      return Promise.resolve({ allow: true, ...d });
+    };
+    if (card.external) {
+      const x = card.external;
+      const pre = run.config.preApproved ?? [];
+      const take = (p: (typeof pre)[number]) => pre.splice(pre.indexOf(p), 1);
+      // Allowed when the agent that asked had stopped waiting: goes through once, as the user read it.
+      const late = pre.filter((p) => p.late && sameAsk(tool, externalInput(p)) === same);
+      const p = late.find((e) => e.details === x.details) ?? late[0];
+      if (p) {
+        take(p);
+        this.log(run, L(`${card.summary} 直接通過，因為你先前已允許`, `${card.summary} went through: you had allowed it before`), 'info', true);
+        return through({ message: p.late!.note, ...(p.details !== x.details ? { allowed: p.details } : {}) });
+      }
+      // "Allow and continue": the action the user approved after denying it goes through once, without asking again.
+      const after = pre.find((e) => !e.late && e.kind === x.kind);
+      if (after) {
+        take(after);
+        this.log(run, L(`依你的「改成允許並繼續」執行：${card.summary}`, `Done as you allowed afterwards: ${card.summary}`), 'info', true);
+        return through({ message: L(`使用者先前允許的動作：${after.details.slice(0, 300)}`, `The action the user allowed: ${after.details.slice(0, 300)}`) });
+      }
+    }
+    if (this.allowedOnce.get(run.id)?.delete(same)) {
+      this.log(run, L(`${card.tool} ${card.summary} 直接通過，因為你先前已允許`, `${card.tool} ${card.summary} went through: you had allowed it before`));
+      return through();
+    }
+    // Aivenue's own tools and anything the user already allowed for this run go through.
+    if (/^mcp__aivenue__/.test(tool) || this.allowAlways.get(run.id)?.has(key)) return through();
+    // Never a second card for the same: this agent's own open one is joined, one nobody waits for is taken over. Worded
+    // anew, a new card replaces the one nobody waits for: a click never allows what the user has not read.
+    const joined = like.find((a) => (a.abandoned || a.agentId === info.id) && a.external?.details === card.external?.details);
+    for (const a of left) if (a !== joined) this.removeCard(run, a.id);
+    const req: ApprovalRequest = joined ?? { id: randomUUID().slice(0, 8), agentId: info.id, provider: info.provider, ...card, ts: now() };
+    if (joined) Object.assign(joined, { agentId: info.id, provider: info.provider, abandoned: undefined });
+    else {
+      run.approvals = [...(run.approvals ?? []), req];
+      this.asked.set(req.id, { same, always: key, calls: new Set() });
+    }
     this.touch(run);
-    const wf = this.aborts.get(run.id);
+    const { calls } = this.asked.get(req.id)!;
     return new Promise((resolve) => {
-      const done = (d: { allow: boolean; always?: boolean; message?: string; gone?: boolean }) => {
-        wf?.signal.removeEventListener('abort', onAbort);
-        this.approvalWaiters.delete(req.id);
-        run.approvals = (run.approvals ?? []).filter((a) => a.id !== req.id);
-        if (d.allow && d.always) {
-          const set = this.allowAlways.get(run.id) ?? new Set<string>();
-          set.add(key);
-          this.allowAlways.set(run.id, set);
-        }
-        if (!d.gone) this.log(run, d.allow ? L(`你允許了：${c.name} ${c.title}`, `You allowed: ${c.name} ${c.title}`) : L(`你拒絕了：${c.name} ${c.title}`, `You denied: ${c.name} ${c.title}`), d.allow ? 'info' : 'warn');
-        this.touch(run);
+      let timer: NodeJS.Timeout | undefined;
+      const end = (d: Decision) => {
+        clearTimeout(timer);
+        call.gone.removeEventListener('abort', leave);
+        calls.delete(waiting);
         resolve(d);
       };
-      const onAbort = () => done({ allow: false, message: 'The workflow was stopped.' });
-      wf?.signal.addEventListener('abort', onAbort, { once: true });
-      this.approvalWaiters.set(req.id, done);
+      const leave = () => {
+        end(noAnswer);
+        if (calls.size) return;
+        req.abandoned = true;
+        this.touch(run);
+      };
+      const waiting: WaitingCall = { agentId: info.id, since: call.since, end, leave };
+      calls.add(waiting);
+      call.gone.addEventListener('abort', leave, { once: true });
+      // The agent hears that there is no answer yet just before its CLI would give up on the call (some do so without a word).
+      const limit = this.toolTimeout(info);
+      if (limit) timer = setTimeout(leave, Math.max(1000, limit * 1000 - 2000 - (now() - call.since)));
+      timer?.unref?.();
     });
   }
 
-  approve(runId: string, approvalId: string, decision: 'allow' | 'always' | 'deny', message?: string): void {
-    const fn = this.approvalWaiters.get(approvalId);
-    if (!fn) throw new Error(L('這個核准請求已經失效', 'This approval request is no longer pending'));
-    fn({ allow: decision !== 'deny', always: decision === 'always', message: message?.trim() || undefined });
+  private removeCard(run: WorkflowRun, id: string) {
+    run.approvals = (run.approvals ?? []).filter((a) => a.id !== id);
+    this.asked.delete(id);
   }
 
-  async callTool(secret: string, name: string, args: Record<string, unknown>): Promise<string> {
+  /**
+   * The user's decision on a card. When nobody waits for it any more, nothing was done and nothing is recorded as done:
+   * allowed, the next request for the same goes through once, and an agent still at work is told; denied, the card closes.
+   */
+  approve(runId: string, approvalId: string, decision: 'allow' | 'always' | 'deny', message?: string): void {
+    const run = this.runs.get(runId);
+    const req = run?.approvals?.find((a) => a.id === approvalId);
+    const open = this.asked.get(approvalId);
+    if (!run || !req || !open) throw new Error(L('這個核准請求已經失效', 'This approval request is no longer pending'));
+    const allow = decision !== 'deny';
+    const note = message?.trim() || undefined;
+    this.removeCard(run, req.id);
+    if (decision === 'always') this.allowAlways.set(run.id, (this.allowAlways.get(run.id) ?? new Set()).add(open.always));
+    this.log(run, allow ? L(`你允許了：${req.tool} ${req.summary}`, `You allowed: ${req.tool} ${req.summary}`) : L(`你拒絕了：${req.tool} ${req.summary}`, `You denied: ${req.tool} ${req.summary}`), allow ? 'info' : 'warn');
+    for (const c of [...open.calls]) c.end({ allow, message: note });
+    if (allow && req.abandoned) {
+      const x = req.external;
+      if (x) run.config.preApproved = [...(run.config.preApproved ?? []), { ...x, late: { agentId: req.agentId, ts: now(), note } }];
+      else this.allowedOnce.set(run.id, (this.allowedOnce.get(run.id) ?? new Set()).add(open.same));
+      if (['running', 'queued', 'paused'].includes(run.agents[req.agentId]?.status)) {
+        const what = x ? `${x.kind} ${x.target}` : `${req.tool} ${oneLine(req.summary, 300)}`;
+        const news = `The user has now allowed what you asked for earlier; that call had already ended, so nothing was done: ${what}. If it is still needed, make the same call again${x ? ' (confirm_external_action)' : ''}: it goes through without asking, once.${note ? ` The user added: ${note}` : ''}`;
+        this.lateNews.set(req.agentId, (this.lateNews.get(req.agentId) ?? new Map()).set(open.same, news));
+      }
+    }
+    this.touch(run);
+  }
+
+  /** An agent that goes on although a request of its own is open longer than its CLI lets a call run: the CLI gave up on that call without saying so. */
+  private wentOn(info: AgentRunInfo) {
+    for (const { calls } of this.asked.values()) for (const c of [...calls]) if (c.agentId === info.id && now() - c.since > (this.toolTimeout(info) ?? 60) * 1000) c.leave();
+  }
+
+  /** An external action asked for before Aivenue was restarted, or the workflow stopped: its card, which nobody waits for. */
+  private reopenCard(run: WorkflowRun, a: { id: string; agentId: string; ts: number }, x: NonNullable<ApprovalRequest['external']>) {
+    const input = externalInput(x);
+    run.approvals = [...(run.approvals ?? []), { id: a.id, agentId: a.agentId, provider: run.agents[a.agentId]?.provider ?? '', ...this.cardOf(run, 'external_action', input), ts: a.ts, abandoned: true }];
+    this.asked.set(a.id, { same: sameAsk('external_action', input), always: alwaysKey('external_action', input), calls: new Set() });
+  }
+
+  /**
+   * A workflow read from disk: the agents that asked are gone. An external action stays on screen, for the user to decide
+   * and the next request to take over; a command or a sub-agent is asked about again when it comes up.
+   */
+  private loadApprovals(run: WorkflowRun) {
+    for (const a of run.approvals?.splice(0) ?? []) if (a.external) this.reopenCard(run, a, a.external);
+    // (Cut off right at its end: over, but its list not written yet.)
+    if (run.status !== 'interrupted') this.closeApprovals(run);
+  }
+
+  /**
+   * The workflow is over: external actions the user never answered, or allowed when no agent asked again, were not done.
+   * They go to the denied ones, with the reason, so each can still be allowed ("allow and continue"). False: there was nothing.
+   */
+  private closeApprovals(run: WorkflowRun): boolean {
+    const cards = run.approvals ?? [];
+    const late = (run.config.preApproved ?? []).filter((p) => p.late);
+    this.allowedOnce.delete(run.id);
+    if (!cards.length && !late.length) return false;
+    const missed = (x: { kind: string; target: string; details: string }, o: Pick<DeniedAction, 'agentId' | 'ts' | 'missed' | 'note'>) =>
+      (run.deniedActions ??= []).push({ id: randomUUID().slice(0, 8), kind: x.kind, target: x.target, details: x.details, ...o });
+    for (const a of cards) {
+      for (const c of [...(this.asked.get(a.id)?.calls ?? [])]) c.end({ allow: false, gone: true, message: NO_ANSWER });
+      this.removeCard(run, a.id);
+      if (a.external) missed(a.external, { agentId: a.agentId, ts: now(), missed: 'unanswered' });
+    }
+    for (const p of late) missed(p, { agentId: p.late!.agentId, ts: p.late!.ts, missed: 'late', ...(p.late!.note ? { note: p.late!.note } : {}) });
+    if (late.length) run.config.preApproved = run.config.preApproved!.filter((p) => !p.late);
+    return true;
+  }
+
+  /** A stopped workflow goes on: what closeApprovals listed is open again, the card or the user's late "allow". */
+  private reopenApprovals(run: WorkflowRun) {
+    const list = (run.deniedActions ?? []).filter((d) => d.missed && !d.continuedIn);
+    if (!list.length) return;
+    run.deniedActions = run.deniedActions!.filter((d) => !list.includes(d));
+    for (const d of list) {
+      const x = { kind: d.kind, target: d.target, details: d.details };
+      if (d.missed === 'late') run.config.preApproved = [...(run.config.preApproved ?? []), { ...x, late: { agentId: d.agentId, ts: d.ts, note: d.note } }];
+      else this.reopenCard(run, d, x);
+    }
+  }
+
+  /** Seconds this agent's CLI lets a tool call run, when its definition says so. */
+  private toolTimeout(info: Pick<AgentRunInfo, 'provider'>): number | undefined {
+    const sec = Number(this.d.registry.get(info.provider)?.toolTimeoutSec);
+    return sec > 0 ? sec : undefined;
+  }
+
+  /** `caller`: aborted when nobody waits for the result any more (its connection to the hub closed). */
+  async callTool(secret: string, name: string, args: Record<string, unknown>, caller?: AbortSignal): Promise<string> {
     const s = this.sessions.get(secret);
     if (!s) throw new Error('Aivenue session expired');
     if (s.onTestCall) {
@@ -2005,15 +2195,15 @@ export class Orchestrator {
     // A CLI kept running after its turn (or a leftover background process) can't act on a finished conversation.
     if (!['running', 'paused', 'waiting_human'].includes(run.status) || !['running', 'queued', 'paused'].includes(info.status)) throw new Error('This agent turn has ended; Aivenue tools are no longer available to it');
     if (!this.toolsFor(secret).some((t) => t.name === name)) throw new Error(`Tool ${name} is not available to the ${info.role} role`);
-    const turn = this.agentAborts.get(info.id);
-    const since = now();
-    let text = await this.runTool(run, info, name, args);
-    // The turn that made this call was stopped meanwhile (a message from the user, a pause): nobody reads its result, so
-    // what waits for the agent stays for the next one.
-    if (turn?.signal.aborted) return text;
+    this.wentOn(info);
+    const call: ToolCall = { since: now(), gone: AbortSignal.any([caller, this.agentAborts.get(info.id)?.signal, this.aborts.get(run.id)?.signal].filter((x) => x !== undefined)) };
+    let text = await this.runTool(run, info, name, args, call);
+    // The CLI gave up on this call, or the turn that made it was stopped (a message from the user, a pause): nobody reads
+    // its result, so what waits for the agent stays for the next one.
+    if (call.gone.aborted) return text;
     // Nor does the agent read an approval (Claude Code itself does, as JSON) or the result of a call its CLI gave up on
-    // (some do after 60 s, e.g. when the user took longer to allow it): the next result carries it.
-    if (name === 'approval_prompt' || now() - since > 58000) return text;
+    // without saying so (many do after 60 s, e.g. when the user took longer to allow it): the next result carries it.
+    if (name === 'approval_prompt' || now() - call.since > (this.toolTimeout(info) ?? 60) * 1000 - 2000) return text;
     // Notices about its sub-agents ride along with the parent's next tool result.
     const notes = this.inbox.get(info.id);
     if (notes?.length) {
@@ -2021,8 +2211,9 @@ export class Orchestrator {
       text += `\n\nAIVENUE NOTICE (about your sub-agents; decide: retry it, adjust its task, replace it with another provider, or do it yourself):\n${notes.map((n) => `- ${n}`).join('\n')}`;
     }
     // And Aivenue's own: its work after a compaction, waiting by hand, a background job it found, a job it waits for ended.
-    const own = [...(this.notices.get(info.id) ?? []), this.takeJobNotice(run, info)].filter(Boolean);
+    const own = [...(this.notices.get(info.id) ?? []), ...(this.lateNews.get(info.id)?.values() ?? []), this.takeJobNotice(run, info)].filter(Boolean);
     this.notices.delete(info.id);
+    this.lateNews.delete(info.id);
     if (own.length) text += `\n\nAIVENUE NOTICE:\n${own.join('\n\n')}`;
     const mail = this.takeMail(run, info);
     return mail ? `${text}\n\n${mail}` : text;
@@ -2077,7 +2268,7 @@ export class Orchestrator {
     return notes.length ? ` ${notes.join(' ')} ${OPTIONAL_CORRECTION}` : '';
   }
 
-  private async runTool(run: WorkflowRun, info: AgentRunInfo, name: string, args: Record<string, unknown>): Promise<string> {
+  private async runTool(run: WorkflowRun, info: AgentRunInfo, name: string, args: Record<string, unknown>, call: ToolCall): Promise<string> {
     const sub = this.submissions.get(info.id) ?? {};
     this.submissions.set(info.id, sub);
     if (name.startsWith('submit_')) {
@@ -2140,7 +2331,7 @@ export class Orchestrator {
         return u.verified ? 'Recorded as applied and verified.' : 'Recorded as applied. Report again with verified=true once you checked it.';
       }
       case 'wait_for':
-        return this.waitFor(run, info, args);
+        return this.waitFor(run, info, args, call);
       case 'gpu_status':
         return JSON.stringify(this.resources.gpus());
       case 'gpu_acquire': {
@@ -2282,7 +2473,7 @@ export class Orchestrator {
         return JSON.stringify(this.spawnable(run));
       case 'approval_prompt': {
         // Claude Code's --permission-prompt-tool contract.
-        const d = await this.requestApproval(run, info, String(args.tool_name ?? 'tool'), args.input);
+        const d = await this.requestApproval(run, info, String(args.tool_name ?? 'tool'), args.input, call);
         return JSON.stringify(d.allow ? { behavior: 'allow', updatedInput: args.input ?? {} } : { behavior: 'deny', message: d.message ?? 'The user denied this action.' });
       }
       case 'read_context': {
@@ -2325,29 +2516,35 @@ export class Orchestrator {
         return 'Note shared with all later agents.';
       }
       case 'ask_advisor':
-        return this.askAdvisor(run, info, args);
+        return this.askAdvisor(run, info, args, call);
       case 'confirm_external_action': {
         // Always asked, whatever the permission level: pushes, PRs and comments are visible to others and hard to take back.
         const kind = normalizeKind(String(args.kind ?? 'other'));
         const input = { command: kind, target: String(args.target ?? '').slice(0, 300), details: String(args.details ?? '').slice(0, 4000) };
         // A resumed or repeated turn must not push, publish or comment twice.
         const done = run.sideEffects?.find((e) => e.kind === kind && e.target === input.target && e.details === input.details);
-        if (done) return `already done earlier in this workflow (${new Date(done.ts).toISOString()}): do not do it again.`;
-        const d = await this.requestApproval(run, info, 'external_action', input);
-        if (d.allow) {
-          (run.sideEffects ??= []).push({ kind, target: input.target, details: input.details, agentId: info.id, ts: now() });
+        const at = done && new Date(done.ts).toISOString();
+        // (The agent that was allowed it asks again: it knows whether it did it, and the answer may have been lost on the way.)
+        if (done && done.agentId === info.id) return `The user already allowed this when you asked at ${at}. If you did it then, do not do it again; if that answer never reached you, do it now, exactly as you described.`;
+        if (done) return `already done earlier in this workflow (${at}): do not do it again.`;
+        const d = await this.requestApproval(run, info, 'external_action', input, call);
+        if (d.gone) return d.message!;
+        // (As the user allowed it; once, also when two calls waited for the same answer.)
+        const details = d.allowed ?? input.details;
+        if (d.allow && !run.sideEffects?.some((e) => e.kind === kind && e.target === input.target && e.details === details)) {
+          (run.sideEffects ??= []).push({ kind, target: input.target, details, agentId: info.id, ts: now() });
           this.touch(run);
         }
-        if (!d.allow && !this.aborted(run)) {
+        if (!d.allow) {
           (run.deniedActions ??= []).push({ id: randomUUID().slice(0, 8), agentId: info.id, kind: input.command, target: input.target, details: input.details, note: d.message, ts: now() });
           this.touch(run);
         }
         return d.allow
-          ? `approved${d.message ? ` — the user added: ${d.message}` : ''}. Go ahead with exactly what you described.`
+          ? `approved${d.message ? ` — the user added: ${d.message}` : ''}. ${d.allowed ? `The user allowed it as you described it before: "${d.allowed}". Do exactly that; for anything else ask again.` : 'Go ahead with exactly what you described.'}`
           : `denied${d.message ? `: ${d.message}` : ''}. Do not do it (nor a variant of it); say in your report that it was skipped.`;
       }
       case 'capture_screenshot':
-        return this.screenshot(run, info, args);
+        return this.screenshot(run, info, args, call);
       case 'graph_query':
       case 'graph_path':
       case 'graph_explain': {
@@ -2376,11 +2573,11 @@ export class Orchestrator {
       case 'list_agents':
         return agentsList(run, info.id, now());
       case 'spawn_subagent':
-        return this.spawnSubagent(run, info, args);
+        return this.spawnSubagent(run, info, args, call);
       case 'wait_subagent':
-        return this.waitSubagent(run, info, args);
+        return this.waitSubagent(run, info, args, call);
       case 'send_message':
-        return this.sendMessage(run, info, args);
+        return this.sendMessage(run, info, args, call);
     }
     throw new Error(`Unknown tool ${name}`);
   }
@@ -2536,7 +2733,7 @@ export class Orchestrator {
   }
 
   /** `capture_screenshot`: render a page headlessly into <cwd>/.aivenue/screenshots and show it in the conversation. */
-  private async screenshot(run: WorkflowRun, info: AgentRunInfo, args: Record<string, unknown>): Promise<string> {
+  private async screenshot(run: WorkflowRun, info: AgentRunInfo, args: Record<string, unknown>, call: ToolCall): Promise<string> {
     const target = String(args.target ?? '').trim();
     if (!target) throw new Error('target is required');
     const cwd = run.config.cwd;
@@ -2548,7 +2745,7 @@ export class Orchestrator {
       const level = run.config.permission ?? 'auto';
       if (level === 'plan') throw new Error('In plan (read-only) mode only local pages and files in the working folder can be captured.');
       if (level === 'ask') {
-        const d = await this.requestApproval(run, info, 'capture_screenshot', { target });
+        const d = await this.requestApproval(run, info, 'capture_screenshot', { target }, call);
         if (!d.allow) throw new Error(d.message ?? 'The user denied this screenshot.');
       }
     }
@@ -2703,6 +2900,7 @@ export class Orchestrator {
       this.updateOutputs(run);
       this.graphifyEnd(run);
       this.baselines.delete(run.id);
+      this.closeApprovals(run);
       run.pending = undefined;
       run.endedAt = now();
       this.aborts.delete(run.id);
@@ -3855,6 +4053,7 @@ export class Orchestrator {
 
   private onAgentEvent(run: WorkflowRun, info: AgentRunInfo, e: AgentEvent, isUpdate: boolean) {
     this.d.store.appendEvent(run.id, info.id, e, isUpdate);
+    if (!isUpdate && (e.kind === 'message' || e.kind === 'thinking')) this.wentOn(info);
     info.lastEventAt = now();
     if (e.kind === 'tool' || e.files?.length) run.lastProgressAt = now();
     if (!isUpdate && e.usage?.costUsd) info.costUsd = (info.costUsd ?? 0) + e.usage.costUsd;
@@ -3946,7 +4145,7 @@ export class Orchestrator {
     return P.subagentBlock(run.config.subagents, depth, this.spawnable(run));
   }
 
-  private async spawnSubagent(run: WorkflowRun, parent: AgentRunInfo, args: Record<string, unknown>): Promise<string> {
+  private async spawnSubagent(run: WorkflowRun, parent: AgentRunInfo, args: Record<string, unknown>, call: ToolCall): Promise<string> {
     const provider = String(args.provider ?? '');
     const task = String(args.task ?? '').trim();
     const cfg = run.config.subagents;
@@ -3986,7 +4185,7 @@ export class Orchestrator {
         mode,
         task: task.slice(0, 1500),
         ...(spec?.approvals?.type === 'fallback' ? { note: L(spec.approvals.zh, spec.approvals.en) } : {}),
-      });
+      }, call);
       if (!d.allow) throw new Error(d.message ?? 'The user did not allow this sub-agent.');
     }
     const title = typeof args.title === 'string' && args.title.trim() ? args.title.replace(/\s+/g, ' ').trim().slice(0, 60) : undefined;
@@ -4173,13 +4372,13 @@ export class Orchestrator {
 
   /**
    * Wait for `done` or `ready`, at most `ms`. A message for the waiting agent ends the wait early: an agent that waits
-   * for a sub-agent still hears its question, and two that wait for each other do not hang.
+   * for a sub-agent still hears its question, and two that wait for each other do not hang. So does its CLI giving up.
    */
-  private async waitOrMail(run: WorkflowRun, info: AgentRunInfo, ms: number, o: { done?: Promise<unknown>; ready?: () => boolean }) {
+  private async waitOrMail(run: WorkflowRun, info: AgentRunInfo, ms: number, call: ToolCall, o: { done?: Promise<unknown>; ready?: () => boolean }) {
     const until = now() + ms;
     let over = false;
     const watch = async () => {
-      while (!over && now() < until && !o.ready?.() && !this.mail.get(info.id)?.length && !this.aborted(run) && !this.stoppedByUser.has(info.id)) await sleep(Math.min(250, until - now()));
+      while (!over && now() < until && !o.ready?.() && !this.mail.get(info.id)?.length && !call.gone.aborted && !this.stoppedByUser.has(info.id)) await sleep(Math.min(250, until - now()));
     };
     await Promise.race([watch(), ...(o.done ? [o.done] : [])]);
     over = true;
@@ -4198,7 +4397,7 @@ export class Orchestrator {
    * `send_message`: one agent tells, asks or hands work to another it works with (agentMessages.ts relation). Only the
    * new text goes over, never the context again. A running agent is not interrupted for it.
    */
-  private async sendMessage(run: WorkflowRun, info: AgentRunInfo, args: Record<string, unknown>): Promise<string> {
+  private async sendMessage(run: WorkflowRun, info: AgentRunInfo, args: Record<string, unknown>, call: ToolCall): Promise<string> {
     const text = String(args.message ?? '').trim();
     if (!text) throw new Error('message is required');
     if (text.length > MESSAGE_CHARS) throw new Error(`The message has ${text.length} characters, the limit is ${MESSAGE_CHARS}: say the point, and name the file or record that has the rest.`);
@@ -4213,7 +4412,7 @@ export class Orchestrator {
     const role = roles.find((r) => r.role === to.toLowerCase().replace(/[\s-]+/g, '_') || r.role === (target?.answersAs ?? target?.role));
     // A thank-you or a note would only start another turn there: nobody is working in that role to read it.
     if (role && (args.kind === 'note' || (asked && args.kind !== 'question'))) throw new Error(`The ${roleName(role.role)} is not working now and reads nothing. To ask it something, send kind "question".`);
-    if (role) return this.askRole(run, info, role, text, args.kind === 'task');
+    if (role) return this.askRole(run, info, role, text, args.kind === 'task', call);
     const rel = target && relation(info, target);
     if (!target || !rel) {
       const may = [...reachable(run, info).map((a) => `- ${describe(info, a)}`), ...roles.map((r) => `- "${r.role}", with a question`)];
@@ -4233,7 +4432,7 @@ export class Orchestrator {
     const msg = this.post(run, { from: info.id, to: target.id, kind, text, ...(answers ? { replyTo: answers.id } : {}) });
     // Work that moves between two sub-agents: the agent that divided it needs to know.
     if (kind === 'task' && rel === 'sibling') this.notifyParent(run, info, `sub-agent ${info.id} handed work to sub-agent ${target.id}: ${oneLine(text, 300)}`);
-    return kind === 'question' ? this.waitAnswer(run, info, msg) : JSON.stringify({ message_id: msg.id, status: 'sent' });
+    return kind === 'question' ? this.waitAnswer(run, info, msg, call) : JSON.stringify({ message_id: msg.id, status: 'sent' });
   }
 
   /** Whether a provider's CLI can go on in an earlier conversation. */
@@ -4247,8 +4446,7 @@ export class Orchestrator {
    * answers from the plan, its latest review and the code. The next question of the same agent goes into that same short
    * conversation, alone. The role's own conversation is left as it is (long, and its cache has gone cold).
    */
-  private async askRole(run: WorkflowRun, info: AgentRunInfo, who: ReturnType<typeof askable>[number], question: string, isTask: boolean): Promise<string> {
-    const since = now();
+  private async askRole(run: WorkflowRun, info: AgentRunInfo, who: ReturnType<typeof askable>[number], question: string, isTask: boolean, call: ToolCall): Promise<string> {
     const name = roleName(who.role);
     const provider = who.cfg.provider;
     const answered = () => Object.values(run.agents).filter((a) => a.answersAs);
@@ -4264,7 +4462,7 @@ export class Orchestrator {
     const hit = await this.capHit(provider);
     if (hit) throw new Error(`The ${name} cannot answer now: ${this.capText(provider, hit)}. Decide yourself, and say in your summary what you assumed.`);
     if ((run.config.permission ?? 'auto') === 'ask') {
-      const d = await this.requestApproval(run, info, 'ask_role', { to: `${roleLabel(who.role)} (${this.providerName(provider)})`, question });
+      const d = await this.requestApproval(run, info, 'ask_role', { to: `${roleLabel(who.role)} (${this.providerName(provider)})`, question }, call);
       if (!d.allow) throw new Error(d.message ?? 'The user did not allow this question.');
     }
     // Another call may have asked meanwhile, or the user stopped it.
@@ -4325,21 +4523,21 @@ export class Orchestrator {
         this.touch(run);
       });
     this.agentDone.set(child.id, done);
-    return this.waitAnswer(run, info, q, since);
+    return this.waitAnswer(run, info, q, call);
   }
 
   /**
-   * Wait for the answer to a question, up to ~50 s from `since` (the start of the call: some CLIs give up on one after
-   * 60 s); the answer itself comes as mail, with this result (callTool).
+   * Wait for the answer to a question, up to ~50 s from the start of the call (some CLIs give up on one after 60 s); the
+   * answer itself comes as mail, with this result (callTool).
    */
-  private async waitAnswer(run: WorkflowRun, info: AgentRunInfo, q: AgentMessage, since = now()): Promise<string> {
+  private async waitAnswer(run: WorkflowRun, info: AgentRunInfo, q: AgentMessage, call: ToolCall): Promise<string> {
     const target = run.agents[q.to];
     const answer = () => run.messages?.find((m) => m.replyTo === q.id);
     if (!answer() && !target.endedAt) {
       info.waiting = target.title ? L(`等「${target.title}」回覆`, `Waiting for "${target.title}" to answer`) : L(`等 ${this.label(target)} 回覆`, `Waiting for ${this.label(target)} to answer`);
       this.touch(run);
       try {
-        await this.waitOrMail(run, info, Math.max(0, 50000 - (now() - since)), { ready: () => !!answer() || !!target.endedAt });
+        await this.waitOrMail(run, info, Math.max(0, 50000 - (now() - call.since)), call, { ready: () => !!answer() || !!target.endedAt });
       } finally {
         info.waiting = undefined;
         this.touch(run);
@@ -4354,10 +4552,15 @@ export class Orchestrator {
 
   /**
    * An agent ended: whoever still waits for its answer, or sent it something it never dealt with, is told. What it still
-   * asked the user to allow is withdrawn.
+   * asked the user to allow is withdrawn; an external action stays until the workflow ends (another agent may ask for it).
    */
   private closeMail(run: WorkflowRun, info: AgentRunInfo) {
-    for (const a of run.approvals ?? []) if (a.agentId === info.id) this.approvalWaiters.get(a.id)?.({ allow: false, message: 'This agent turn has ended.', gone: true });
+    for (const a of (run.approvals ?? []).filter((x) => x.agentId === info.id)) {
+      for (const c of [...(this.asked.get(a.id)?.calls ?? [])]) c.end({ allow: false, message: 'This agent turn has ended.', gone: true });
+      if (a.external) a.abandoned = true;
+      else this.removeCard(run, a.id);
+      this.touch(run);
+    }
     const unread = this.mail.get(info.id) ?? [];
     this.mail.delete(info.id);
     for (const m of run.messages ?? []) {
@@ -4384,13 +4587,13 @@ export class Orchestrator {
     return res;
   }
 
-  private async waitSubagent(run: WorkflowRun, info: AgentRunInfo, args: Record<string, unknown>): Promise<string> {
+  private async waitSubagent(run: WorkflowRun, info: AgentRunInfo, args: Record<string, unknown>, call: ToolCall): Promise<string> {
     const id = String(args.subagent_id ?? '');
     const child = run.agents[id];
     // Also used to collect advice that took longer than ask_advisor waits.
     if (!child || (child.role !== 'subagent' && child.role !== 'advisor')) throw new Error(`Unknown subagent_id ${id}`);
     const timeout = Math.min(Math.max(Number(args.timeout_sec) || 50, 1), 55) * 1000;
-    if (child.status === 'running' || child.status === 'queued') await this.waitOrMail(run, info, timeout, { done: this.agentDone.get(id) });
+    if (child.status === 'running' || child.status === 'queued') await this.waitOrMail(run, info, timeout, call, { done: this.agentDone.get(id) });
     const finished = child.status !== 'running' && child.status !== 'queued';
     return JSON.stringify({
       subagent_id: id,
@@ -5299,7 +5502,7 @@ export class Orchestrator {
    * `ask_advisor`: a stronger (possibly other-vendor) model reads the whole situation and advises.
    * Runs as a read-only child agent; its advice also becomes a shared note.
    */
-  private async askAdvisor(run: WorkflowRun, asker: AgentRunInfo, args: Record<string, unknown>): Promise<string> {
+  private async askAdvisor(run: WorkflowRun, asker: AgentRunInfo, args: Record<string, unknown>, call: ToolCall): Promise<string> {
     const cfg = run.config.advisor!;
     const question = String(args.question ?? '').trim();
     if (!question) throw new Error('question is required');
@@ -5346,7 +5549,7 @@ export class Orchestrator {
       });
     this.agentDone.set(child.id, done);
     // Most advice arrives within a tool call's time limit; otherwise hand back an id to wait on.
-    await this.waitOrMail(run, asker, 55000, { done });
+    await this.waitOrMail(run, asker, 55000, call, { done });
     if (child.status === 'running' || child.status === 'queued') {
       return JSON.stringify({ advisor_id: child.id, status: 'running', hint: `The advisor is still thinking. Call wait_subagent {"subagent_id": "${child.id}"} to get the advice.` });
     }
@@ -5446,11 +5649,11 @@ export class Orchestrator {
   }
 
   /** wait_for: check a condition every interval until it holds (then lock GPUs if asked), up to ~50 s per call. */
-  private async waitFor(run: WorkflowRun, info: AgentRunInfo, args: Record<string, unknown>): Promise<string> {
+  private async waitFor(run: WorkflowRun, info: AgentRunInfo, args: Record<string, unknown>, call: ToolCall): Promise<string> {
     const wid = typeof args.wait_id === 'string' ? args.wait_id.trim() : '';
     const asked = wid ? run.messages?.find((m) => m.id === wid && m.from === info.id) : undefined;
     if (asked && asked.kind !== 'question') return JSON.stringify({ message_id: asked.id, status: 'sent', hint: 'It was no question: no answer will come.' });
-    if (asked) return this.waitAnswer(run, info, asked);
+    if (asked) return this.waitAnswer(run, info, asked, call);
     let w = wid ? run.waits?.find((x) => x.id === wid) : undefined;
     if (wid && !w) throw new Error(`Unknown wait_id ${wid}`);
     if (!w) {
@@ -5467,7 +5670,7 @@ export class Orchestrator {
     info.waiting = L(`等待條件：${w.check.slice(0, 80)}${w.gpus ? `（之後鎖定 ${w.gpus} 張 GPU）` : ''}`, `Waiting for: ${w.check.slice(0, 80)}${w.gpus ? ` (then lock ${w.gpus} GPU)` : ''}`);
     this.touch(run);
     try {
-      while (w.state === 'waiting' && !this.aborted(run) && !this.stoppedByUser.has(info.id)) {
+      while (w.state === 'waiting' && !call.gone.aborted && !this.stoppedByUser.has(info.id)) {
         if (now() > w.timeoutAt) {
           w.state = 'timeout';
           break;
@@ -5498,7 +5701,7 @@ export class Orchestrator {
           this.touch(run);
         }
         if (w.state !== 'waiting' || now() >= until || this.mail.get(info.id)?.length) break;
-        await this.waitOrMail(run, info, Math.max(500, Math.min(until, (w.lastCheck ?? now()) + w.intervalSec * 1000, w.timeoutAt) - now()), {});
+        await this.waitOrMail(run, info, Math.max(500, Math.min(until, (w.lastCheck ?? now()) + w.intervalSec * 1000, w.timeoutAt) - now()), call, {});
       }
     } finally {
       info.waiting = undefined;
