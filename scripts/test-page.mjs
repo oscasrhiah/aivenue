@@ -37,9 +37,14 @@ function standInHub(data) {
     },
     'providers.list': () => data.providers ?? [],
     'providers.models': () => [],
+    'providers.setSharedOnly': ({ id, on }) => {
+      data.providers = data.providers.map((p) => (p.spec.id === id ? { ...p, sharedOnly: on || undefined } : p));
+      window.push('providers', data.providers);
+    },
     'presets.list': () => [],
     'workflows.list': lists,
     'workflows.get': ({ id }) => data.runs.find((r) => r.id === id),
+    'workflows.cost': ({ id }) => data.costs[id],
     'workflows.preflight': ({ config }) => config.extraDirs.map((d) => ({ level: 'error', area: 'path', message: `找不到額外資料夾：${d}` })),
     'workflows.rename': ({ id, title }) => {
       data.runs.find((r) => r.id === id).config.title = title;
@@ -105,7 +110,7 @@ test.after(async () => {
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
 });
 
-const KEYS = { Tab: 9, Enter: 13, Escape: 27, ArrowDown: 40, F2: 113 };
+const KEYS = { Tab: 9, Enter: 13, Escape: 27, Space: 32, ArrowDown: 40, F2: 113 };
 let pages = 0;
 /** The page at `hash` in a window `width` wide, on a stand-in hub with `data`. */
 async function open(data, { width = 1300, hash = '#/new' } = {}) {
@@ -133,9 +138,10 @@ async function open(data, { width = 1300, hash = '#/new' } = {}) {
     async press(...keys) {
       for (const k of keys) {
         const key = k.replace('Shift+', '');
-        for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode: KEYS[key], modifiers: k === key ? 0 : 8, ...(type === 'keyDown' && key === 'Enter' ? { text: '\r' } : {}) });
+        for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key: key === 'Space' ? ' ' : key, code: key, windowsVirtualKeyCode: KEYS[key], modifiers: k === key ? 0 : 8, ...(type === 'keyDown' ? { text: { Enter: '\r', Space: ' ' }[key] } : {}) });
       }
     },
+    width: (width) => cdp.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false }),
     type: (text) => cdp.send('Input.insertText', { text }),
     /** Text an input method still composes (type() then ends it). */
     compose: (text) => cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length }),
@@ -287,6 +293,71 @@ test('工作流設定收起來的段落：裡面有要你看的事就自己展�
   await p.until(`!!${row('預檢與試跑')}.querySelector('.btn')`);
   await p.at(`${row('預檢與試跑')}.querySelector('.btn').click()`);
   await p.until(`${ROWS}[7] === '+預檢與試跑：1 個錯誤' && ${ROWS}[1] === '+額外資料夾：1 個，和預設不同'`);
+});
+
+test('供應商頁：Claude Code 有「只用 Aivenue 分享的 MCP 與 Skill」開關，Codex 的寫出它真正關掉什麼，沒有這種參數的不顯示；用鍵盤開關，另一個視窗改了也跟著變', onPage, async () => {
+  const run = { common: [], sharedOnly: { args: [['--x']] } };
+  const providers = [provider('claude', 'Claude Code', { run, output: 'claude-stream' }), provider('codex', 'Codex', { run, output: 'codex-jsonl' }), provider('qwen', 'Qwen Code', { run: { common: [] }, output: 'claude-stream' })].map((p) => ({ ...p, authMode: 'subscription' }));
+  const p = await open({ runs: [], providers }, { hash: '#/settings/providers' });
+  await p.until("document.querySelectorAll('.prow-toggle').length === 3");
+  await p.at("document.querySelectorAll('.prow-toggle').forEach((b) => b.click())");
+  const rows = "[...document.querySelectorAll('.prow')].map((r) => r.querySelector('.sub-switch')?.firstChild.firstChild.textContent)";
+  await p.until(`${rows}[0]`);
+  assert.deepEqual(await p.at(rows), ['只用 Aivenue 分享的 MCP 與 Skill', '不載入你自己的 plugin 與 ChatGPT App', null]);
+  const input = "document.querySelector('.prow [role=switch]')";
+  assert.deepEqual(await p.at(`[${input}.checked, ${input}.ariaLabel]`), [false, 'Claude Code：只用 Aivenue 分享的 MCP 與 Skill']);
+  await p.at(`${input}.focus()`);
+  await p.press('Space');
+  await p.until(`${input}.checked`);
+  assert.deepEqual(await p.at('window.hub.providers.map((x) => !!x.sharedOnly)'), [true, false, false]);
+  await p.at("window.push('providers', window.hub.providers.map((x) => ({ ...x, sharedOnly: undefined })))");
+  await p.until(`!${input}.checked`);
+});
+
+test('成本分解：角色表有「模型呼叫」，不完整的寫「至少」、沒回報的寫「未知」；另外兩列寫出工具說明和 CLI 自帶的內容，都標明是估算；以前的紀錄看起來和原本一樣；窄視窗的文字不會被切掉，表也不用左右捲', onPage, async () => {
+  const seen = { uncachedInput: 100800, cachedInput: 519100, output: 12600, reasoning: 2700, events: 1, costUsd: 0 };
+  const line = (role, calls) => ({ key: role, role, agents: 1, agentMs: 1000, observed: seen, promptTokens: 500, turns: 1, ...(calls ? { calls } : {}) });
+  const blocks = [...Array(14)].map((_, i) => ({ key: `shared.x${i}`, chars: 400, tokens: 100, turns: 2 }));
+  const cost = (rows, starts) => ({ wallMs: 1000, agentMs: 1000, waitingMs: 0, rows, models: [], total: seen, blocks, cut: [], turns: 3, ...(starts ? { starts } : {}) });
+  const costs = {
+    now: cost([{ ...line('planner', { n: 14, unknown: 0 }), key: 'answer@planner' }, line('subagent', { n: 12, unknown: 1 }), line('verifier', { n: 0, unknown: 1 })], { turns: 3, tools: { tokens: 1500, turns: 3 }, cli: { tokens: 6900, turns: 2 } }),
+    silent: cost([line('executor', { n: 0, unknown: 1 })], { turns: 1, tools: { tokens: 1500, turns: 1 }, cli: { tokens: 0, turns: 0 } }),
+    before: cost([line('executor')]),
+  };
+  const data = { runs: Object.keys(costs).map((id) => chat(id, id)), costs };
+  let p = await open(data, { width: 1440, hash: '#/run/now' });
+  const shown = async (id) => {
+    await p.at(`location.hash = '#/run/${id}'`);
+    await p.until(`document.querySelector('.title-text')?.textContent === '${id}'`);
+    await p.at("document.querySelector('.topbar [aria-haspopup=menu]').click()");
+    await p.until("[...document.querySelectorAll('[role=menuitem]')].some((b) => b.textContent.startsWith('成本分解') && (b.click(), true))");
+    await p.until("!!document.querySelector('.cost-blocks li')");
+    return p.at("({ head: [...document.querySelectorAll('.cost-table th')].map((x) => x.textContent).slice(0, 3), calls: [...document.querySelectorAll('[data-label=模型呼叫]')].map((x) => x.textContent), rows: [...document.querySelectorAll('.cost-blocks li')].map((x) => x.children[1].textContent + '：' + x.children[2].textContent), note: document.querySelector('.cost-blocks').previousSibling.textContent })");
+  };
+  const now = await shown('now');
+  assert.deepEqual(now.head, ['角色', '次數', '模型呼叫']);
+  assert.deepEqual(now.calls, ['14', '至少 12', '未知', '至少 26']);
+  assert.deepEqual([now.rows.length, ...now.rows.slice(0, 3)], [14, 'CLI 自帶的內容：約 6.9k tokens，佔 70%，2 次，另 1 次未知', 'Aivenue 的工具說明：最多 1.5k tokens，佔 15%，3 次', 'shared.x0：100 tokens，佔 1%，2 次']);
+  assert.match(now.note, /估算，不是計費/);
+  await p.at("[...document.querySelectorAll('.cost-window .hint-more')].at(-1).click()");
+  assert.match(await p.until("document.querySelector('.cost-window .hint-rest')?.textContent"), /每次呼叫模型都會再讀一次，大多來自快取，所以不是花費或額度的占比/);
+  await p.width(290);
+  assert.deepEqual(await p.at("[...document.querySelectorAll('.cost-blocks li > :last-child')].filter((x) => x.scrollWidth > x.clientWidth || x.getBoundingClientRect().right > innerWidth).map((x) => x.textContent)"), []);
+  await p.width(1440);
+  await p.press('Escape');
+  const silent = await shown('silent');
+  assert.deepEqual([silent.calls, silent.rows.at(-1)], [['未知', '未知'], 'CLI 自帶的內容：未知']);
+  await p.press('Escape');
+  const before = await shown('before');
+  assert.deepEqual([before.head, before.calls, before.rows.length, before.rows[0]], [['角色', '次數', '耗時'], [], 12, 'shared.x0：100 tokens，佔 7%，2 次']);
+  assert.equal(before.note, 'Aivenue 組裝的估算');
+  // The one column more fits a narrow window too, in the longer language. (A font of the same widths on every system.)
+  p = await open({ ...data, settings: { locale: 'en', theme: 'light', accent: '#3156c6' } }, { width: 1000, hash: '#/run/now' });
+  await p.at("document.head.insertAdjacentHTML('beforeend', '<style>* { font-family: Arial, Liberation Sans, sans-serif !important }</style>')");
+  await p.at("document.querySelector('.topbar [aria-haspopup=menu]').click()");
+  await p.until("[...document.querySelectorAll('[role=menuitem]')].some((b) => b.textContent.startsWith('Cost breakdown') && (b.click(), true))");
+  await p.until("!!document.querySelector('.cost-blocks li')");
+  assert.deepEqual(await p.at("[document.querySelectorAll('.cost-table th')[2].textContent, document.querySelector('.cost-table-wrap').scrollWidth - document.querySelector('.cost-table-wrap').clientWidth]"), ['Model calls', 0]);
 });
 
 // No page shows this view at the moment, so it is drawn without a browser.

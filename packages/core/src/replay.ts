@@ -123,6 +123,7 @@ export const SAME_TWICE = new Set([
   'providers.delete',
   'providers.setOrder',
   'providers.setColor',
+  'providers.setSharedOnly',
   'providers.setQuotaCap',
   'providers.removeAccount',
   'providers.reset',

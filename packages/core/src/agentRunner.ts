@@ -31,6 +31,8 @@ export interface RunAgentOptions {
   bridge?: BridgeLaunch;
   tmpDir: string;
   onEvent: (e: AgentEvent, isUpdate: boolean) => void;
+  /** Each model call its output shows, with what it read (see ParserSink). */
+  onCall?: (input?: number) => void;
   signal: AbortSignal;
   /** Continue event numbering (when one agent node spans several CLI invocations). */
   seqStart?: number;
@@ -416,7 +418,7 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
   // ---- keep-alive: CLIs that take one message per stdin line stay running between turns of a session ----
   const persistent = o.keepAlive && spec.run.persistent && spec.run.prompt === 'stdin' ? spec.run.persistent : undefined;
   const fingerprint = persistent
-    ? JSON.stringify([spec.id, o.model ?? '', o.effort ?? '', modeKey, o.cwd, (o.mcpServers ?? []).map((s) => s.name).sort(), instructions ?? '', Object.keys(o.auth?.env ?? {}).sort(), !!o.bridge, o.advisorModel ?? '', extraDirs])
+    ? JSON.stringify([spec.id, o.model ?? '', o.effort ?? '', modeKey, o.cwd, (o.mcpServers ?? []).map((s) => s.name).sort(), instructions ?? '', Object.keys(o.auth?.env ?? {}).sort(), o.auth?.args ?? [], !!o.bridge, o.advisorModel ?? '', extraDirs])
     : '';
   const pooled = persistent && canResume ? o.keepAlive!.pool.take(o.resumeSessionId!, fingerprint) : undefined;
   if (persistent && !pooled) args.push(...renderGroups(persistent.args, tokens));
@@ -428,6 +430,9 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
       ? `↻ ${spec.command} ${L('（沿用執行中的 CLI，不重新啟動）', '(reusing the running CLI, no restart)')}`
       : `${canResume ? '↻' : '$'} ${spec.command} ${args.map((a) => (a.length > 60 ? a.slice(0, 57) + '…' : a)).join(' ')}`,
   });
+  // The user wants their own MCP servers and skills left out, but this version of the CLI does not know how: said, not passed over.
+  const unknown = (o.auth?.args ?? []).flat().filter((a) => a.startsWith('?--') && !args.includes(a.slice(1))).map((a) => a.slice(1));
+  if (unknown.length) emit({ kind: 'info', text: L(`這一版 ${spec.name} 不認得 ${unknown.join('、')}，這次仍會載入你自己的 MCP 與 Skill`, `This version of ${spec.name} does not know ${unknown.join(', ')}, so your own MCP servers and skills are still loaded this time`) });
 
   let turnEnded: (() => void) | undefined;
   // (A kept CLI was understood in an earlier turn: the same program.)
@@ -448,6 +453,7 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
       if (files?.length) e.files = files;
       o.onEvent(e, true);
     },
+    call: o.onCall,
   }, o.cwd);
   /** The first lines, as long as not one was understood. */
   const first: string[] = [];

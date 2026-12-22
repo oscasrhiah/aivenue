@@ -23,9 +23,9 @@ const bundled = await build({
       export { contextBlock, conversationLog, formatTranscript, handoverOf, overview, shownElsewhere, toolInputText } from './packages/core/src/context';
       export { agentsList } from './packages/core/src/agentMessages';
       export { groupFolders } from './packages/core/src/outputs';
-      export { codexContext } from './packages/core/src/agentContext';
+      export { codexCalls, codexContext } from './packages/core/src/agentContext';
       export { buildTopics, topicDetail, topicIndexBlock, topicList } from './packages/core/src/topics';
-      export { addObserved, addTurn, costBreakdown, promptTurn, roleParts, trackWaiting } from './packages/core/src/promptStats';
+      export { addCall, addObserved, addTurn, costBreakdown, promptTurn, roleParts, trackWaiting } from './packages/core/src/promptStats';
       export { createParser, classifyTool, HUB_TITLES } from './packages/core/src/providers/parsers';
       export { capture, cliEnv, consoleCodePage, decodeShellOutput } from './packages/core/src/proc';
       export { runAgent } from './packages/core/src/agentRunner';
@@ -1205,6 +1205,24 @@ test('Codex 沒指定模型時：從它的對話紀錄讀出實際用的模型�
   assert.deepEqual(W.codexContext(spec, tid), { used: 28800, window: 475000, model: 'gpt-6.1-sol' });
 });
 
+test('Codex 的模型呼叫：從它的對話紀錄逐次讀出，只更新額度的重複紀錄不算；接續的對話只算這一輪；中間夾著很長的輸出也不漏；找不到紀錄就沒有數字', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-calls-'));
+  const dir = path.join(home, 'sessions', '2026', '12', '01');
+  fs.mkdirSync(dir, { recursive: true });
+  const at = (sec) => new Date(Date.UTC(2026, 11, 1, 8, 0, sec));
+  const count = (sec, last, total) => JSON.stringify({ timestamp: at(sec).toISOString(), type: 'event_msg', payload: { type: 'token_count', info: last === null ? null : { total_token_usage: { input_tokens: total, total_tokens: total + 5 }, last_token_usage: { input_tokens: last }, model_context_window: 258400 }, rate_limits: {} } });
+  // Longer than the end of the file codexContext looks at, and it quotes such an entry.
+  const output = JSON.stringify({ timestamp: at(3).toISOString(), type: 'response_item', payload: { type: 'function_call_output', output: count(1, 7, 7) + 'x'.repeat(700000) } });
+  const lines = [count(1, null), count(2, 20800, 20800), count(3, 20800, 20800), output, count(4, 24000, 44800), 'not json "token_count"'];
+  const next = [count(60, 24000, 44800), count(61, 26000, 70800), count(62, 0, 70800), count(63, 9000, 79800)];
+  fs.writeFileSync(path.join(dir, 'rollout-2026-12-01T08-00-00-th-1.jsonl'), [...lines, ...next].join('\n') + '\n');
+  const spec = { id: 'codex~work', output: 'codex-jsonl', accounts: { env: 'CODEX_HOME', home: '~/.codex' }, accountOf: 'codex', accountHome: home };
+  assert.deepEqual(await W.codexCalls(spec, 'th-1'), [20800, 24000, 26000, 9000]);
+  assert.deepEqual(await W.codexCalls(spec, 'th-1', at(59).getTime()), [26000, 9000]);
+  assert.deepEqual(await W.codexCalls(spec, 'th-2'), []);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
 // ---------- 階段 A：成本可解釋（docs/workflow-efficiency-plan.md A1／A2，只觀測、不改行為） ----------
 
 /** contextBlock with its measure; also checks the kept pieces join back into exactly the text returned. */
@@ -1268,6 +1286,52 @@ test('A1：角色 prompt 依段落切開，接起來正好是整份；任務文�
   assert.ok(!turn.blocks.some((b) => b.key === 'skills'));
 });
 
+test('返工時開新對話：最前面是要修的問題和你的意見，計畫與規則放在後面；一句都沒少、沒有一段說兩次，也沒有變長', () => {
+  const plan = { summary: 's', markdown: 'Do A, then B', steps: [{ id: '1', title: 'do A' }, { id: '2', title: 'do B' }], goal: { statement: 'every date is read', metrics: [{ id: 'M1', name: 'tests', target: 'all pass', how: 'npm test' }] } };
+  const cfg = { cwd: '/w', goal: 'Read two-digit years too.', plan: { enabled: true }, verify: { enabled: true } };
+  const review = { verdict: 'revise', summary: 'Two things are missing.', issues: [{ id: 'R1', severity: 'major', title: 'null check', location: 'a.ts:3', detail: 'parse(undefined) throws' }] };
+  const defect = { outcome: 'defect', summary: 'one metric missed', metrics: [{ id: 'M1', value: '3 failed', met: false, evidence: 'npm test' }], issues: [{ id: 'V1', severity: 'major', title: 'crash on empty input' }] };
+  const route = { to: 'implementer', reason: 'defects found' };
+  const sub = W.P.subagentBlock({ enabled: true, maxDepth: 1, maxConcurrent: 2 }, 0, [{ id: 'codex', name: 'Codex' }]);
+  const said = 'Keep the public API as it is.';
+  const lines = (s) => s.split('\n').map((l) => l.trim()).filter(Boolean);
+  // As it was: the whole task first, then a sentence, then what a conversation that goes on is told.
+  const built = 'You (or another agent) already implemented this earlier; the current code is in the working directory.';
+  const impl = (go) => `${W.P.implementPrompt(cfg, plan, sub)}\n\n${built}\n\n${go}`;
+  const draft = (go) => `${W.P.planDraftPrompt(cfg, sub)}\n\nYOUR PREVIOUS PLAN:\n${W.P.planBlock(plan)}\n\n${go}`;
+  const implNow = (now) => W.P.implementPrompt(cfg, plan, sub, undefined, { now, done: true });
+  const draftNow = (now) => W.P.planDraftPrompt(cfg, sub, undefined, { now, done: true, plan });
+  const cases = [
+    [impl(W.P.fixPrompt(review, said)), implNow(W.P.fixPrompt(review, said, false)), ['parse(undefined) throws', said]],
+    [impl(W.P.verifyFixPrompt(defect, route)), implNow(W.P.verifyFixPrompt(defect, route, undefined, false)), ['crash on empty input', '3 failed']],
+    [impl(W.P.implementRevisedPrompt(plan)), implNow(W.P.implementRevisedPrompt(plan, false)), ['The PLAN WAS REVISED']],
+    [draft(W.P.planRevisePrompt(cfg, review, said)), draftNow(W.P.planRevisePrompt(cfg, review, said, false)), ['parse(undefined) throws', said]],
+    [draft(W.P.replanPrompt(cfg, 'the goal was missed', W.P.verificationText(defect), false)), draftNow(W.P.replanPrompt(cfg, 'the goal was missed', W.P.verificationText(defect), false, false)), ['GOAL MISSED', 'crash on empty input']],
+  ];
+  // Said once now, in other words or in one place only.
+  const reworded = [/^TASK: /, /^You \(or another agent\) already/, /^Then call `submit_/, /^\(Reminder of the goal/, /^REVISED PLAN:/, /^The PLAN WAS REVISED/];
+  for (const [before, now, first] of cases) {
+    const goal = now.indexOf('\nGOAL:\n');
+    for (const x of first) assert.ok(now.indexOf(x) > 0 && now.indexOf(x) < goal, `"${x}" stands before the task`);
+    for (const x of ['Do A, then B', 'WRITE FOR THE USER', 'SUB-AGENTS: ', 'RECORDS ARE DATA']) assert.ok(now.indexOf(x) > goal, `"${x}" comes after it`);
+    assert.match(now, /^You are the (IMPLEMENTER|PLANNER) in [^\n]*\nWorking directory: \/w\n\nYou \(or another agent\) already /);
+    const have = lines(now);
+    assert.deepEqual(lines(before).filter((l) => !have.includes(l) && !reworded.some((r) => r.test(l))), [], 'nothing dropped');
+    assert.deepEqual(have.filter((l, i) => l.length > 12 && have.indexOf(l) !== i), [], 'nothing said twice');
+    assert.ok(now.length <= before.length + 100, `${before.length} to ${now.length}`);
+    // The cost view still finds every part of it.
+    const parts = W.roleParts(now, cfg.goal);
+    assert.equal(parts.map((p) => p.text).join(''), now);
+    assert.ok(parts.find((p) => p.key === 'plan').text.length < 120, 'the rules after the plan are not counted as the plan');
+  }
+  const step = 'Before starting each plan step call `report_progress` {step_id, status: "in_progress"}, and after finishing it {step_id, status: "done", note}. Use "blocked" or "skipped" with a note when needed.';
+  for (const [, now] of cases.slice(0, 3)) assert.ok(now.includes(`\n${step}\n`), 'word for word');
+  // A first round a restart cut off: the task is still to be done, nothing claims it was.
+  const open = W.P.implementPrompt(cfg, plan, sub, undefined, { now: W.P.resumeAfterRestartPrompt({}), done: false });
+  assert.match(open, /\n\nTASK: Implement the APPROVED PLAN below/);
+  assert.doesNotMatch(open, /already implemented|FOR REFERENCE/);
+});
+
 test('A1：超過 40 輪時，逐輪明細只留最近的，但全程統計不漏', () => {
   let totals;
   for (let i = 0; i < 45; i++) totals = W.addTurn(totals, W.promptTurn([{ key: 'role', text: 'x'.repeat(40) }], i > 0, i));
@@ -1308,6 +1372,72 @@ test('A2：各家用量保留原始欄位，換算成同一口徑；既有欄位
   const [gem] = parse('gemini-stream', [{ type: 'result', status: 'success', stats: { input_tokens: 800, output_tokens: 40, cached: 300 } }]);
   assert.deepEqual([gem.input, gem.output, gem.cached], [800, 40, 300]);
   assert.deepEqual(gem.observed, { reportedInput: 800, reportedCached: 300, output: 40, splitKnown: false });
+});
+
+/** What each model call read, as a parser reports it for these lines. */
+function callsIn(format, lines) {
+  const calls = [];
+  const p = W.createParser(format, { emit: () => 1, updateTool: () => undefined, call: (input) => calls.push(input) }, '/w');
+  for (const l of lines) p.line(JSON.stringify(l));
+  p.end?.();
+  return calls;
+}
+
+test('模型呼叫：Claude Code 一則訊息分成幾個事件也只算一次，它自己開的子 agent 和它自己寫的訊息不算；OpenCode 每一步一次；沒有逐次回報的 CLI 什麼都不說', async () => {
+  const init = { type: 'system', subtype: 'init', session_id: 's', claude_code_version: '2.1.306' };
+  const say = (id, usage, over) => ({ type: 'assistant', message: { id, content: [{ type: 'text', text: 'x' }], usage }, ...over });
+  const first = { input_tokens: 4, cache_creation_input_tokens: 9000, cache_read_input_tokens: 12000 };
+  const second = { input_tokens: 6, cache_read_input_tokens: 21004 };
+  const limit = say('m3', { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0 });
+  assert.deepEqual(callsIn('claude-stream', [init, say('m1', first), say('m1', first), say('s1', first, { parent_tool_use_id: 'toolu_1' }), say('m2', second), say('m1', first), limit, { type: 'result', subtype: 'success', result: 'ok', usage: first }]), [21004, 21010]);
+  // Another CLI that prints the same format: a call is a call, but whether its input holds the cached part is not known.
+  assert.deepEqual(callsIn('claude-stream', [{ ...init, claude_code_version: undefined }, say('q1', { input_tokens: 0 }), say('q2', { input_tokens: 15000 }), say('q3', { input_tokens: 16000, cache_read_input_tokens: 15000 }), say(undefined, first)]), [15000, undefined]);
+  const step = (tokens) => ({ type: 'step_finish', part: { cost: 0, tokens } });
+  assert.deepEqual(callsIn('opencode-json', [step({ input: 50, output: 20, cache: { read: 300, write: 10 } }), step({ input: 7, output: 1, cache: { read: 360, write: 0 } }), step({ input: 0, output: 0 })]), [360, 367, undefined]);
+  assert.deepEqual(callsIn('codex-jsonl', [{ type: 'turn.completed', usage: { input_tokens: 1000, cached_input_tokens: 600, output_tokens: 90 } }]), []);
+  assert.deepEqual(callsIn('gemini-stream', [{ type: 'message', role: 'assistant', content: 'x' }, { type: 'result', status: 'success', stats: { input_tokens: 800 } }]), []);
+  assert.deepEqual(callsIn('copilot-json', [{ type: 'assistant.message', data: { content: 'x' } }, { type: 'result' }]), []);
+  // From a CLI that runs (a stand-in printing the same).
+  const s = standIn(`for (const l of ${JSON.stringify([init, say('m1', first), say('m2', second)].map((l) => JSON.stringify(l)))}) console.log(l);`);
+  s.spec.output = 'claude-stream';
+  const got = [];
+  await s.run({ onCall: (input) => got.push(input) });
+  assert.deepEqual(got, [21004, 21010]);
+});
+
+test('CLI 自帶的內容：開新對話的那一輪，第一次呼叫讀入的扣掉 Aivenue 的 prompt 和工具說明；接續的對話不算，沒有回報的是未知；舊紀錄照舊，什麼都不多', () => {
+  // 500 tokens of prompt, 1,000 of tool definitions beside it.
+  const turn = (resumed) => W.promptTurn([{ key: 'role', text: 'y'.repeat(2000) }], resumed, 1, 'x'.repeat(4000));
+  const [fresh, goesOn, silent] = [turn(false), turn(true), turn(false)];
+  assert.deepEqual([fresh.chars, fresh.tokens, fresh.tools], [2000, 500, { chars: 4000, tokens: 1000 }], 'the definitions are not part of the prompt');
+  let mine = W.addTurn(undefined, fresh);
+  for (const input of [20000, 21000]) W.addCall(mine, fresh, input);
+  mine = W.addTurn(mine, goesOn);
+  W.addCall(mine, goesOn, 50000);
+  mine = W.addTurn(mine, silent);
+  assert.deepEqual([fresh.calls, fresh.firstInput, goesOn.calls, goesOn.firstInput, silent.calls], [2, 20000, 1, 50000, undefined]);
+  assert.deepEqual([mine.calls, mine.tokens], [{ n: 3, turns: 2 }, 1500]);
+  assert.deepEqual(mine.starts, { turns: 2, tools: { tokens: 2000, turns: 2 }, cli: { tokens: 18500, turns: 1 } });
+  // An estimate larger than what was read, and a first call whose input is not said.
+  const other = (input) => {
+    const t = turn(false);
+    const sum = W.addTurn(undefined, t);
+    W.addCall(sum, t, input);
+    return sum;
+  };
+  assert.deepEqual(other(900).starts.cli, { tokens: 0, turns: 1 });
+  assert.deepEqual([other(undefined).calls, other(undefined).starts.cli], [{ n: 1, turns: 1 }, { tokens: 0, turns: 0 }]);
+
+  const before = { turns: 2, chars: 40, tokens: 10, blocks: { role: { chars: 40, tokens: 10, turns: 2 } }, cut: {} };
+  const agent = (role, promptTotals) => ({ id: role, role, task: '', startedAt: 1, endedAt: 2, stats: {}, promptTotals });
+  const cost = (...agents) => W.costBreakdown({ id: 'r', createdAt: 0, endedAt: 10, agents: Object.fromEntries(agents.map((a) => [a.id, a])) }, 10);
+  // A run that went on after an update: what an agent did before is not known.
+  const c = cost(agent('executor', mine), agent('code_reviewer', other(30000)), agent('planner', before));
+  assert.deepEqual(c.rows.map((r) => [r.role, r.calls, r.promptTokens]), [['executor', { n: 3, unknown: 1 }, 1500], ['code_reviewer', { n: 1, unknown: 0 }, 500], ['planner', { n: 0, unknown: 2 }, 10]]);
+  assert.deepEqual(c.starts, { turns: 3, tools: { tokens: 3000, turns: 3 }, cli: { tokens: 18500 + 28500, turns: 2 } });
+  assert.deepEqual(c.blocks.map((b) => b.key), ['role'], "Aivenue's own prompt stays apart");
+  const old = cost(agent('planner', before));
+  assert.deepEqual(['calls' in old.rows[0], 'starts' in old], [false, false]);
 });
 
 /** The tool calls an OpenCode stream reports: each `{tool, code}` as one completed code-mode (or plain) call. */
@@ -1913,6 +2043,38 @@ test('只回答別的 agent 問題的那一輪不能改檔案：唯讀旗標和�
   assert.deepEqual(await at('auto'), { ...plan, copilot: '--allow-all-tools --deny-tool write', claude: '--dangerously-skip-permissions --disallowed-tools Edit,Write,NotebookEdit' });
   assert.deepEqual(await at('ask'), { ...plan, copilot: '--allow-all-tools --deny-tool write --deny-tool shell', claude: '--permission-mode default' });
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('只用 Aivenue 分享的 MCP 與 Skill：這一版 CLI 不認得的參數不帶，並說明自己的仍會載入；常駐的 CLI 在開關改變後不沿用', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-shared-only-'));
+  const cli = path.join(dir, 'cli.js');
+  // It stays running and answers each message with its PID and how it was started; its help lists only one of the two flags.
+  fs.writeFileSync(
+    cli,
+    `if (process.argv.includes('--help')) console.log('  --strict-mcp-config   Only use MCP servers from --mcp-config');
+else require('readline').createInterface({ input: process.stdin }).on('line', () => console.log(JSON.stringify({ type: 'result', session_id: 's1', result: JSON.stringify({ pid: process.pid, args: process.argv.slice(2) }) })));`,
+  );
+  const spec = { id: 'fake', name: 'Fake', command: process.execPath, run: { fresh: [[cli]], resume: [[cli], ['--resume', '{sessionId}']], common: [], prompt: 'stdin', persistent: { args: [], stdinTemplate: '{promptJson}' } }, output: 'claude-stream' };
+  const { args, noCommands } = W.BUILTIN_PROVIDERS.find((p) => p.id === 'claude').run.sharedOnly;
+  const pool = new W.CliPool(60000);
+  const turn = async (auth, resumeSessionId) => {
+    const told = [];
+    const r = await W.runAgent({ spec, prompt: 'q', cwd: dir, mode: 'write', tmpDir: dir, resumeSessionId, auth: { env: {}, args: auth }, signal: new AbortController().signal, keepAlive: { pool, secret: 'x', onReuse() {}, onClose() {} }, onEvent: (e) => e.kind === 'info' && told.push(e.text) });
+    return { ...JSON.parse(r.finalText), told: told.join('\n') };
+  };
+  try {
+    const off = await turn([]);
+    assert.deepEqual([off.args, /不認得/.test(off.told)], [[], false]);
+    const on = await turn([...args, ...noCommands], 's1');
+    assert.notEqual(on.pid, off.pid, 'the one started before the switch is not used again');
+    assert.deepEqual(on.args, ['--resume', 's1', '--strict-mcp-config']);
+    assert.match(on.told, /這一版 Fake 不認得 --disable-slash-commands，這次仍會載入你自己的 MCP 與 Skill/);
+    assert.equal((await turn([...args, ...noCommands], 's1')).pid, on.pid, 'nothing changed: it goes on');
+    assert.notEqual((await turn([], 's1')).pid, on.pid, 'turned off again');
+  } finally {
+    pool.closeAll();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
 });
 
 /** One turn of a stand-in CLI that is given a shared MCP server with a key; `during`: the files in the temporary folder while it runs. */

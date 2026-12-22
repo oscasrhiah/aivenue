@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type { AgentRole, CostBreakdown, CostModelRow, ObservedTotals, WorkflowRun } from '../../../core/src/types';
+import type { AgentRole, CostBreakdown, CostModelRow, CostRow, ObservedTotals, WorkflowRun } from '../../../core/src/types';
 import { hub, useProviders } from '../api';
 import { useT, type T } from '../i18n';
 import { agentRole, fmtTokens, modelLabel, providerName, roleLabel } from '../util';
@@ -42,6 +42,8 @@ const BLOCK_LABEL = (t: T, key: string) =>
     attachments: t('附件', 'Attachments'),
     skills: t('Skill', 'Skills'),
     systemPrompt: t('角色系統提示：設定的角色指示', 'System prompt: role instructions you set'),
+    tools: t('Aivenue 的工具說明', "Aivenue's tool definitions"),
+    cli: t('CLI 自帶的內容', 'What the CLI itself brings'),
   })[key] ?? key;
 
 const ms = (n: number) => {
@@ -55,6 +57,13 @@ function Cost({ o }: { o: ObservedTotals }) {
   if (o.costUnknown || o.costUsd === undefined) return <span className="muted">{t('未知', 'unknown')}</span>;
   // A price of 0 is the provider's price, not "no quota used" (that is on the usage page).
   return <span>{o.costUsd === 0 ? t('$0，價格為 0', '$0, priced at 0') : `$${o.costUsd.toFixed(4)}`}</span>;
+}
+
+/** Model calls: what is not known is said, never counted as 0. */
+function Calls({ c }: { c: NonNullable<CostRow['calls']> }) {
+  const t = useT();
+  if (!c.unknown) return <>{c.n || <span className="muted">—</span>}</>;
+  return c.n ? <>{t(`至少 ${c.n}`, `at least ${c.n}`)}</> : <span className="muted">{t('未知', 'unknown')}</span>;
 }
 
 /** The token and cost cells of one row: the same columns in the role table and the model table. */
@@ -119,7 +128,12 @@ export function CostWindow({ run, onClose }: { run: WorkflowRun; onClose: () => 
   }, [run.id, run.updatedAt]);
   const label = (key: string, role: string, stage?: string) =>
     key === 'librarian' ? t('整理共用筆記 · Aivenue 自動', 'Organizing notes · Aivenue') : key === 'compaction' ? t('壓縮對話 · Aivenue 自動', 'Compaction · Aivenue') : key.startsWith('answer@') ? agentRole(t, { role: 'advisor', answersAs: role as AgentRole }) : `${roleLabel(t, role as AgentRole)}${stage ? ` · ${stage}` : ''}`;
-  const promptTotal = data?.blocks.reduce((n, b) => n + b.tokens, 0) ?? 0;
+  // Runs from before model calls were counted look as they did: no such column, only Aivenue's own prompt below.
+  const counted = !!data?.rows.some((r) => r.calls);
+  const starts = data?.starts;
+  const read = (data?.blocks.reduce((n, b) => n + b.tokens, 0) ?? 0) + (starts ? starts.tools.tokens + starts.cli.tokens : 0);
+  const share = (tokens: number) => Math.round((tokens / Math.max(1, read)) * 100);
+  const blocks = [...(data?.blocks.slice(0, 12) ?? []), ...(starts ? [{ key: 'tools', ...starts.tools }, { key: 'cli', ...starts.cli }] : [])].filter((b) => b.turns || b.key === 'cli').sort((a, b) => b.tokens - a.tokens);
   return createPortal(
     <Dialog title={t('成本分解', 'Cost breakdown')} onClose={onClose} size="xl" className="mem-window cost-window" back="detail-back">
         <div className="mem-body">
@@ -153,6 +167,7 @@ export function CostWindow({ run, onClose }: { run: WorkflowRun; onClose: () => 
                       <tr>
                         <th>{t('角色', 'Role')}</th>
                         <th>{t('次數', 'Runs')}</th>
+                        {counted && <th title={t('agent 自己的對話裡呼叫模型幾次，CLI 沒有回報的寫未知', "Times the model was called in the agents' own conversations; unknown when the CLI does not say")}>{t('模型呼叫', 'Model calls')}</th>}
                         <th>{t('耗時', 'Time')}</th>
                         <th>{t('未快取輸入', 'Uncached in')}</th>
                         <th>{t('快取輸入', 'Cached in')}</th>
@@ -163,10 +178,11 @@ export function CostWindow({ run, onClose }: { run: WorkflowRun; onClose: () => 
                       </tr>
                     </thead>
                     <tbody>
-                      {[...data.rows, { key: '__total', role: 'total', agents: data.rows.reduce((n, r) => n + r.agents, 0), agentMs: data.agentMs, observed: data.total, promptTokens: data.rows.reduce((n, r) => n + r.promptTokens, 0), turns: data.rows.reduce((n, r) => n + r.turns, 0) }].map((r) => (
+                      {[...data.rows, { key: '__total', role: 'total', agents: data.rows.reduce((n, r) => n + r.agents, 0), agentMs: data.agentMs, observed: data.total, promptTokens: data.rows.reduce((n, r) => n + r.promptTokens, 0), turns: data.rows.reduce((n, r) => n + r.turns, 0), calls: data.rows.reduce((c, r) => ({ n: c.n + (r.calls?.n ?? 0), unknown: c.unknown + (r.calls?.unknown ?? 0) }), { n: 0, unknown: 0 }) }].map((r) => (
                         <tr key={r.key} className={r.key === '__total' ? 'cost-total' : undefined}>
                           <td>{r.key === '__total' ? t('合計', 'Total') : label(r.key, r.role, 'stage' in r ? (r.stage as string | undefined) : undefined)}</td>
                           <td data-label={t('次數', 'Runs')}>{r.agents}</td>
+                          {counted && <td data-label={t('模型呼叫', 'Model calls')}><Calls c={r.calls ?? { n: 0, unknown: 0 }} /></td>}
                           <td data-label={t('耗時', 'Time')}>{ms(r.agentMs)}</td>
                           <TokenCells o={r.observed} />
                           <td data-label={t('組裝 prompt 估算', 'Assembled prompt (est.)')}>
@@ -231,17 +247,26 @@ export function CostWindow({ run, onClose }: { run: WorkflowRun; onClose: () => 
               {!!data.blocks.length && (
                 <section className="mem-section">
                   <h4 className="dw-heading">{t('prompt 中佔最多的部分', 'What took the most of the prompts')}</h4>
-                  <div className="muted tiny">{t('Aivenue 組裝的估算', 'Aivenue’s estimate of what it assembled')}</div>
+                  <div className="muted tiny">{starts ? t('大小都是估算，不是計費的數字', 'Sizes are estimates, not billed numbers') : t('Aivenue 組裝的估算', 'Aivenue’s estimate of what it assembled')}</div>
                   <ul className="mem-list cost-blocks">
-                    {data.blocks.slice(0, 12).map((b) => (
+                    {blocks.map((b) => (
                       <li key={b.key}>
                         {/* The bars in a column of their own, so every label starts at the same place. */}
                         <span className="cost-track" aria-hidden="true">
-                          <span className="cost-bar" style={{ width: `${Math.max(2, Math.round((b.tokens / Math.max(1, promptTotal)) * 100))}%` }} />
+                          {!!b.turns && <span className="cost-bar" style={{ width: `${Math.max(2, share(b.tokens))}%` }} />}
                         </span>
                         <span>{BLOCK_LABEL(t, b.key)}</span>
                         <span className="muted small num">
-                          {fmtTokens(b.tokens)} tokens{t('，', ', ')}{t(`佔 ${Math.round((b.tokens / Math.max(1, promptTotal)) * 100)}%，${b.turns} 次`, `${Math.round((b.tokens / Math.max(1, promptTotal)) * 100)}%, ${b.turns} turn(s)`)}
+                          {!b.turns ? (
+                            t('未知', 'unknown')
+                          ) : (
+                            <>
+                              {/* A CLI may load tools only when it needs them, so not every definition was sent. */}
+                              {b.key === 'tools' ? t('最多 ', 'at most ') : b.key === 'cli' ? t('約 ', 'about ') : ''}
+                              {fmtTokens(b.tokens)} tokens{t('，', ', ')}{t(`佔 ${share(b.tokens)}%，${b.turns} 次`, `${share(b.tokens)}%, ${b.turns} turn(s)`)}
+                              {b.key === 'cli' && starts!.turns > b.turns && t(`，另 ${starts!.turns - b.turns} 次未知`, `, ${starts!.turns - b.turns} more unknown`)}
+                            </>
+                          )}
                         </span>
                       </li>
                     ))}
@@ -254,10 +279,17 @@ export function CostWindow({ run, onClose }: { run: WorkflowRun; onClose: () => 
                   )}
                   <Hint
                     className="muted tiny"
-                    text={t(
-                      `這是 Aivenue 每次實際送出的 prompt 各部分的大小（每部分各自估算 token，全程 ${data.turns} 輪；每個 agent 只保留最近 40 輪的逐輪明細，但這裡的統計涵蓋全程）。它不等於供應商實際計費的輸入：對話歷史、工具輸出、快取都不在這裡。`,
-                      `The sizes of the parts of each prompt Aivenue actually sent (tokens estimated per part, ${data.turns} turns over the whole run; each agent keeps per-turn detail for its latest 40 turns only, but these totals cover the whole run). Not what the provider billed: conversation history, tool output and caching are not here.`,
-                    )}
+                    text={
+                      starts
+                        ? t(
+                            `這是 agent 讀入的內容，各部分分開估算（全程 ${data.turns} 輪；每個 agent 只保留最近 40 輪的逐輪明細，但這裡的統計涵蓋全程）。工具說明和 CLI 自帶的內容每段新對話各算一次，之後每次呼叫模型都會再讀一次，大多來自快取，所以不是花費或額度的占比。CLI 自帶的內容是第一次呼叫的輸入扣掉 Aivenue 的 prompt 和工具說明，包含它的系統指示、工具、MCP、Skill 和 CLAUDE.md；有些 CLI 用到工具才載入，所以工具說明寫「最多」，CLI 自帶的內容可能更多。對話歷史和工具輸出不在這裡。`,
+                            `What the agents read, estimated part by part (${data.turns} turns over the whole run; each agent keeps per-turn detail for its latest 40 turns only, but these totals cover the whole run). The tool definitions and what the CLI brings count once per new conversation; every later model call reads them again, most of it from the cache, so this is not a share of the cost or the quota. What the CLI brings is the input of the first call without Aivenue's prompt and tool definitions: its own system prompt and tools, and the MCP servers, skills and CLAUDE.md it loads. Some CLIs load tools only when they need them, so the definitions are "at most" and the CLI may bring more. Conversation history and tool output are not here.`,
+                          )
+                        : t(
+                            `這是 Aivenue 每次實際送出的 prompt 各部分的大小（每部分各自估算 token，全程 ${data.turns} 輪；每個 agent 只保留最近 40 輪的逐輪明細，但這裡的統計涵蓋全程）。它不等於供應商實際計費的輸入：對話歷史、工具輸出、快取都不在這裡。`,
+                            `The sizes of the parts of each prompt Aivenue actually sent (tokens estimated per part, ${data.turns} turns over the whole run; each agent keeps per-turn detail for its latest 40 turns only, but these totals cover the whole run). Not what the provider billed: conversation history, tool output and caching are not here.`,
+                          )
+                    }
                   />
                 </section>
               )}

@@ -23,13 +23,26 @@ const DATA_RULE =
 const REVIEW_SHAPE = '{"verdict": "approve"|"revise", "summary": string, "issues": [{"id": "R1", "severity": "blocker"|"major"|"minor", "title": string, "detail": string, "location": string}], "needs_validation": [{"id": "V1", "title": string, "location": string, "missing": string, "how": string}], "goal": [{"id": "M1", "value": string, "met": boolean, "evidence": string}], "findings": [string], "handoff": string}';
 const WORK_SHAPE = '{"summary": string, "responses": [{"issue_id": string, "action": "fixed"|"rebutted", "note": string}], "findings": [string], "handoff": string}';
 
-function header(role: string, cfg: WorkflowConfig): string {
+/**
+ * Work that comes back to its author in a new conversation (a review, the user, a goal verification, a new plan, a
+ * restart): what it is told `now`, from the functions below with `alone` false. `done`: it had been done, so the task
+ * itself is for reference (not for a round a restart cut off).
+ */
+interface Again {
+  now: string;
+  done: boolean;
+}
+
+/** `first`: read right after who it is, before anything else; `about`: what the work goes by, after the goal. */
+function header(role: string, cfg: WorkflowConfig, first?: string[], about: string[] = []): string {
   return [
     `You are the ${role} in an Aivenue multi-agent workflow. Other AI agents (possibly from other vendors) plan, implement and review this task with you.`,
     `Working directory: ${cfg.cwd}`,
+    ...(first ? ['', ...first] : []),
     '',
     'GOAL:',
     cfg.goal.trim(),
+    ...about,
     '',
     LANG,
     FOR_USER,
@@ -85,6 +98,9 @@ export function planBlock(plan: PlanDoc | undefined): string {
   return `${plan.markdown?.trim() || plan.summary}\n\nSteps:\n${steps}`;
 }
 
+/** The top of a prompt for work that comes back: what is there already, what to do now, and only then the task it came from. */
+const again = (a: Again, there: string, task: string) => [...(a.done ? [there] : []), a.now, '', `${a.done ? 'FOR REFERENCE, the task it came from' : 'TASK'}: ${task}`];
+
 function issuesBlock(review: Review): string {
   return review.issues.map((i) => `- ${i.id} [${i.severity}] ${i.title}${i.location ? ` (${i.location})` : ''}${i.detail ? `\n  ${i.detail}` : ''}`).join('\n') || '(no itemized issues)';
 }
@@ -120,11 +136,13 @@ export function subagentBlock(sub: SubagentConfig, depth: number, available: { i
 
 // ---------- Plan stage ----------
 
-export function planDraftPrompt(cfg: WorkflowConfig, sub: string, userFeedback?: string): string {
+/** `back`: the plan so far comes back to be revised, in a new conversation. */
+export function planDraftPrompt(cfg: WorkflowConfig, sub: string, userFeedback?: string, back?: Again & { plan?: PlanDoc }): string {
+  const task = 'Investigate the codebase as much as you need (read files, search) but DO NOT modify any files. Then write a concrete, step-by-step implementation plan for the GOAL.';
   return [
-    header('PLANNER', cfg),
-    '',
-    'TASK: Investigate the codebase as much as you need (read files, search) but DO NOT modify any files. Then write a concrete, step-by-step implementation plan for the GOAL.',
+    ...(back
+      ? [header('PLANNER', cfg, again(back, 'You (or another agent) already wrote a plan for this (YOUR PREVIOUS PLAN, below).', task), back.plan ? [`\nYOUR PREVIOUS PLAN:\n${planBlock(back.plan)}`] : []), '']
+      : [header('PLANNER', cfg), '', `TASK: ${task}`]),
     'The plan will be reviewed by another agent and then executed by an implementer agent, so be specific: files to change, approach, risks, and how to verify (tests/build).',
     userFeedback ? `\nThe user added this guidance:\n${userFeedback}` : '',
     sub,
@@ -157,27 +175,34 @@ export function planReviewPrompt(cfg: WorkflowConfig, plan: PlanDoc, round: numb
   ].join('\n');
 }
 
-export function planRevisePrompt(cfg: WorkflowConfig, review: Review | undefined, userFeedback?: string): string {
+/** `alone` (here and below): the whole message to a conversation that goes on; else what stands on top of the author's prompt (Again), without what that says anyway. */
+export function planRevisePrompt(cfg: WorkflowConfig, review: Review | undefined, userFeedback?: string, alone = true): string {
   return [
     review ? 'The PLAN REVIEWER requested changes to your plan.' : 'The user requested changes to your plan.',
     review ? `\nREVIEW SUMMARY: ${review.summary}\n\nISSUES:\n${issuesBlock(review)}` : '',
     userFeedback ? `\nUSER FEEDBACK:\n${userFeedback}` : '',
     '',
     'For each issue decide: revise the plan (FIXED), or explain why the plan is already right (REBUTTED). Do not modify files.',
-    'Then call `submit_plan` again with the FULL updated plan (summary, markdown, steps) and `responses` — one entry per issue id.',
-    FALLBACK('submit_plan', PLAN_SHAPE),
-    '',
-    `(Reminder of the goal: ${cfg.goal.trim().slice(0, 500)})`,
+    ...(alone
+      ? ['Then call `submit_plan` again with the FULL updated plan (summary, markdown, steps) and `responses` — one entry per issue id.', FALLBACK('submit_plan', PLAN_SHAPE), '', `(Reminder of the goal: ${cfg.goal.trim().slice(0, 500)})`]
+      : ['Submit the FULL updated plan, with one entry per issue id in `responses`.']),
   ].join('\n');
 }
 
 // ---------- Implement stage ----------
 
-export function implementPrompt(cfg: WorkflowConfig, plan: PlanDoc | undefined, sub: string, userFeedback?: string): string {
+/** `back`: the work comes back in a new conversation. */
+export function implementPrompt(cfg: WorkflowConfig, plan: PlanDoc | undefined, sub: string, userFeedback?: string, back?: Again): string {
+  const task = plan ? 'Implement the APPROVED PLAN below in the working directory.' : 'Implement the GOAL in the working directory. If it only asks something, answer it and change nothing.';
+  const about = [
+    plan ? `\nAPPROVED PLAN:\n${planBlock(plan)}` : '',
+    goalBlock(plan?.goal),
+    plan?.goal ? 'Measure the metrics yourself before you submit, and say in your summary what you measured.' : '',
+  ];
   return [
-    header('IMPLEMENTER', cfg),
-    '',
-    plan ? 'TASK: Implement the APPROVED PLAN below in the working directory.' : 'TASK: Implement the GOAL in the working directory. If it only asks something, answer it and change nothing.',
+    ...(back
+      ? [header('IMPLEMENTER', cfg, again(back, 'You (or another agent) already implemented this; the current code is in the working directory.', task), about.filter(Boolean)), '']
+      : [header('IMPLEMENTER', cfg), '', `TASK: ${task}`]),
     plan ? 'Before starting each plan step call `report_progress` {step_id, status: "in_progress"}, and after finishing it {step_id, status: "done", note}. Use "blocked" or "skipped" with a note when needed.' : 'Report notable milestones with `report_progress`.',
     // Only in the standard mode, so the prompt of every other layout stays exactly as it was.
     ...(!plan && flowModeOf(cfg) === 'standard' ? ['There is no planning stage in this workflow. Before you change any file, write a short plan of your own (a few lines: what you will change and how you will check it), then follow it.'] : []),
@@ -185,9 +210,7 @@ export function implementPrompt(cfg: WorkflowConfig, plan: PlanDoc | undefined, 
     SHOT,
     userFeedback ? `\nThe user added this guidance:\n${userFeedback}` : '',
     sub,
-    plan ? `\nAPPROVED PLAN:\n${planBlock(plan)}` : '',
-    goalBlock(plan?.goal),
-    plan?.goal ? 'Measure the metrics yourself before you submit, and say in your summary what you measured.' : '',
+    ...(back ? [] : about),
     '',
     'When finished, call the Aivenue tool `submit_work` with a summary: what you changed and how you verified it, or, if the GOAL only asked something, just the answer (do not explain that there was nothing to implement).',
     FALLBACK('submit_work', WORK_SHAPE),
@@ -301,15 +324,14 @@ export function independentReviewPrompt(cfg: WorkflowConfig, target: ReviewTarge
   ].join('\n');
 }
 
-export function fixPrompt(review: Review | undefined, userFeedback?: string): string {
+export function fixPrompt(review: Review | undefined, userFeedback?: string, alone = true): string {
   return [
     review ? 'The CODE REVIEWER found problems with your implementation.' : 'The user requested changes to your implementation.',
     review ? `\nREVIEW SUMMARY: ${review.summary}\n\nISSUES:\n${issuesBlock(review)}` : '',
     userFeedback ? `\nUSER FEEDBACK:\n${userFeedback}` : '',
     '',
     'For each issue: fix it in the code (FIXED), or explain why the current code is right (REBUTTED). Re-run the build/tests after fixing.',
-    'Then call `submit_work` with a summary and `responses` — one entry per issue id.',
-    FALLBACK('submit_work', WORK_SHAPE),
+    ...(alone ? ['Then call `submit_work` with a summary and `responses` — one entry per issue id.', FALLBACK('submit_work', WORK_SHAPE)] : ['Give each issue id one entry in `responses`.']),
   ].join('\n');
 }
 
@@ -346,7 +368,7 @@ export function verifyPrompt(cfg: WorkflowConfig, plan: PlanDoc | undefined, wor
 }
 
 /** The implementer, after a verification found defects or untrustworthy evidence. */
-export function verifyFixPrompt(v: Verification, route: RouteDecision, userFeedback?: string): string {
+export function verifyFixPrompt(v: Verification, route: RouteDecision, userFeedback?: string, alone = true): string {
   return [
     v.outcome === 'invalid_evidence'
       ? 'GOAL VERIFICATION could not trust the evidence: re-run the measurements, or repair the test / evaluation pipeline so it measures the right thing, then measure again.'
@@ -355,13 +377,14 @@ export function verifyFixPrompt(v: Verification, route: RouteDecision, userFeedb
     `\nVERIFICATION:\n${verificationBlock(v)}`,
     userFeedback ? `\nUSER FEEDBACK:\n${userFeedback}` : '',
     '',
-    'Then call `submit_work` with a summary of what you changed and measured, and `responses` — one entry per issue id (FIXED, or REBUTTED with the evidence).',
-    FALLBACK('submit_work', WORK_SHAPE),
+    ...(alone
+      ? ['Then call `submit_work` with a summary of what you changed and measured, and `responses` — one entry per issue id (FIXED, or REBUTTED with the evidence).', FALLBACK('submit_work', WORK_SHAPE)]
+      : ['Give each issue id one entry in `responses` (FIXED, or REBUTTED with the evidence).']),
   ].join('\n');
 }
 
 /** The planner, when the goal was missed with valid work, or the same problem survived several fixes. */
-export function replanPrompt(cfg: WorkflowConfig, why: string, detail: string, rediagnose: boolean): string {
+export function replanPrompt(cfg: WorkflowConfig, why: string, detail: string, rediagnose: boolean, alone = true): string {
   return [
     rediagnose
       ? 'RE-DIAGNOSE: the same problem kept failing after several fixes. The approach, not the implementation detail, is probably wrong. Find the root cause (read the records: `search_records`, `read_context`), then revise the plan.'
@@ -370,10 +393,9 @@ export function replanPrompt(cfg: WorkflowConfig, why: string, detail: string, r
     `\nEVIDENCE:\n${detail}`,
     '',
     'Keep the goal and its metrics unless they are impossible or wrong; if you change them, say exactly why in the plan. Do not modify files.',
-    'Then call `submit_plan` with the FULL updated plan (summary, markdown, steps, goal).',
-    FALLBACK('submit_plan', PLAN_SHAPE),
-    '',
-    `(Reminder of the goal: ${cfg.goal.trim().slice(0, 500)})`,
+    ...(alone
+      ? ['Then call `submit_plan` with the FULL updated plan (summary, markdown, steps, goal).', FALLBACK('submit_plan', PLAN_SHAPE), '', `(Reminder of the goal: ${cfg.goal.trim().slice(0, 500)})`]
+      : ['Submit the FULL updated plan.']),
   ].join('\n');
 }
 
@@ -588,14 +610,13 @@ export function userMessagePrompt(note: string, o: { planner: boolean }): string
 }
 
 /** The planner, asked to update the plan for a message the user sent during implementation. */
-export function amendPlanPrompt(note: string): string {
+export function amendPlanPrompt(note: string, alone = true): string {
   return [
     'The user sent a message that changes the task while the implementer was working on the plan:',
     note,
     '',
     'Update the plan for it: keep the steps already done (same ids and titles), change or add steps for what the message asks, and update the goal and its metrics if the acceptance criteria change. Do not modify files.',
-    'Then call `submit_plan` with the FULL updated plan (summary, markdown, steps, goal).',
-    FALLBACK('submit_plan', PLAN_SHAPE),
+    ...(alone ? ['Then call `submit_plan` with the FULL updated plan (summary, markdown, steps, goal).', FALLBACK('submit_plan', PLAN_SHAPE)] : ['Submit the FULL updated plan.']),
   ].join('\n');
 }
 
@@ -816,9 +837,11 @@ export function resumeAfterError(): string {
 }
 
 /** The implementer, after the planner revised the plan (goal missed or re-diagnosis). */
-export function implementRevisedPrompt(plan: PlanDoc | undefined): string {
+export function implementRevisedPrompt(plan: PlanDoc | undefined, alone = true): string {
+  const revised = `The PLAN WAS REVISED (the goal was missed, or the same problem kept failing). Implement the ${alone ? 'REVISED PLAN' : 'revised plan (APPROVED PLAN)'} below on top of the current code: change what the new plan changes, keep what it keeps.`;
+  if (!alone) return revised;
   return [
-    'The PLAN WAS REVISED (the goal was missed, or the same problem kept failing). Implement the REVISED PLAN below on top of the current code: change what the new plan changes, keep what it keeps.',
+    revised,
     plan ? `\nREVISED PLAN:\n${planBlock(plan)}` : '',
     goalBlock(plan?.goal),
     '',

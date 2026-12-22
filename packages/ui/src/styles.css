@@ -7327,6 +7327,10 @@ label > input[type="radio"] {
 .cost-table th {
   font-weight: 400;
   color: var(--muted);
+  /* A long head wraps between words (never inside a Chinese one) before the table has to scroll sideways. */
+  white-space: normal;
+  word-break: keep-all;
+  vertical-align: bottom;
 }
 
 .cost-table td {
@@ -8983,7 +8987,7 @@ label > input[type="radio"] {
     row-gap: 2px;
   }
 
-  .cost-blocks li > :last-child {
+  .cost-window .cost-blocks li > :last-child {
     grid-column: 2;
     margin-left: 0;
     text-align: left;
@@ -9622,6 +9626,11 @@ label > input[type="radio"] {
 /* The open panel's labels share one column. */
 .prow-field > .prow-label {
   flex: 0 0 72px;
+}
+
+.prow-body .sub-switch {
+  border: 0;
+  padding: 0;
 }
 
 .agy-warning,

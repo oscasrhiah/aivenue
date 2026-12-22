@@ -11,7 +11,7 @@ import { Ico } from '../icons';
 import { useDragOrder, type DragProps } from '../components/DragOrder';
 import { ask } from '../components/Ask';
 import { MoreMenu, type MenuEntry } from '../components/RunTools';
-import { Dialog, Fold, Hint, Seg, ShowAll, StateWord } from '../components/Kit';
+import { Dialog, Fold, Hint, Seg, ShowAll, StateWord, Switch } from '../components/Kit';
 import { providerState, type ProviderStateKey } from '../settingsView';
 
 /** English copies of the built-in providers' notes (specs are user data and stay as written). */
@@ -485,6 +485,8 @@ function ProviderRow({ p, secure, canPick, drag, onMove, first, last }: { p: Pro
           </div>
           <div className="muted tiny">{t('沒有指定模型的角色會使用這組預設，包含自動指派與子 agent。', 'Used by roles that do not pick a model, including auto assignment and sub-agents.')}</div>
 
+          {s.run?.sharedOnly && <SharedOnly p={p} onChange={(on) => call('sharedOnly', 'providers.setSharedOnly', { id: s.id, on })} />}
+
           <div className="prow-field">
             <span className="prow-label">{t('顏色', 'Colour')}</span>
             <span className="row gap wrap">
@@ -515,6 +517,35 @@ function ProviderRow({ p, secure, canPick, drag, onMove, first, last }: { p: Pro
       {/* (The chosen program is a setting of its own, not part of the definition edited there.) */}
       {editing && <SpecEditor initial={{ ...s, program: undefined }} isNew={false} onClose={() => setEditing(false)} />}
       {!open && error && <div className="note err prow-error">{error}</div>}
+    </div>
+  );
+}
+
+/** Whether its agents leave out what its CLI would load on its own. Codex says what it does there: its MCP servers stay. */
+function SharedOnly({ p, onChange }: { p: ProviderInfo; onChange: (on: boolean) => void }) {
+  const t = useT();
+  const codex = p.spec.output === 'codex-jsonl';
+  const label = codex ? t('不載入你自己的 plugin 與 ChatGPT App', 'Leave out your own plugins and ChatGPT apps') : t('只用 Aivenue 分享的 MCP 與 Skill', 'Only the MCP servers and skills shared through Aivenue');
+  return (
+    <div className="sub-switch">
+      <div>
+        <div>{label}</div>
+        <Hint
+          className="muted tiny"
+          text={
+            codex
+              ? t(
+                  '開啟後，Aivenue 啟動的 agent 不載入它們（每次呼叫模型都會再讀一次）；任務需要它們時請保持關閉。你為 Codex 設定的 MCP 與 Skill 照舊，MCP 的工具需要時才載入。下一次啟動 agent 時生效。',
+                  'When on, agents started by Aivenue do not load them (every model call reads them again); leave it off when tasks need them. The MCP servers and skills you set up for Codex stay; it loads MCP tools only when needed. Applies from the next agent start.',
+                )
+              : t(
+                  '開啟後，Aivenue 啟動的 agent 不載入你自己的 MCP 與 Skill（每次呼叫模型都會再讀一次）；任務需要它們時請保持關閉。專案資料夾裡設定的和 plugin 帶來的也不載入。下一次啟動 agent 時生效。',
+                  'When on, agents started by Aivenue do not load your own MCP servers and skills (every model call reads them again); leave it off when tasks need them. Those set up in the project folder or brought by a plugin are left out too. Applies from the next agent start.',
+                )
+          }
+        />
+      </div>
+      <Switch label={t(`${p.spec.name}：${label}`, `${p.spec.name}: ${label}`)} checked={!!p.sharedOnly} onChange={onChange} />
     </div>
   );
 }

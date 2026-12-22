@@ -33,6 +33,7 @@ export const BUILTIN_PROVIDERS: ProviderSpec[] = [
       // Claude Code's built-in advisor (a stronger model it consults on its own).
       advisor: [['--advisor', '{advisorModel}']],
       noTools: [['--tools', '']],
+      sharedOnly: { args: [['?--strict-mcp-config']], noCommands: [['?--disable-slash-commands']] },
       // Stays running between turns: one user message per stdin line, each turn ends with a "result" event.
       persistent: {
         args: [['--input-format', 'stream-json']],
@@ -79,6 +80,9 @@ export const BUILTIN_PROVIDERS: ProviderSpec[] = [
       images: [['-i', '{image}']],
       tail: [['-']],
       prompt: 'stdin',
+      // The same as --disable plugins --disable apps, but a version that does not know one of them still starts. (Its MCP
+      // servers stay: it loads their tools only when it needs them.)
+      sharedOnly: { args: [['-c', 'features.plugins=false'], ['-c', 'features.apps=false']] },
     },
     // Codex takes MCP servers as -c overrides, rendered once per server.
     mcpFlags: [

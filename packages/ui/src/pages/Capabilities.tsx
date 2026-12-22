@@ -486,8 +486,8 @@ function McpServers() {
           <Hint
             className="cap-desc"
             text={t(
-              '設定一次，執行時自動提供給所選供應商的每一個 agent，不必在 Claude、Codex、Antigravity 各設定一次。各 CLI 自己原本設定的 MCP 仍然有效。',
-              "Configure once; every agent of the selected providers gets these servers at run time, so you no longer configure Claude, Codex and Antigravity separately. Each CLI's own MCP settings still apply.",
+              '設定一次，執行時自動提供給所選供應商的每一個 agent，不必在 Claude、Codex、Antigravity 各設定一次。各 CLI 自己原本設定的 MCP 仍然有效；Claude Code 的可以在「供應商」頁關掉。',
+              "Configure once; every agent of the selected providers gets these servers at run time, so you no longer configure Claude, Codex and Antigravity separately. Each CLI's own MCP settings still apply; those of Claude Code can be turned off on the Providers page.",
             )}
           />
         </div>

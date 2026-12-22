@@ -9,6 +9,8 @@ export interface ParserSink {
   emit(e: EventDraft): number;
   /** Update a previously emitted tool event (e.g. when the tool finishes). */
   updateTool(seq: number, patch: Partial<NonNullable<AgentEvent['tool']>>, files?: string[]): void;
+  /** One model call, where the output shows each: what it read, new and cached (undefined: not said, or not clearly). */
+  call?(input?: number): void;
 }
 
 export interface StreamParser {
@@ -228,6 +230,10 @@ class ClaudeStreamParser implements StreamParser {
   private advisorPending = new Set<string>();
   /** Tokens of the latest model call (the conversation size now). */
   private contextUsed = 0;
+  /** The model calls so far, by message: a message comes in several events (one per block), each with its call's usage. */
+  private calls = new Set<string>();
+  /** Claude Code itself: its input_tokens leave out what came from the cache. (Of others that print this format it is not known.) */
+  private claude = false;
 
   /** Mark one advisor call (or all pending ones) as answered. */
   private finishAdvisor(id?: string) {
@@ -247,13 +253,21 @@ class ClaudeStreamParser implements StreamParser {
       case 'system':
         if (ev.subtype === 'init' || ev.subtype === 'session_start') {
           this.sessionId = ev.session_id ?? this.sessionId;
+          this.claude = !!ev.claude_code_version;
           this.sink.emit({ kind: 'session', sessionId: this.sessionId, text: ev.model });
         }
         break;
       case 'assistant': {
         // Each model call's own usage is how full the conversation is now (sub-agents of the CLI excluded).
         const mu = ev.message?.usage;
-        if (mu && !ev.parent_tool_use_id) this.contextUsed = (mu.input_tokens ?? 0) + (mu.cache_creation_input_tokens ?? 0) + (mu.cache_read_input_tokens ?? 0);
+        if (mu && !ev.parent_tool_use_id) {
+          this.contextUsed = (mu.input_tokens ?? 0) + (mu.cache_creation_input_tokens ?? 0) + (mu.cache_read_input_tokens ?? 0);
+          // (One without any input is a message the CLI wrote itself, such as "You've hit your limit".)
+          if (this.contextUsed && ev.message.id && !this.calls.has(ev.message.id)) {
+            this.calls.add(ev.message.id);
+            this.sink.call?.(this.claude || !mu.cache_read_input_tokens ? this.contextUsed : undefined);
+          }
+        }
         for (const block of ev.message?.content ?? []) {
           // The CLI doesn't always print the advisor's (encrypted) result: once the agent moves on, the consultation is over.
           if (block.type !== 'advisor_tool_result' && !(block.type === 'server_tool_use' && block.name === 'advisor')) this.finishAdvisor();
@@ -720,6 +734,7 @@ class OpenCodeParser implements StreamParser {
         // A step is one model call: its whole input is how full the conversation is now.
         const used = (tk.input ?? 0) + (tk.cache?.read ?? 0) + (tk.cache?.write ?? 0);
         const write = tk.cache?.write ?? 0;
+        this.sink.call?.(used || undefined);
         this.sink.emit({
           kind: 'info',
           usage: {

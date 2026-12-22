@@ -84,7 +84,7 @@ import { classifyFailure, recoveryFor } from './failures';
 import { exportBundle, distilProjectSkill, projectSkillsDir } from './bundle';
 import { exportRunPdf } from './runReport';
 import { skillsReminder } from './capabilities';
-import { addObserved, addTurn, costBreakdown, promptTurn, roleParts, startedAt, trackWaiting } from './promptStats';
+import { addCall, addObserved, addTurn, costBreakdown, promptTurn, roleParts, startedAt, trackWaiting } from './promptStats';
 import { memoryContentDigest, MemoryStore, type MemoryCandidate, type MemoryPatch } from './memoryStore';
 import { findProject, listProjects, normalizePath, relinkProject, resolveProject } from './memoryProject';
 import { fingerprint, recordEvent, stateDetail, WHOLE_CHECKOUT } from './memoryVerify';
@@ -102,7 +102,7 @@ import { captureScreenshot, isLoopbackUrl, resolveTarget } from './screenshot';
 import { CliPool } from './cliPool';
 import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneLine, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
-import { codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
+import { codexCalls, codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
 import { applyWorktree, createWorktree, gitStamp, keepWorktree, lineEnds, noFilters, removeWorktree, safeGit } from './worktree';
 import { deleteNulFile, isNulFile } from './nulFiles';
 import * as P from './prompts';
@@ -222,10 +222,19 @@ interface Submission {
 
 /** How a stage is re-entered after a verification or a re-diagnosis: the first prompt of that pass. */
 interface Entry {
-  prompt: () => string;
+  /** `alone` false: on top of the author's prompt, in a new conversation (prompts.ts). */
+  prompt: (alone?: boolean) => string;
   /** Going on after Aivenue restarted (not a new cycle). */
   resumed?: boolean;
+  /** After a restart: what had brought the work back to its author (Round.sentBack). None: the task itself is still to be done. */
+  sentBack?: string;
 }
+/** In a new conversation what brought the work back comes before the restart; `revise`: what one that goes on is told besides. */
+const afterRestart = (o: { sentBack?: string; revise?: string; submitted?: string }): Entry => ({
+  resumed: true,
+  sentBack: o.sentBack,
+  prompt: (alone = true) => (alone ? P.resumeAfterRestartPrompt(o) : [o.sentBack, P.resumeAfterRestartPrompt({ submitted: o.submitted })].filter(Boolean).join('\n\n')),
+});
 /** Where a resumed workflow starts: the stage, and what its first agent is told. */
 type ResumeFrom = { stage: StageKey | 'verify'; entry?: Entry };
 
@@ -694,8 +703,7 @@ export class Orchestrator {
     const order = (['plan', 'implement', 'verify'] as const).filter((k) => (k === 'verify' ? run.config.verify?.enabled : run.config[k].enabled));
     const running = order.filter((k) => run.stages[k]?.status === 'running');
     // Several "running" (a re-plan after an earlier implementation): the one whose newest round started last.
-    const lastStart = (k: StageKey | 'verify') => Math.max(0, ...(run.stages[k]?.rounds ?? []).map((r) => run.agents[r.authorAgentId ?? r.reviewerAgentId ?? '']?.startedAt ?? 0));
-    let stage = running.sort((a, b) => lastStart(b) - lastStart(a))[0] ?? order.find((k) => run.stages[k]?.status === 'pending');
+    let stage = running.sort((a, b) => this.lastStart(run, b) - this.lastStart(run, a))[0] ?? order.find((k) => run.stages[k]?.status === 'pending');
     if (!stage) return order.includes('verify') ? { stage: 'verify' } : undefined;
     if (stage === 'verify') {
       const st = run.stages.verify!;
@@ -712,16 +720,17 @@ export class Orchestrator {
       const next = order[order.indexOf(stage) + 1];
       if (!next) return undefined;
       stage = next;
-      return next === 'verify' ? { stage } : { stage, entry: { resumed: true, prompt: () => P.resumeAfterRestartPrompt({}) } };
+      // It had been implemented before: this plan is a revised one, to be done on top of the code that is there.
+      const revised = next === 'implement' && run.stages.implement.rounds.some((r) => r.submission);
+      return next === 'verify' ? { stage } : { stage, entry: afterRestart({ sentBack: revised ? P.implementRevisedPrompt(run.plan, false) : undefined }) };
     }
-    if (last?.review) {
-      const revise = stage === 'plan' ? P.planRevisePrompt(run.config, last.review) : P.fixPrompt(last.review);
-      return { stage, entry: { resumed: true, prompt: () => P.resumeAfterRestartPrompt({ revise }) } };
-    }
+    const revise = (review: Review, alone?: boolean) => (stage === 'plan' ? P.planRevisePrompt(run.config, review, undefined, alone) : P.fixPrompt(review, undefined, alone));
+    if (last.review) return { stage, entry: afterRestart({ sentBack: revise(last.review, false), revise: revise(last.review) }) };
     // Cut off before its review: the round starts again, and the author confirms what it had submitted.
-    const submitted = last?.submission?.summary;
-    if (last) st.rounds.pop();
-    return { stage, entry: { resumed: true, prompt: () => P.resumeAfterRestartPrompt({ submitted }) } };
+    st.rounds.pop();
+    // (A round saved before 0.4.4 does not say what had sent it back: the review before it does.)
+    const before = st.rounds.at(-1)?.review;
+    return { stage, entry: afterRestart({ sentBack: last.sentBack ?? (before?.verdict === 'revise' ? revise(before, false) : undefined), submitted: last.submission?.summary }) };
   }
 
   /**
@@ -733,8 +742,12 @@ export class Orchestrator {
     const thread = run.config.threadId ?? run.id;
     if ([...this.runs.values()].some((r) => (r.config.threadId ?? r.id) === thread && r.createdAt > run.createdAt)) return undefined;
     const cut = (['plan', 'implement', 'verify'] as const).filter((k) => run.stages[k]?.status === 'cancelled');
-    const lastStart = (k: StageKey | 'verify') => Math.max(0, ...(run.stages[k]?.rounds ?? []).map((r) => run.agents[r.authorAgentId ?? r.reviewerAgentId ?? '']?.startedAt ?? 0));
-    return [...cut].sort((a, b) => lastStart(b) - lastStart(a))[0];
+    return [...cut].sort((a, b) => this.lastStart(run, b) - this.lastStart(run, a))[0];
+  }
+
+  /** When an agent of this stage last started. (A round names its agent only once that turn is over: not the one cut off.) */
+  private lastStart(run: WorkflowRun, stage: PhaseKey): number {
+    return Math.max(0, ...Object.values(run.agents).map((a) => (a.stage === stage ? (a.startedAt ?? 0) : 0)));
   }
 
   /**
@@ -1487,7 +1500,7 @@ export class Orchestrator {
     this.log(run, L('你追加的訊息改變了需求：請計畫者更新計畫', 'Your message changes the task: the planner updates the plan'), 'info', true);
     const spec = this.d.registry.get(cfg.author.provider);
     const resume = this.keepsSessions(run) && stage.authorSessionId && spec?.run.resume && spec.capabilities?.resume !== false ? stage.authorSessionId : undefined;
-    const prompt = resume ? P.amendPlanPrompt(message) : `${P.planDraftPrompt(run.config, '')}\n\nCURRENT PLAN:\n${P.planBlock(run.plan)}\n\n${P.amendPlanPrompt(message)}`;
+    const prompt = resume ? P.amendPlanPrompt(message) : P.planDraftPrompt(run.config, '', undefined, { now: P.amendPlanPrompt(message, false), done: true, plan: run.plan });
     const n = stage.rounds.length + 1;
     const round: Round = { n, userFeedback: message };
     stage.rounds.push(round);
@@ -3420,14 +3433,14 @@ export class Orchestrator {
       if (!skipPlan && (first || planEntry)) {
         await this.runStage(run, 'plan', planEntry);
         // After a re-plan the implementer gets the revised plan (also after resuming one, once it had implemented).
-        if (planEntry && (!from || run.stages.implement.rounds.length)) implEntry = { prompt: () => P.implementRevisedPrompt(run.plan) };
+        if (planEntry && (!from || run.stages.implement.rounds.length)) implEntry = { prompt: (alone) => P.implementRevisedPrompt(run.plan, alone) };
         planEntry = undefined;
       }
       const impl = skipImpl ? {} : await this.runStage(run, 'implement', implEntry);
       implEntry = undefined;
       if (impl.replan) {
         this.nextCycle(run);
-        planEntry = { prompt: () => P.replanPrompt(run.config, impl.replan!.why, impl.replan!.detail, true) };
+        planEntry = { prompt: (alone) => P.replanPrompt(run.config, impl.replan!.why, impl.replan!.detail, true, alone) };
         continue;
       }
       const vcfg = run.config.verify;
@@ -3437,11 +3450,11 @@ export class Orchestrator {
       if (next === 'done') return;
       this.nextCycle(run);
       if (next === 'plan') {
-        planEntry = { prompt: () => P.replanPrompt(run.config, route.reason, P.verificationText(verification), !!route.rediagnose) };
+        planEntry = { prompt: (alone) => P.replanPrompt(run.config, route.reason, P.verificationText(verification), !!route.rediagnose, alone) };
       } else {
         // No planning stage: the implementer also changes the approach.
         const r = route.to === 'planner' ? { ...route, reason: `${route.reason} (there is no planning stage: change the approach yourself)` } : route;
-        implEntry = { prompt: () => P.verifyFixPrompt(verification, r) };
+        implEntry = { prompt: (alone) => P.verifyFixPrompt(verification, r, undefined, alone) };
       }
     }
   }
@@ -3727,32 +3740,25 @@ export class Orchestrator {
 
       // ----- author -----
       const subText = this.subBlock(run, 0);
-      const buildPrompt = () => {
+      const buildPrompt = (note: string) => {
         const authorSpec = this.d.registry.get(cfg.author.provider);
         const resume = !!(this.keepsSessions(run) && stage.authorSessionId && authorSpec?.run.resume && authorSpec.capabilities?.resume !== false);
-        if (entry && n === firstN) {
-          if (resume) return { resume, prompt: entry.prompt() };
-          const base = isPlan
-            ? `${P.planDraftPrompt(run.config, subText)}\n\nYOUR PREVIOUS PLAN:\n${P.planBlock(run.plan)}`
-            : `${P.implementPrompt(run.config, run.plan, subText)}\n\nYou (or another agent) already implemented this earlier; the current code is in the working directory.`;
-          return { resume, prompt: `${base}\n\n${entry.prompt()}` };
-        }
-        if (n === 1 && !pendingReview) {
-          return { resume, prompt: isPlan ? P.planDraftPrompt(run.config, subText, userFeedback) : P.implementPrompt(run.config, run.plan, subText, userFeedback) };
-        }
-        const revise = isPlan ? P.planRevisePrompt(run.config, pendingReview, userFeedback) : P.fixPrompt(pendingReview, userFeedback);
-        if (resume) return { resume, prompt: revise };
-        const base = isPlan
-          ? `${P.planDraftPrompt(run.config, subText)}\n\nYOUR PREVIOUS PLAN:\n${P.planBlock(run.plan)}`
-          : `${P.implementPrompt(run.config, run.plan, subText)}\n\nYou (or another agent) already implemented this earlier; the current code is in the working directory.`;
-        return { resume, prompt: `${base}\n\n${revise}` };
+        // What brings the work back to its author: a verification, a new plan or a restart, else the review or the user.
+        const from = entry && n === firstN ? entry : undefined;
+        const back = from ? from.prompt : n === 1 && !pendingReview ? undefined : (alone?: boolean) => (isPlan ? P.planRevisePrompt(run.config, pendingReview, userFeedback, alone) : P.fixPrompt(pendingReview, userFeedback, alone));
+        if (!back) return { resume, prompt: (isPlan ? P.planDraftPrompt(run.config, subText, userFeedback) : P.implementPrompt(run.config, run.plan, subText, userFeedback)) + note };
+        round.sentBack = from?.resumed ? from.sentBack : back(false);
+        if (resume) return { resume, prompt: back() + note };
+        // A new conversation reads that first, and after it the task it belongs to.
+        const again = { now: back(false) + note, done: !from?.resumed || !!from.sentBack };
+        return { resume, prompt: isPlan ? P.planDraftPrompt(run.config, subText, undefined, { ...again, plan: run.plan }) : P.implementPrompt(run.config, run.plan, subText, undefined, again) };
       };
 
       let authorResult: Submission | undefined;
       let note = '';
       const authorTried = new Set<string>();
       for (;;) {
-        const { resume, prompt } = buildPrompt();
+        const { resume, prompt } = buildPrompt(note);
         // What this round's author may respond to: the issues of the review that sent the work back, and those of a goal
         // verification when the stage restarted from one.
         const lastVerify = run.stages.verify?.rounds.at(-1)?.verification;
@@ -3763,7 +3769,7 @@ export class Orchestrator {
           stage: key,
           round: n,
           // A conversation compacted into a summary goes on in a fresh one that starts from it.
-          prompt: prompt + note + (!resume && stage.authorHandoff ? P.handoffBlock(stage.authorHandoff) : ''),
+          prompt: prompt + (!resume && stage.authorHandoff ? P.handoffBlock(stage.authorHandoff) : ''),
           mode: isPlan ? 'readonly' : 'write',
           resume: resume ? stage.authorSessionId : undefined,
           expect: isPlan ? 'submit_plan' : 'submit_work',
@@ -4287,7 +4293,8 @@ export class Orchestrator {
       let auth;
       let mcpServers;
       try {
-        auth = await this.d.registry.runAuth(info.provider);
+        // (/compact is a command of the CLI's own.)
+        auth = await this.d.registry.runAuth(info.provider, prompt.startsWith('/'));
         // Before the CLI starts, once per conversation (e.g. Windows about to ask for administrator rights).
         for (const n of auth?.notices ?? []) if (!run.log.some((l) => l.text === n)) this.log(run, n, 'warn', true);
         mcpServers = lean ? [] : await this.d.capabilities.serversFor(info.provider);
@@ -4394,10 +4401,12 @@ export class Orchestrator {
         ],
         !!resume,
         turnStart,
+        plain || spec.capabilities?.mcp === false ? '' : JSON.stringify(this.toolsFor(secret)),
       );
       // The latest 40 turns in detail; the whole run in totals.
       info.promptTurns = [...(info.promptTurns ?? []), turn].slice(-40);
       info.promptTotals = addTurn(info.promptTotals, turn);
+      const onCall = (input?: number) => addCall(info.promptTotals!, turn, input);
       const res = await runAgent({
         spec,
         prompt: plain ? prompt : prompt + rules + shared + projectMemory + advisorText + files + skills + skillsAgain,
@@ -4440,6 +4449,7 @@ export class Orchestrator {
           onClose: (s) => this.sessions.delete(s),
         },
         onEvent: (e, isUpdate) => this.onAgentEvent(run, info, e, isUpdate),
+        onCall,
       });
       keptAlive = !!res.keptAlive;
       if (res.sessionId) info.sessionId = res.sessionId;
@@ -4451,6 +4461,7 @@ export class Orchestrator {
       const wordsSid = res.sessionId ?? resume;
       if (earlierWords && wordsSid && delivered) (run.wordsSeen ??= {})[wordsSid] = earlierIds;
       await this.readAgentContext(info, spec, res.sessionId, run.config.cwd);
+      if (spec.output === 'codex-jsonl' && res.sessionId) for (const input of await codexCalls(spec, res.sessionId, resume ? turnStart : undefined).catch(() => [])) onCall(input);
       const served = await this.d.servedBy?.(spec.accountOf ?? spec.id, this.requestedModel.get(info.id) ?? info.model, turnStart, now()).catch(() => undefined);
       if (served) info.servedBy = [...new Set([...(info.servedBy ?? []), ...served])];
       info.resumed = info.resumed || res.resumed;

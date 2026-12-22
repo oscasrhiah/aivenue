@@ -354,6 +354,44 @@ test('Gemini 範本在沒信任過的資料夾也能無頭執行（用環境變�
   assert.ok(!JSON.stringify(gemini.run.common).includes('--skip-trust'));
 });
 
+test('只用 Aivenue 分享的 MCP 與 Skill：預設關閉，每個帳號各自開關；開啟後才帶參數，/compact 那一輪保留 CLI 自己的指令；以前存下的修改過的定義也有，沒有這種參數的供應商不受影響', async () => {
+  const r = registry();
+  const args = async (id, command) => (await r.runAuth(id, command)).args.flat();
+  const on = (id) => r.list().find((p) => p.spec.id === id).sharedOnly;
+  assert.deepEqual([await args('claude'), on('claude')], [[], undefined]);
+  r.setSharedOnly('claude', true);
+  assert.deepEqual([await args('claude'), on('claude')], [['?--strict-mcp-config', '?--disable-slash-commands'], true]);
+  assert.deepEqual(await args('claude', true), ['?--strict-mcp-config'], '/compact is one of the commands the other flag turns off');
+  // Codex: as settings, which a version that does not know them passes over (--disable would keep it from starting).
+  r.setSharedOnly('codex', true);
+  assert.deepEqual(await args('codex'), ['-c', 'features.plugins=false', '-c', 'features.apps=false']);
+  // API mode, and another setting of the same provider: the switch stays.
+  r.secrets = { ...r.secrets, get: async () => 'sk-entered' };
+  await r.file.change((s) => void (s.settings.claude.authMode = 'api'));
+  r.setDefaults('claude', 'opus');
+  assert.deepEqual(await args('claude'), ['?--strict-mcp-config', '?--disable-slash-commands']);
+  r.setSharedOnly('claude', false);
+  assert.deepEqual([await args('claude'), on('claude')], [[], undefined]);
+  // A definition saved before the switch existed gets it, a custom one that runs the same tool too; one that says it itself keeps its own.
+  const { sharedOnly, ...run } = r.get('claude').run;
+  r.upsert({ ...r.get('claude'), run });
+  assert.deepEqual(r.get('claude').run.sharedOnly, sharedOnly);
+  r.upsert({ ...spec(undefined), id: 'my-codex', command: 'codex' });
+  assert.deepEqual(r.get('my-codex').run.sharedOnly, r.get('codex').run.sharedOnly);
+  r.upsert({ ...r.get('claude'), run: { ...run, sharedOnly: { args: [['--own']] } } });
+  r.setSharedOnly('claude', true);
+  assert.deepEqual(await args('claude'), ['--own']);
+  // No such args: no switch on the page, and nothing is passed.
+  assert.equal(r.get('opencode').run.sharedOnly, undefined);
+  r.setSharedOnly('opencode', true);
+  assert.deepEqual(await args('opencode'), []);
+  // Each account by itself (node stands in for the tool).
+  r.upsert({ ...spec(undefined), id: 'tool', accounts: { env: 'TOOL_HOME', home: '~/.tool-of-the-test' }, run: { common: [], prompt: 'stdin', sharedOnly: { args: [['--only-shared']] } } });
+  const work = r.addAccount('tool', 'work');
+  r.setSharedOnly(work, true);
+  assert.deepEqual([await args('tool'), await args(work)], [[], ['--only-shared']]);
+});
+
 test('訂閱方式：Aivenue 環境裡的 ANTHROPIC_API_KEY 不會傳給 Claude Code（否則改用金鑰計費，用量上限也不會觸發）；API 方式照常帶金鑰', async () => {
   const before = { key: process.env.ANTHROPIC_API_KEY, url: process.env.ANTHROPIC_BASE_URL };
   process.env.ANTHROPIC_API_KEY = 'sk-ant-from-the-shell';
