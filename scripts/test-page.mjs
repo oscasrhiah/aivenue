@@ -1035,6 +1035,13 @@ test('對話載入時寫「載入中…」，找不到的寫明並可以開新�
   await p.until(`location.hash === '#/new' && !!${BOX}`);
 });
 
+/**
+ * Under the message box: which of the two names are cut, the width of the workflow's button (50 px: only its icon and the
+ * chevron are left) and the room nothing uses. Each text's own width against its box, in fractions of a pixel: scrollWidth
+ * is rounded, and misses what is enough for an ellipsis.
+ */
+const NAMES = "(() => { const cut = (s) => { const e = document.querySelector('.wf-row ' + s); const r = document.createRange(); r.selectNodeContents(e); return r.getBoundingClientRect().width > e.getBoundingClientRect().width + 0.01; }; const box = (s) => document.querySelector(s).getBoundingClientRect(); return { names: ['.wf-folder .wf-text', '.adv-who'].filter(cut).join(), flow: box('.wf-row .wf-btn').width, free: box('.wf-row').right - box('.wf-row .wf-btn').right }; })()";
+
 test('輸入框的控制項在 440 到 600 px 之間不會互相疊住，頁面也不會橫向捲動：放不下時流程先縮，資料夾和顧問的名字接著縮，權限一直完整', onPage, async () => {
   // In the row, each control ends before the next one begins, and the last before the page's edge.
   const over = "(() => { const r = [...document.querySelectorAll('.composer-bar > .clip, .wf-row .wf-ctl, .composer-bar > :not(.clip, .wf-bar, input), .composer .wf-sum > button')].map((e) => [e.className, e.getBoundingClientRect()]).filter(([, b]) => b.width).sort((a, b) => a[1].left - b[1].left); const out = r.flatMap(([c, b], i) => (b.right > (r[i + 1]?.[1].left ?? innerWidth) + 0.5 ? [c + ' ' + Math.round(b.right - (r[i + 1]?.[1].left ?? innerWidth))] : [])); const perm = document.querySelector('.wf-row .perm-btn'); if (perm.scrollWidth > perm.clientWidth) out.push('permission cut'); if (document.documentElement.scrollWidth > innerWidth) out.push('page scrolls'); return out.join(); })()";
@@ -1051,14 +1058,14 @@ test('輸入框的控制項在 440 到 600 px 之間不會互相疊住，頁面�
       await p.width(width);
       const o = await p.at(over);
       if (o) bad.push(`${locale} ${permission} ${width}: ${o}`);
+      const { names: cut, flow } = await p.at(NAMES);
+      if (cut && flow > 50.5) bad.push(`${locale} ${permission} ${width}: ${cut} cut, the workflow has ${Math.round(flow)}`);
     }
   }
   assert.deepEqual(bad, []);
 });
 
 test('輸入框下的資料夾和顧問的名字，流程還有字可以縮時一個字都不少（少零點幾 px 就會變成「顧問：…」）；流程用不到的位置留給它們，中文和英文、桌面版和 VS Code 都一樣', onPage, async () => {
-  // Each text's own width against the room it has, in fractions of a pixel: scrollWidth is rounded and misses what is enough for an ellipsis.
-  const look = "(() => { const cut = (s) => { const e = document.querySelector('.wf-row ' + s); const r = document.createRange(); r.selectNodeContents(e); return r.getBoundingClientRect().width > e.getBoundingClientRect().width + 0.01; }; const box = (s) => document.querySelector(s).getBoundingClientRect(); return { names: ['.wf-folder .wf-text', '.adv-who'].filter(cut).join(), flow: box('.wf-row .wf-btn').width, free: box('.wf-row').right - box('.wf-row .wf-btn').right }; })()";
   const names = [provider('claude', 'Claude Code'), provider('codex~work', 'Codex（工作帳號）')];
   const four = { plan: { ...stage, author: { provider: 'claude' }, reviewer: { provider: 'codex~work' } }, implement: { ...stage, reviewer: { provider: 'claude' } } };
   const long = { cwd: '/work/aivenue-improve-0.4.4-page-and-restore', advisor: { mode: 'cross', provider: 'codex~work', model: 'deepseek-v4.1-flash-experimental' } };
@@ -1078,7 +1085,7 @@ test('輸入框下的資料夾和顧問的名字，流程還有字可以縮時�
       await p.until(`document.querySelector('.title-text')?.textContent === '${id}'`);
       for (const width of [1440, 1000, 700, 640, 600, 560, 520, 480]) {
         await p.width(width);
-        const o = await p.at(look);
+        const o = await p.at(NAMES);
         if (o.free < 1) short++;
         if (o.names && (o.flow > 50.5 || o.free > 1)) bad.push(`${locale} ${vscode ? 'vscode' : 'desktop'} ${id} ${width}: ${o.names}, the workflow has ${Math.round(o.flow)}, free ${Math.round(o.free)}`);
       }
