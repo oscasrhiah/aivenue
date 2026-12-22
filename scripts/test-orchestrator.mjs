@@ -5035,16 +5035,17 @@ test('停止時還沒回覆或太晚才允許的對外動作也列出；接續�
 });
 
 test('等你核准時 Aivenue 重新啟動：對外動作的卡片還在也按得動，允許後接續的 agent 直接通過，沒按就接回同一張；指令的核准卡和舊版存的卡片收掉；改送新訊息時移到清單', async () => {
-  for (const then of ['allow', 'wait', 'old', 'message']) {
+  for (const then of ['allow', 'allowed before', 'wait', 'old', 'message']) {
     const first = setup();
     const got = {};
+    const cli = new AbortController();
     let ready;
     const asked = new Promise((res) => (ready = res));
     fakeAgents(first.orch, {
       executor: [
         async (o, secret) => {
           o.callTool(secret, 'approval_prompt', { tool_name: 'Bash', input: { command: 'npm test' } });
-          o.callTool(secret, 'confirm_external_action', PUSH);
+          o.callTool(secret, 'confirm_external_action', PUSH, cli.signal);
           ready();
           await new Promise(() => {});
         },
@@ -5052,8 +5053,12 @@ test('等你核准時 Aivenue 重新啟動：對外動作的卡片還在也按�
     });
     const id = first.orch.start(withSubs(first.cwd, { permission: 'ask' })).id;
     await asked;
+    if (then === 'allowed before') {
+      cli.abort();
+      first.orch.approve(id, first.orch.runs.get(id).approvals.find((a) => a.abandoned).id, 'allow');
+    }
     const saved = structuredClone(first.orch.runs.get(id));
-    assert.equal(saved.approvals.length, 2);
+    assert.equal(saved.approvals.length, then === 'allowed before' ? 1 : 2);
     if (then === 'old') for (const a of saved.approvals) delete a.external;
     first.orch.d.store.saveNow(saved);
     first.orch.d.store.freeze([]);
@@ -5073,7 +5078,7 @@ test('等你核准時 Aivenue 重新啟動：對外動作的卡片還在也按�
     });
     const run = orch.runs.get(id);
     const push = saved.approvals.find((a) => a.external)?.id;
-    assert.deepEqual(run.approvals.map((a) => [a.id, a.abandoned]), then === 'old' ? [] : [[push, true]], then);
+    assert.deepEqual(run.approvals.map((a) => [a.id, a.abandoned]), push ? [[push, true]] : [], then);
     if (then === 'message') {
       const next = await settle(orch, orch.start(withSubs(first.cwd, { continueFrom: id })).id);
       assert.equal(next.status, 'completed', next.error);
@@ -5084,7 +5089,7 @@ test('等你核准時 Aivenue 重新啟動：對外動作的卡片還在也按�
     assert.deepEqual(orch.autoResume(), [id]);
     const r = await settle(orch, id);
     assert.equal(r.status, 'completed', r.error);
-    if (then === 'allow') assert.deepEqual(got.cards, [], 'it went through without another card');
+    if (then.startsWith('allow')) assert.deepEqual(got.cards, [], 'it went through without another card');
     else assert.deepEqual(got.cards.map((c) => [c[0] === push, c[1]]), [[then === 'wait', false]]);
     assert.match(got.said, /^approved/, then);
     assert.deepEqual([r.sideEffects.length, r.deniedActions ?? []], [1, []], then);
