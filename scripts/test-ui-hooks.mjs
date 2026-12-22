@@ -472,6 +472,36 @@ test('電腦的時鐘被往回調：這一邊照樣馬上看到另一邊改的�
   }
 });
 
+test('CLI 回報的模型上下文大小：App 與 VS Code 各記的都在；啟動時檔案正被別的程式占用，也不會把以前記的蓋掉', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { ProviderRegistry, secrets } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-measured-'));
+  const file = path.join(dir, 'model-context.json');
+  const hub = () => new ProviderRegistry(dir, secrets(), () => undefined);
+  hub().upsert(TOOL);
+  const app = hub();
+  const { readFileSync } = nfs;
+  let vscode;
+  app.noteContext('tool', 'a', 100);
+  nfs.readFileSync = (f, ...rest) => {
+    if (String(f) === file) throw Object.assign(new Error('EBUSY: resource busy or locked, open'), { code: 'EBUSY' });
+    return readFileSync(f, ...rest);
+  };
+  try {
+    vscode = hub();
+    vscode.noteContext('tool', 'b', 200);
+  } finally {
+    nfs.readFileSync = readFileSync;
+  }
+  vscode.noteContext('tool', 'c', 300);
+  app.noteContext('tool', 'd', 400);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { 'tool a': 100, 'tool b': 200, 'tool c': 300, 'tool d': 400 });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('另一邊改了供應商：這一邊只通知畫面一次，新加的帳號也在這一邊檢查登入；自己的改動不算；OmniRoute 兩邊各跑一份時，各用各的位址', async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');

@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import type { ArgGroup, AuthMode, CatalogProvider, ModelInfo, ProviderInfo, ProviderSpec } from '../types';
 import { capture, childPath, isFile, needsCmd, ONLY_THROUGH_CMD, openTerminal, resolveCommand, searchedPlaces, specCommand, takesEffort, terminalLine, type TerminalRequest } from '../proc';
 import type { SecretStore } from '../secrets';
-import { SharedJson } from '../sharedFile';
+import { isObject, readWhole, SharedJson, writeAtomic } from '../sharedFile';
 import { L } from '../i18n';
 import { BUILTIN_PROVIDERS, RETIRED_BUILTINS } from './builtin';
 import { lookupModel } from '../modelContext';
@@ -321,9 +321,9 @@ export class ProviderRegistry {
     }));
     this.measuredFile = path.join(dataDir, 'model-context.json');
     try {
-      this.measured = JSON.parse(fs.readFileSync(this.measuredFile, 'utf8'));
+      this.measured = readWhole(this.measuredFile, isObject) ?? {};
     } catch {
-      // none measured yet
+      // cannot be read right now: read again before it is written (noteContext)
     }
     this.accountsDir = path.join(dataDir, 'accounts');
     this.onChange = onChange;
@@ -575,9 +575,11 @@ export class ProviderRegistry {
     this.modelCache.delete(spec.accountOf ?? spec.id);
     this.modelCache.delete(id);
     try {
-      fs.writeFileSync(this.measuredFile, JSON.stringify(this.measured, null, 2));
+      // (With what the other hub measured. One that cannot be read now is not written over.)
+      this.measured = { ...this.measured, ...readWhole<Record<string, number>>(this.measuredFile, isObject), [key]: window };
+      writeAtomic(this.measuredFile, JSON.stringify(this.measured, null, 2));
     } catch {
-      // read-only data folder: keep it for this session
+      // it cannot be read or written now: kept for this session
     }
   }
 
