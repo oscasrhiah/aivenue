@@ -130,6 +130,11 @@ test('側欄收合存在設定裡（不是頁面自己的 localStorage）：App 
   assert.deepEqual(new SettingsStore(dir).get().sidebarHidden, { app: true, vscode: false });
   assert.throws(() => s.set({ sidebarHidden: { app: 'yes' } }), /sidebarHidden/);
   assert.throws(() => s.set({ sidebarHidden: { other: true } }), /sidebarHidden/);
+  s.set({ progressPanel: { app: false } });
+  s.set({ progressPanel: { vscode: true }, sidebarHidden: { app: false } });
+  assert.deepEqual([s.get().progressPanel, s.get().sidebarHidden], [{ app: false, vscode: true }, { app: false, vscode: false }]);
+  assert.throws(() => s.set({ progressPanel: { app: 1 } }), /progressPanel/);
+  assert.throws(() => s.set({ notify: 'loud' }), /notify/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

@@ -112,13 +112,17 @@ export class SettingsStore {
     if (patch.locale && !['zh-TW', 'en'].includes(patch.locale)) throw new Error('unsupported locale');
     if (patch.theme && !['system', 'light', 'dark'].includes(patch.theme)) throw new Error('unsupported theme');
     if (patch.accent && !/^#[0-9a-f]{6}$/i.test(patch.accent)) throw new Error('accent must be #rrggbb');
-    // The app and VS Code each keep their own side of sidebarHidden: a change of one leaves the other as it was.
-    const side = patch.sidebarHidden;
-    if (side !== undefined && (typeof side !== 'object' || side === null || Object.entries(side).some(([k, v]) => !['app', 'vscode'].includes(k) || typeof v !== 'boolean'))) throw new Error('sidebarHidden must be { app?: boolean, vscode?: boolean }');
+    if (patch.notify && !['all', 'waiting', 'off'].includes(patch.notify)) throw new Error('unsupported notify');
+    // The app and VS Code each keep their own side of these: a change of one leaves the other as it was.
+    const sides = (['sidebarHidden', 'progressPanel'] as const).filter((k) => patch[k] !== undefined);
+    for (const name of sides) {
+      const side: unknown = patch[name];
+      if (typeof side !== 'object' || side === null || Object.entries(side).some(([k, v]) => !['app', 'vscode'].includes(k) || typeof v !== 'boolean')) throw new Error(`${name} must be { app?: boolean, vscode?: boolean }`);
+    }
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     this.locked(() => {
       const latest = this.read();
-      this.value = { ...latest, ...patch, ...(side ? { sidebarHidden: { ...latest.sidebarHidden, ...side } } : {}) };
+      this.value = { ...latest, ...patch, ...Object.fromEntries(sides.map((k) => [k, { ...latest[k], ...patch[k] }])) };
       const tmp = `${this.file}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(this.value, null, 2));
       fs.renameSync(tmp, this.file);

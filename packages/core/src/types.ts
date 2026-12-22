@@ -742,6 +742,14 @@ export interface AppSettings {
   sidebarHidden?: { app?: boolean; vscode?: boolean };
   /** The work panel beside a conversation (the desktop app, wide windows): shown or not, as the user left it. Unset: shown once it has something in it. */
   workPanel?: boolean;
+  /** The progress panel above the message box, open or folded, as the user left it, for the app and for VS Code apart. Unset: open in a wide window. */
+  progressPanel?: { app?: boolean; vscode?: boolean };
+  /** The user's own workflow setup before another flow was picked for new conversations: picking 「原本的設定」 brings it back. */
+  flowBefore?: Omit<WorkflowConfig, 'goal' | 'title' | 'cwd'>;
+  /** What Aivenue tells about while its window is not in front: everything (the default), only what waits for the user, or nothing. */
+  notify?: 'all' | 'waiting' | 'off';
+  /** Look on GitHub once a day whether a newer version is out (default on). */
+  checkUpdates?: boolean;
 }
 
 // ---------- Workflow configuration ----------
