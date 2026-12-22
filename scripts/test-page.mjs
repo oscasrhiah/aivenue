@@ -840,6 +840,16 @@ test('送出前的預檢有錯誤時，「先不送，我去處理」開啟工�
   await close();
 });
 
+test('角色用的帳號已經移除時，工作流設定照實寫出來，不會顯示成清單的第一家；改選第一家也選得了', onPage, async () => {
+  const draft = { cwd: '/work/app', plan: { ...stage, enabled: false }, implement: { ...stage, author: { provider: 'codex~work' } }, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' } };
+  const p = await open({ runs: [], providers: PROVIDERS, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', draft } });
+  await p.click('.composer .wf-folder');
+  const chosen = "(() => { const s = document.querySelector('.wf-modal .role-pick select'); return s && [s.value, s.selectedOptions[0].textContent, s.options.length]; })()";
+  assert.deepEqual(await p.until(chosen), ['codex~work', 'codex~work · 已移除', 3]);
+  await p.at("(() => { const s = document.querySelector('.wf-modal .role-pick select'); s.value = 'claude'; s.dispatchEvent(new Event('change', { bubbles: true })); })()");
+  assert.deepEqual(await p.until(`(${chosen})[2] === 2 && ${chosen}`), ['claude', 'Claude Code', 2]);
+});
+
 // No page shows this view at the moment, so it is drawn without a browser.
 test('只能看的工作流設定也分層：同樣收成一行並寫出值，可以展開，裡面的控制項不能改', async () => {
   const b = await build({ stdin: { contents: `export { RoleSettings } from './packages/ui/src/components/RoleSettings';`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', write: false, logLevel: 'silent', jsx: 'automatic', external: ['react', 'react-dom', 'react/jsx-runtime', 'lucide-react'] });
