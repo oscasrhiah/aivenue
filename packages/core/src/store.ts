@@ -46,10 +46,10 @@ const readText = (file: string) => {
 
 /**
  * What renews the copy of a run besides its stages (write): what the user decided and said, what was done outside this
- * computer, and where the result is. Older than any of these, the copy would work against the user's last word, do a
+ * computer, and where the result is (and whether it can be taken back). Older than any of these, the copy would work against the user's last word, do a
  * thing twice, or lose a result that was kept.
  */
-const KEPT = (run: WorkflowRun) => [run.config, run.projectMemory?.mode, run.worktree?.state, run.sideEffects?.length, run.deniedActions, run.userMessages?.length];
+const KEPT = (run: WorkflowRun) => [run.config, run.projectMemory?.mode, run.worktree?.state, run.changes?.why, run.sideEffects?.length, run.deniedActions, run.userMessages?.length];
 
 /** A date and time as the page writes them: "2026/12/22 23:15". */
 const when = (ts: number) => {
@@ -311,10 +311,13 @@ export class RunStore {
     if (failed) throw failed;
   }
 
-  /** Throws when it cannot be written (a full disk, say): it is told then (onUnsaved), and tried again until it is. */
-  saveNow(run: WorkflowRun): void {
+  /**
+   * Throws when it cannot be written (a full disk, say): it is told then (onUnsaved), and tried again until it is.
+   * `closing`: also after freeze(), for what git has already done for this run.
+   */
+  saveNow(run: WorkflowRun, closing = false): void {
     this.markOp(run);
-    if (this.frozen) return;
+    if (this.frozen && !closing) return;
     clearTimeout(this.saveTimers.get(run.id));
     this.saveTimers.delete(run.id);
     this.waiting.delete(run.id);

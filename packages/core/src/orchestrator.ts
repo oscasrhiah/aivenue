@@ -3482,20 +3482,27 @@ export class Orchestrator {
     const w = { cwd: wt.cwd, path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, filters: wt.filters };
     this.assertCopyFree(id);
     this.copyBusy.add(id);
-    let note: string;
+    // On record at once, also while Aivenue is closing: a kept result asked about again could be discarded, and with it
+    // the only branch that holds it.
+    const done = (state: 'applied' | 'kept' | 'discarded') => (note: string) => {
+      run.worktree = { ...wt, state, note };
+      // Follow-ups and "open folder" now point back at the user's project.
+      run.config.cwd = wt.origCwd;
+      if (state === 'applied') for (const o of run.outputs ?? []) o.abs = path.join(wt.origCwd, o.path);
+      this.log(run, note, 'info', true);
+      this.saveNow(run, true);
+    };
     try {
       await this.closeClis(run);
-      note = action === 'apply' ? await this.applyCopy(run, w) : action === 'keep' ? await keepWorktree(w) : (await removeWorktree(w), L('已捨棄隔離副本', 'Isolated copy discarded'));
+      if (action === 'apply') return await this.applyCopy(run, w, done('applied'));
+      if (action === 'keep') return await keepWorktree(w, done('kept'));
+      await removeWorktree(w);
+      const note = L('已捨棄隔離副本', 'Isolated copy discarded');
+      done('discarded')(note);
+      return note;
     } finally {
       this.copyBusy.delete(id);
     }
-    run.worktree = { ...wt, state: action === 'apply' ? 'applied' : action === 'keep' ? 'kept' : 'discarded', note };
-    // Follow-ups and "open folder" now point back at the user's project.
-    run.config.cwd = wt.origCwd;
-    if (action === 'apply') for (const o of run.outputs ?? []) o.abs = path.join(wt.origCwd, o.path);
-    this.log(run, note, 'info', true);
-    this.touch(run);
-    return note;
   }
 
   /** One file's changed lines since this message's workflow started; while it runs (or was cut off), up to now. */
@@ -3635,7 +3642,7 @@ export class Orchestrator {
    * Brings the copy's changes into the project, keeping the files it changes there as they were before and as they are
    * after: from then on these are what the message changed, and 還原 takes them out of the project again.
    */
-  private async applyCopy(run: WorkflowRun, wt: Worktree): Promise<string> {
+  private async applyCopy(run: WorkflowRun, wt: Worktree, done: (note: string) => void): Promise<string> {
     const dir = this.changesDir(run);
     const cwd = run.worktree!.origCwd;
     let after: ((rows: OutputFile[]) => Promise<void>) | undefined;
@@ -3647,10 +3654,16 @@ export class Orchestrator {
     } catch {
       // Not kept: it is applied all the same, only without 還原.
     }
-    const note = await applyWorktree(wt);
-    for (const o of run.outputs ?? []) delete o.restore;
-    if (after) await after(run.outputs ?? []).then(() => (run.changes = {}), () => undefined);
-    return note;
+    return applyWorktree(wt, async (note) => {
+      for (const o of run.outputs ?? []) delete o.restore;
+      // (Until the files are kept as they are now, there is nothing 還原 could go by.)
+      if (after) run.changes = { why: L('套用時沒有留下可以還原的內容', 'Nothing that could be brought back was kept when it was applied') };
+      done(note);
+      if (!after || !(await after(run.outputs ?? []).then(() => true, () => false))) return;
+      run.changes = {};
+      this.touch(run);
+      this.saveNow(run, true);
+    });
   }
 
   /** `held`: resumed while it waited for a quota reset, so where it goes on (`from`) is found after that. */
@@ -7044,9 +7057,9 @@ export class Orchestrator {
   }
 
   /** False when it could not be saved: the conversation says so, and it is tried again (RunStore.saveNow). */
-  private saveNow(run: WorkflowRun): boolean {
+  private saveNow(run: WorkflowRun, closing = false): boolean {
     try {
-      this.d.store.saveNow(run);
+      this.d.store.saveNow(run, closing);
       return true;
     } catch {
       return false;

@@ -8495,6 +8495,45 @@ test('刪除對話：還沒處理的隔離副本，連同副本資料夾、git �
   assert.equal(fs.existsSync(path.join(cwd, 'one.txt')), false);
 });
 
+test('「保留」和「套用」一成就記下來：副本資料夾還在刪、Aivenue 就關閉，或之後 run.json 壞掉，重新開啟後都不會再問一次；刪掉對話，保留的分支還在', async () => {
+  const s = setup();
+  const git = gitProject(s.cwd);
+  fakeAgents(s.orch, { executor: [writesOne] });
+  const run = async () => finished(s.orch, s.orch.start(config(s.cwd, { ...withoutPlan, isolation: 'worktree' })).id);
+  const [kept, applied] = [await run(), await run()];
+  const disk = (r) => JSON.parse(fs.readFileSync(path.join(s.orch.d.store.dirOf(r.id), 'run.json'), 'utf8'));
+  // Removing the copies never ends: Aivenue is closed meanwhile.
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const real = nfs.promises.rm;
+  const removing = [];
+  nfs.promises.rm = (p, ...a) => {
+    if (![kept, applied].some((r) => path.resolve(p) === path.resolve(r.worktree.path))) return real(p, ...a);
+    removing.push(p);
+    return new Promise(() => {});
+  };
+  try {
+    void s.orch.worktreeAction(applied.id, 'apply');
+    await until(() => removing.length === 1);
+    // This one is pressed, and Aivenue closes before git is done with it.
+    void s.orch.worktreeAction(kept.id, 'keep');
+    s.orch.suspendAll();
+    await until(() => removing.length === 2);
+  } finally {
+    nfs.promises.rm = real;
+  }
+  assert.deepEqual([kept, applied].map((r) => [disk(r).worktree.state, disk(r).config.cwd]), [['kept', s.cwd], ['applied', s.cwd]]);
+  assert.equal(fs.readFileSync(path.join(s.cwd, 'one.txt'), 'utf8'), '1');
+  // The record is lost to a power cut on top of it.
+  for (const r of [kept, applied]) fs.writeFileSync(path.join(s.orch.d.store.dirOf(r.id), 'run.json'), '\0'.repeat(500));
+  const { orch } = setup({ dir: s.dir });
+  assert.deepEqual([kept, applied].map((r) => orch.runs.get(r.id).worktree.state), ['kept', 'applied']);
+  // What it changed in the project can be taken out again.
+  await orch.restoreFiles(applied.id);
+  assert.equal(fs.existsSync(path.join(s.cwd, 'one.txt')), false);
+  await orch.delete(kept.id);
+  assert.equal(git('show', `${kept.worktree.branch}:one.txt`), '1');
+});
+
 test('隔離副本正在套用時不能刪除對話，也不能再按一次；刪不掉的副本會留住對話並寫出位置，專案不在了則照樣刪除', async () => {
   const { orch, cwd } = setup();
   gitProject(cwd);

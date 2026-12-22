@@ -199,11 +199,18 @@ async function patchOf(wt: Worktree, eol: string[]): Promise<string> {
   return r.stdout;
 }
 
-/** Apply the agents' changes to the user's working tree as uncommitted changes. */
-export async function applyWorktree(wt: Worktree): Promise<string> {
+/**
+ * Apply the agents' changes to the user's working tree as uncommitted changes. `done` is called the moment they are
+ * there, before the copy goes: what became of the copy is to be on record by then (removing it takes a while).
+ */
+export async function applyWorktree(wt: Worktree, done?: (note: string) => void | Promise<void>): Promise<string> {
   const eol = await readyToStore(wt);
   const input = await patchOf(wt, eol);
-  if (!input.trim()) return L('沒有需要套用的變更', 'Nothing to apply');
+  if (!input.trim()) {
+    const nothing = L('沒有需要套用的變更', 'Nothing to apply');
+    await done?.(nothing);
+    return nothing;
+  }
   try {
     await git(wt.repo, [...eol, 'apply', '--whitespace=nowarn', '-'], { input, encoding: 'latin1' });
   } catch {
@@ -211,17 +218,21 @@ export async function applyWorktree(wt: Worktree): Promise<string> {
     await git(wt.repo, [...eol, 'apply', '--3way', '--whitespace=nowarn', '-'], { input, encoding: 'latin1' });
   }
   // The changes are in the user's project now; a copy that can't be removed yet must not make this look failed.
+  const note = L('已套用到你的專案（尚未 commit，可在 git 中檢視差異）', 'Applied to your project (uncommitted; review the diff in git)');
+  await done?.(note);
   await removeWorktree(wt).catch(() => undefined);
-  return L('已套用到你的專案（尚未 commit，可在 git 中檢視差異）', 'Applied to your project (uncommitted; review the diff in git)');
+  return note;
 }
 
-/** Keep the result on its branch (committed) and remove the worktree folder. */
-export async function keepWorktree(wt: Worktree): Promise<string> {
+/** Keep the result on its branch (committed) and remove the worktree folder. `done`: as for applyWorktree. */
+export async function keepWorktree(wt: Worktree, done?: (note: string) => void): Promise<string> {
   await git(wt.path, [...(await readyToStore(wt)), 'add', '-A']);
   await commit(wt.path, 'Aivenue: result');
   // The result is on its branch now; a folder that can't be removed yet must not make this look failed.
+  const note = L(`已保留在分支 ${wt.branch}，可以用 git merge 或 cherry-pick 取用`, `Kept on branch ${wt.branch}; merge or cherry-pick it with git`);
+  done?.(note);
   await removeFolder(wt).catch(() => undefined);
-  return L(`已保留在分支 ${wt.branch}，可以用 git merge 或 cherry-pick 取用`, `Kept on branch ${wt.branch}; merge or cherry-pick it with git`);
+  return note;
 }
 
 /**
