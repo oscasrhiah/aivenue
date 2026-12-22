@@ -59,7 +59,7 @@ const program = (name, body) => {
   return file;
 };
 const versioned = "console.log(process.argv[2] === '--version' ? '2.0.31 (Fake CLI)' : 'other');";
-const saved = (r) => JSON.parse(fs.readFileSync(r.file, 'utf8'));
+const saved = (r) => JSON.parse(fs.readFileSync(r.file.file, 'utf8'));
 
 test('找不到 CLI：列出找過的位置，並能指定程式；存之前先執行一次讀版本，不像版本的說明原因、不存；存下的只有路徑，重新啟動後先用它', async () => {
   const r = registry();
@@ -89,7 +89,7 @@ test('找不到 CLI：列出找過的位置，並能指定程式；存之前先�
   assert.deepEqual([info().installed, info().resolvedPath, info().cliVersion, info().searched, info().programMissing], [true, mine, '2.0.31', undefined, undefined]);
   // Also after a restart, and before the usual places.
   program('usual/cli.js', versioned);
-  const later = new ProviderRegistry(path.dirname(r.file), r.secrets, () => undefined);
+  const later = new ProviderRegistry(path.dirname(r.file.file), r.secrets, () => undefined);
   assert.equal(info(later).resolvedPath, mine);
   // Gone (the tool moved again): the usual places, and the page can say so. Back to looking for it: nothing is kept.
   fs.rmSync(mine);
