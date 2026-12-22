@@ -37,7 +37,15 @@ function standInHub(data) {
     },
     'providers.list': () => data.providers ?? [],
     'providers.models': () => [],
-    'presets.list': () => [],
+    'presets.list': () => data.presets ?? [],
+    'presets.save': ({ preset }) => {
+      if (window.refuse) throw new Error(window.refuse);
+      return (data.presets = [...(data.presets ?? []), preset]);
+    },
+    'presets.delete': ({ id }) => {
+      if (window.refuse) throw new Error(window.refuse);
+      return (data.presets = data.presets.filter((x) => x.id !== id));
+    },
     'workflows.list': lists,
     'workflows.get': ({ id }) => data.runs.find((r) => r.id === id),
     'workflows.preflight': ({ config }) => config.extraDirs.map((d) => ({ level: 'error', area: 'path', message: `找不到額外資料夾：${d}` })),
@@ -287,6 +295,31 @@ test('工作流設定收起來的段落：裡面有要你看的事就自己展�
   await p.until(`!!${row('預檢與試跑')}.querySelector('.btn')`);
   await p.at(`${row('預檢與試跑')}.querySelector('.btn').click()`);
   await p.until(`${ROWS}[7] === '+預檢與試跑：1 個錯誤' && ${ROWS}[1] === '+額外資料夾：1 個，和預設不同'`);
+});
+
+test('存成或刪除常用組合時檔案讀不到：視窗裡寫出原因，打好的名稱和原本的組合都還在；再按一次成功，那行字就不見', onPage, async () => {
+  const p = await open({ runs: [], providers: PROVIDERS });
+  await p.click('.composer .wf-folder');
+  await p.click('.wf-modal input[aria-label="組合名稱"]');
+  await p.type('Claude 寫');
+  const said = "document.querySelector('.wf-modal [role=alert]')?.textContent";
+  const names = "[...document.querySelectorAll('.wf-modal .preset .chip-btn')].map((b) => b.textContent.trim()).join()";
+  const typed = "document.querySelector('.wf-modal input[aria-label=\"組合名稱\"]').value";
+  const press = (label) => p.at(`[...document.querySelectorAll('.wf-modal button')].find((b) => (b.getAttribute('aria-label') ?? b.textContent).trim() === '${label}').click()`);
+  await p.at("window.refuse = '現在讀不到 presets.json'");
+  await press('存成組合');
+  assert.equal(await p.until(said), '現在讀不到 presets.json');
+  assert.deepEqual([await p.at(typed), await p.at(names)], ['Claude 寫', '']);
+  await p.at("window.refuse = ''");
+  await press('存成組合');
+  await p.until(`${names} === 'Claude 寫' && !(${said}) && ${typed} === ''`);
+  await p.at("window.refuse = '還是讀不到'");
+  await press('刪除組合「Claude 寫」');
+  assert.equal(await p.until(said), '還是讀不到');
+  assert.equal(await p.at(names), 'Claude 寫');
+  await p.at("window.refuse = ''");
+  await press('刪除組合「Claude 寫」');
+  await p.until(`${names} === '' && !(${said})`);
 });
 
 // No page shows this view at the moment, so it is drawn without a browser.

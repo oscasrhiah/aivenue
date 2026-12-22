@@ -1139,6 +1139,18 @@ export function RoleSettings({
   const t = useT();
   const [presets, setPresets] = usePresets();
   const [presetName, setPresetName] = useState('');
+  // Refused, for one, when the file they are kept in cannot be read right now.
+  const [presetError, setPresetError] = useState<{ method: string; text: string }>();
+  const changePresets = (method: 'presets.save' | 'presets.delete', params: object) =>
+    hub.call<WorkflowPreset[]>(method, params).then(
+      (list) => {
+        setPresets(list);
+        setPresetError(undefined);
+        if (method === 'presets.save') setPresetName('');
+      },
+      (e: Error) => setPresetError({ method, text: e.message }),
+    );
+  const presetAlert = (method: string) => presetError?.method === method && <div className="err-text small" role="alert">{presetError.text}</div>;
   // A change away from the standard layout drops the mode mark, so the settings then show as custom.
   const set = (patch: Partial<RoleDraft>) => onChange(editFlow(draft, patch));
   const { pick, dialog } = useFlowPick(draft, before, presets, providers, onChange);
@@ -1294,13 +1306,14 @@ export function RoleSettings({
                 <button className="chip-btn" onClick={() => pick(p)}>
                   {p.name}
                 </button>
-                <button className="icon-btn tiny" title={t(`刪除組合「${p.name}」`, `Delete the preset "${p.name}"`)} onClick={() => hub.call<WorkflowPreset[]>('presets.delete', { id: p.id }).then(setPresets)} aria-label={t(`刪除組合「${p.name}」`, `Delete the preset "${p.name}"`)}>
+                <button className="icon-btn tiny" title={t(`刪除組合「${p.name}」`, `Delete the preset "${p.name}"`)} onClick={() => changePresets('presets.delete', { id: p.id })} aria-label={t(`刪除組合「${p.name}」`, `Delete the preset "${p.name}"`)}>
                   <Ico i={X} size={13} />
                 </button>
               </span>
             ))}
           </div>
         )}
+        {presetAlert('presets.delete')}
 
         <SafetySection
           disabled={readOnly}
@@ -1471,16 +1484,12 @@ export function RoleSettings({
               <button
                 className="btn"
                 disabled={!presetName.trim()}
-                onClick={() => {
-                  hub
-                    .call<WorkflowPreset[]>('presets.save', { preset: { id: String(Date.now()), name: presetName.trim(), config: setupOf(draft) } })
-                    .then(setPresets)
-                    .then(() => setPresetName(''));
-                }}
+                onClick={() => changePresets('presets.save', { preset: { id: String(Date.now()), name: presetName.trim(), config: setupOf(draft) } })}
               >
                 {t('存成組合', 'Save preset')}
               </button>
             </div>
+            {presetAlert('presets.save')}
           </section>
         )}
     </Dialog>
