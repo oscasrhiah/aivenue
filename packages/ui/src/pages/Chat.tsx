@@ -1728,7 +1728,8 @@ export function Chat({ id }: { id?: string }) {
               onClick={() => {
                 pre.decide(false);
                 const errors = pre.items.filter((c) => c.level === 'error');
-                if (!errors.length) return;
+                // (Back to writing. The question is gone, and the button with it.)
+                if (!errors.length) return void (tapped || document.querySelector<HTMLElement>('.composer textarea')?.focus());
                 setRolesOpen(pre.items);
                 setError(errors.map((c) => c.message).join('\n'));
               }}

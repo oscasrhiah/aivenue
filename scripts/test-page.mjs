@@ -1686,19 +1686,19 @@ test('執行中選「標準」，工作流連同標記一起收到，重新載�
   assert.equal(await again.until(`${patches} !== '[]' && ${patches}`), '[{"flow":null}]');
 });
 
-test('送出前的預檢有錯誤時，「先不送，我去處理」開啟工作流設定並停在有問題的地方：供應商與模型到角色，路徑到資料夾或額外資料夾，其他到自己展開的預檢；原因寫在視窗裡，文字留著；只是提醒的「先不送」不開視窗', onPage, async () => {
+test('送出前的預檢有錯誤時，「先不送，我去處理」開啟工作流設定並停在有問題的地方：供應商與模型到角色，路徑到資料夾或額外資料夾，其他到自己展開的預檢；原因寫在視窗裡，文字留著；只是提醒的「先不送」不開視窗，游標回到輸入框', onPage, async () => {
   const draft = { cwd: '/work/app', plan: stage, implement: stage, subagents: { enabled: true, allowed: ['codex'], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' }, extraDirs: ['/lib'] };
   const data = { runs: [], providers: PROVIDERS, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', draft } };
   let p = await open(data);
   await p.until(`!!${BOX}`);
   await p.at(`${BOX}.focus()`);
   await p.type('改成表格');
-  const found = async (checks, button) => {
+  const found = async (checks, button, press = () => p.click('.note .row .btn')) => {
     // (By keyboard: a page just opened still moves the button about while its lists arrive.)
     await p.at(`window.hub.checks = ${JSON.stringify(checks)}; ${BOX}.focus()`);
     await p.press('Enter');
     assert.equal(await p.until("document.querySelector('.note .row .btn')?.textContent"), button);
-    await p.click('.note .row .btn');
+    await press();
   };
   // The heading of the section the focus is in, whether that is in view, and what the window says.
   const at = "(() => { const h = document.activeElement.closest('.wf-modal .sect')?.querySelector('h4'); const v = document.querySelector('.wf-modal .dialog-body')?.getBoundingClientRect(); const r = h?.getBoundingClientRect(); return h && [(h.querySelector('span') ?? h).textContent, r.top >= v.top && r.bottom <= v.bottom, document.querySelector('.wf-modal .note.err').textContent]; })()";
@@ -1729,9 +1729,12 @@ test('送出前的預檢有錯誤時，「先不送，我去處理」開啟工�
   assert.deepEqual(await p.until(at), ['預檢與試跑', true, 'Aivenue 資料夾不能寫入：/data']);
   assert.match(await p.at(section), /Aivenue 資料夾不能寫入：\/data/);
   await close();
-  await found([{ level: 'warn', area: 'path', ask: true, message: '另一段對話也在這個資料夾' }], '先不送');
-  await p.until("!document.querySelector('.note .btn')");
-  assert.equal(await p.at(`!!document.querySelector('.wf-modal') + ${BOX}.value`), 'false改成表格');
+  for (const press of [undefined, async () => (await p.at("document.querySelector('.note .row .btn').focus()"), await p.press('Enter'))]) {
+    await found([{ level: 'warn', area: 'path', ask: true, message: '另一段對話也在這個資料夾' }], '先不送', press);
+    await p.until("!document.querySelector('.note .btn')");
+    assert.equal(await p.at(`!!document.querySelector('.wf-modal') + ${BOX}.value`), 'false改成表格');
+    assert.equal(await p.at(`document.activeElement === ${BOX}`), true, press ? 'by keyboard' : 'by mouse');
+  }
   // The same in a side bar, where the controls beside the box are one.
   p = await open({ ...data, vscode: true }, { width: 290 });
   await p.until(`!!${BOX}`);
