@@ -4904,6 +4904,33 @@ test('驗收沒達成、交回計畫者時選了「標準」：計畫者沒交�
   }
 });
 
+test('計畫者工作到一半選了「標準」，再停止後接續或重新啟動：計畫階段就此結束，不會一直停在執行中；有計畫的算完成，沒有的略過', async () => {
+  const revise = { tool: 'submit_review', args: { verdict: 'revise', summary: 'no', issues: [{ id: 'R1', severity: 'major', title: 'name the files' }] } };
+  for (const [planned, state] of [[false, 'skipped'], [true, 'approved']]) {
+    for (const how of ['stopped', 'restarted']) {
+      const s = setup();
+      let works = 0;
+      const hang = async (_o, _s, a) => (works++, stoppedTurn(a));
+      fakeAgents(s.orch, { planner: planned ? [defaults.planner, hang] : [hang], plan_reviewer: [revise] });
+      const id = s.orch.start(config(s.cwd, { verify: undefined, plan: { enabled: true, author: { provider: 'fake' }, reviewer: { provider: 'fake2' }, maxRounds: 3, humanGate: false }, implement: { enabled: true, author: { provider: 'fake2' }, reviewer: null, maxRounds: 1, humanGate: false } })).id;
+      const r = s.orch.runs.get(id);
+      await until(() => works);
+      s.orch.updateConfig(id, { plan: { enabled: false } });
+      let n = { ...s, id, r };
+      if (how === 'stopped') {
+        s.orch.cancel(id);
+        await finished(s.orch, id);
+      } else n = reopen(n);
+      const calls = fakeAgents(n.orch, {});
+      if (how === 'stopped') n.orch.resumeInterrupted(id);
+      else n.orch.autoResume();
+      assert.equal(n.r.stages.plan.status, state, how);
+      assert.equal((await settle(n.orch, id)).status, 'completed', n.r.error);
+      assert.deepEqual([calls, n.r.stages.plan.status, n.r.stages.implement.status], [['executor'], state, 'approved'], `${how}, ${planned ? 'with a plan' : 'without'}`);
+    }
+  }
+});
+
 test('計畫階段中途改用「標準」：正在工作的計畫者、審查者做完就接著實作，不再審查或修改計畫；計畫者沒做完也不問你', async () => {
   const revise = { verdict: 'revise', summary: 'no', issues: [{ id: 'P1', severity: 'major', title: 'step missing' }] };
   for (const [when, planned] of [['planner', ['planner']], ['plan_reviewer', ['planner', 'plan_reviewer']], ['failed', ['planner']]]) {
