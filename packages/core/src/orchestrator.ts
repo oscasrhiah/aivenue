@@ -107,7 +107,7 @@ import { CliPool } from './cliPool';
 import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneLine, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexCalls, codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
-import { applyWorktree, createWorktree, gitStamp, keepWorktree, lineEnds, noFilters, removeWorktree, safeGit } from './worktree';
+import { applyWorktree, copyPath, createWorktree, gitStamp, keepWorktree, lineEnds, noFilters, removeLeftCopy, removeWorktree, safeGit } from './worktree';
 import { deleteNulFile, isNulFile } from './nulFiles';
 import * as P from './prompts';
 import { advisorPairing } from './advisorPairing';
@@ -116,6 +116,9 @@ import { aroundApply, copyChanges, copyFileChange, forgetStart, liveChange, plan
 import type { Worktree } from './worktree';
 import type { GraphifyService } from './graphify';
 import { CODEGRAPH_TOOLS, type CodeGraphService, type CodeGraphStatus, type CodeGraphTool } from './codegraph';
+
+/** Whether its isolated copy may have been left half made: the record knows none, and no agent has worked there. */
+const copyUnfinished = (run: WorkflowRun) => run.config.isolation === 'worktree' && !run.worktree && !Object.keys(run.agents).length;
 
 const unended = (run: WorkflowRun) => (run.processes ?? []).filter(stillRuns).map((p) => p.pid);
 
@@ -2123,7 +2126,7 @@ export class Orchestrator {
     try {
       // Stopped just now, they still finish up (what they changed is being kept), and save themselves.
       await Promise.allSettled(runs.map((r) => this.executions.get(r.id)));
-      for (const r of runs) await this.removeCopy(r);
+      for (const id of all) await this.removeCopy(id, runs.find((r) => r.id === id));
       await this.d.store.delete(all).catch((e: NodeJS.ErrnoException) => {
         const dir = e.path ?? this.d.store.dirOf(all[0]);
         throw new Error(L(`紀錄刪不掉，可能有檔案正被其他程式開著。紀錄都還在；關閉那個程式，再刪除一次對話：${dir}`, `The records could not be deleted: another program may have a file of them open. They are all still there; close that program, then delete the chat again: ${dir}`));
@@ -2143,16 +2146,21 @@ export class Orchestrator {
   }
 
   /** An isolated copy never applied, kept or discarded goes with its conversation: nothing else would lead to it any more. */
-  private async removeCopy(run: WorkflowRun) {
-    const wt = run.worktree;
-    if (wt?.state !== 'active') return;
+  private async removeCopy(id: string, run: WorkflowRun | undefined) {
+    const wt = run?.worktree;
+    if (wt && wt.state !== 'active') return;
+    const dir = wt?.path ?? copyPath(this.d.dataDir, id);
     try {
-      await this.closeClis(run);
-      await removeWorktree(wt);
+      if (run && wt) {
+        await this.closeClis(run);
+        await removeWorktree(wt);
+      } else if (!run) await removeLeftCopy(this.d.dataDir, id);
+      else if (copyUnfinished(run)) await removeLeftCopy(this.d.dataDir, id, run.config.cwd);
     } catch (e) {
       const why = (e as NodeJS.ErrnoException).code ?? (e as Error).message;
-      throw new Error(L(`它的隔離副本刪不掉（${why}），可能有程式還在使用。關閉那個程式，或自己刪除這個資料夾，再刪除一次對話：${wt.path}`, `Its isolated copy could not be removed (${why}); a program may still be using it. Close that program, or delete this folder yourself, then delete the chat again: ${wt.path}`));
+      throw new Error(L(`它的隔離副本刪不掉（${why}），可能有程式還在使用。關閉那個程式，或自己刪除這個資料夾，再刪除一次對話：${dir}`, `Its isolated copy could not be removed (${why}); a program may still be using it. Close that program, or delete this folder yourself, then delete the chat again: ${dir}`));
     }
+    if (!run || !wt) return;
     // (Seen only when the deletion fails after this.)
     const note = L('已捨棄隔離副本', 'Isolated copy discarded');
     run.worktree = { ...wt, state: 'discarded', note };
@@ -3707,6 +3715,8 @@ export class Orchestrator {
     this.gitStamps.set(run.id, gitStamp(run.config.cwd));
     if (run.config.isolation === 'worktree' && !run.worktree) {
       try {
+        // Closed while it was being made: anew, what is there of it goes first.
+        if ((from ?? held) && copyUnfinished(run)) await removeLeftCopy(this.d.dataDir, run.id, run.config.cwd);
         const wt = await createWorktree(run.config.cwd, this.d.dataDir, run.id);
         run.worktree = { path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, filters: wt.filters, origCwd: run.config.cwd, cwd: wt.cwd, state: 'active' };
         run.config.cwd = wt.cwd;

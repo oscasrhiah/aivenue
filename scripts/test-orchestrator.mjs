@@ -8594,6 +8594,39 @@ test('「保留」和「套用」一成就記下來：副本資料夾還在刪�
   assert.equal(git('show', `${kept.worktree.branch}:one.txt`), '1');
 });
 
+test('紀錄裡沒有的隔離副本：建立到一半就關閉的，接續時重新建立，刪除對話時一起移除；紀錄損壞的對話，清單標出它的副本，刪除時連同分支一起移除', async () => {
+  const s = setup();
+  const git = gitProject(s.cwd);
+  fakeAgents(s.orch, { executor: [writesOne] });
+  const run = async () => finished(s.orch, s.orch.start(config(s.cwd, { ...withoutPlan, isolation: 'worktree' })).id);
+  const runs = [await run(), await run(), await run()];
+  s.orch.suspendAll();
+  const [again, dropped, damaged] = runs;
+  const file = (r, name = 'run.json') => path.join(s.orch.d.store.dirOf(r.id), name);
+  // As closing leaves them while git still makes the copy (which it locks until it is done): nobody worked there yet.
+  for (const r of [again, dropped]) {
+    const early = { ...JSON.parse(fs.readFileSync(file(r), 'utf8')), status: 'running', endedAt: undefined, worktree: undefined, agents: {}, outputs: undefined, changes: undefined, config: { ...r.config, cwd: s.cwd } };
+    early.stages.implement = { ...early.stages.implement, status: 'pending', rounds: [] };
+    fs.writeFileSync(file(r), JSON.stringify(early));
+    fs.writeFileSync(path.join(s.cwd, '.git', 'worktrees', r.id, 'locked'), 'initializing');
+  }
+  for (const name of ['run.json', 'run.prev.json']) fs.writeFileSync(file(damaged, name), '\0'.repeat(300));
+  const branches = () => git('branch', '--list', 'aivenue/*', '--format=%(refname:short)').trim().split('\n').filter(Boolean).sort();
+  assert.equal(branches().length, 3);
+
+  const { orch } = setup({ dir: s.dir });
+  assert.deepEqual(orch.summaries().filter((x) => x.copyLeft).map((x) => x.id), [damaged.id]);
+  fakeAgents(orch, { executor: [writesOne] });
+  orch.resumeInterrupted(again.id);
+  const back = await finished(orch, again.id);
+  assert.deepEqual([back.status, back.worktree?.state, fs.existsSync(path.join(back.worktree?.path ?? '', 'one.txt'))], ['completed', 'active', true], back.error);
+  await orch.delete(dropped.id);
+  await orch.delete(damaged.id);
+  assert.deepEqual(runs.map((r) => fs.existsSync(r.worktree.path)), [true, false, false]);
+  assert.deepEqual(branches(), [again.worktree.branch]);
+  assert.equal(git('worktree', 'list').trim().split('\n').length, 2);
+});
+
 test('隔離副本正在套用時不能刪除對話，也不能再按一次；刪不掉的副本會留住對話並寫出位置，專案不在了則照樣刪除', async () => {
   const { orch, cwd } = setup();
   gitProject(cwd);

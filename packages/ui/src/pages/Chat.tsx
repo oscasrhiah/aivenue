@@ -1735,7 +1735,7 @@ export function Chat({ id }: { id?: string }) {
             <button className="btn primary" onClick={() => navigate('new')}>
               {t('開新對話', 'Start a new chat')}
             </button>
-            <button className="btn danger" onClick={() => void deleteConversation(t, [lost.id]).then((gone) => gone && navigate('new'))}>
+            <button className="btn danger" onClick={() => void deleteConversation(t, [lost.id], lost.copyLeft).then((gone) => gone && navigate('new'))}>
               {t('刪除對話…', 'Delete chat…')}
             </button>
           </div>

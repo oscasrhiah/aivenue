@@ -6,6 +6,7 @@ import { resetsAt } from './quotaWait';
 import { readWhole, setAside, writeAtomic } from './sharedFile';
 import type { AgentEvent, RunHost, WorkflowPreset, WorkflowRun, WorkflowSummary } from './types';
 import { requestContext } from './windows';
+import { copyPath } from './worktree';
 
 /** A workflow run (an answer that is one is kept as a reference, see endOp). */
 const isRun = (v: unknown): v is WorkflowRun => !!v && typeof v === 'object' && typeof (v as WorkflowRun).id === 'string' && !!(v as WorkflowRun).config && !!(v as WorkflowRun).stages;
@@ -160,7 +161,7 @@ export class RunStore {
     const host = /"host":"(app|vscode)"/.exec(readText(path.join(dir, 'run.json')) + readText(path.join(dir, 'run.prev.json')))?.[1];
     if (host && host !== this.host) return;
     const at = startOf(id) ?? fs.statSync(dir).mtimeMs;
-    this.damaged.set(id, { id, threadId: id, title: `${L('紀錄損壞', 'Damaged record')} ${when(at)}`, status: 'interrupted', createdAt: at, updatedAt: at, cwd: '', damaged: dir });
+    this.damaged.set(id, { id, threadId: id, title: `${L('紀錄損壞', 'Damaged record')} ${when(at)}`, status: 'interrupted', createdAt: at, updatedAt: at, cwd: '', damaged: dir, ...(fs.existsSync(copyPath(path.dirname(this.runsDir), id)) ? { copyLeft: true } : {}) });
   }
 
   loadAll(): WorkflowRun[] {
