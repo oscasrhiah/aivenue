@@ -6558,8 +6558,9 @@ label > input[type="radio"] {
   gap: var(--sp-1);
   margin: var(--sp-2) 0;
 }
-/* The question before sending: many of them scroll, so that its buttons and the message box stay in view. */
-.note[role='alert'] > .preflight {
+/* The question before sending, and the note of a message held back: many of them scroll, so that the buttons and the
+   message box stay in view. */
+.note[role='alert'] .preflight {
   max-height: 25vh;
   overflow-y: auto;
 }

@@ -1141,7 +1141,7 @@ test('290 px 的側欄裡，核准卡和「改用…」的按鈕不會超出卡�
   }
 });
 
-test('同一個資料夾有好幾段對話在工作時，290 px 的矮側欄裡，送出前的詢問不會把輸入框擠出視窗：問題自己捲動，按鈕和輸入框都看得到', onPage, async () => {
+test('同一個資料夾有好幾段對話在工作時，290 px 的矮側欄裡，送出前的詢問不會把輸入框擠出視窗：問題自己捲動，按鈕和輸入框都看得到；離開再回來時「還沒有送出」的說明也一樣', onPage, async () => {
   const checks = [1, 2, 3].map((n) => ({ level: 'warn', area: 'path', ask: true, workflowId: 'a', message: `另一段對話「把供應商清單改成表格並補上測試 ${n}」也正在這個資料夾裡工作，兩邊可能會改到同一個檔案` }));
   const p = await open({ vscode: true, runs: [chat('a', 'a')], providers: PROVIDERS, checks }, { width: 290 });
   await p.width(290, 640);
@@ -1154,7 +1154,13 @@ test('同一個資料夾有好幾段對話在工作時，290 px 的矮側欄裡�
     await p.until("document.querySelectorAll('.note .pf-item').length === 3");
     const seen = "[...document.querySelectorAll('.note[role=alert] .row .btn, .composer textarea, .composer .send')].map((e) => { const r = e.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && e.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); }).join()";
     assert.equal(await p.at(seen), 'true,true,true,true', hash);
-    await p.at("document.querySelector('.note[role=alert] .row .btn').click()");
+    // Left with the question open: what is said on coming back lists the same problems.
+    await p.at("location.hash = '#/settings/general'");
+    await p.until("!document.querySelector('.composer')");
+    await p.at(`location.hash = '${hash}'`);
+    await p.until("document.querySelectorAll('.note.closable .pf-item').length === 3");
+    assert.equal(await p.at(seen), 'true,true', `${hash}: left and back`);
+    await p.at("document.querySelector('.note.closable > .icon-btn').click()");
   }
 });
 
