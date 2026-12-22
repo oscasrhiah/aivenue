@@ -25,6 +25,8 @@ export function safeGit(cwd: string, args: string[], opts: { timeoutMs?: number;
  */
 export async function noFilters(cwd: string): Promise<string[]> {
   const r = await safeGit(cwd, ['config', '--name-only', '-z', '--get-regexp', '^filter\\.']);
+  // (1: there are none.) Not read, they could not be turned off either.
+  if (r.code !== 0 && r.code !== 1) throw new Error(r.error ?? (r.stderr.trim() || L('git 沒有完成', 'git did not finish')));
   const names = new Set(r.stdout.split('\0').filter(Boolean).map((k) => k.slice(0, k.lastIndexOf('.'))));
   // Git reads `-c name=value` up to the first "=": such a name could not be turned off.
   if ([...names].some((n) => n.includes('='))) throw new Error(L('git 設定裡有名稱特殊的篩選程式，為了安全不執行 git', 'The git configuration names a filter program that cannot be turned off, so Aivenue does not run git'));

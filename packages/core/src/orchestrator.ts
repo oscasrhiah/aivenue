@@ -101,7 +101,7 @@ import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneL
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
 import { applyWorktree, createWorktree, gitStamp, keepWorktree, removeWorktree, safeGit, type Worktree } from './worktree';
-import { aroundApply, copyChanges, copyFileChange, forgetStart, liveChange, planRestore, recordEnd, recordStart, restore, savedChange, undoRestore } from './changes';
+import { aroundApply, copyChanges, copyFileChange, forgetStart, liveChange, planRestore, recordEnd, recordStart, restore, savedChange, START_MS, undoRestore } from './changes';
 import * as P from './prompts';
 import { advisorPairing } from './advisorPairing';
 import { taskTitle } from './taskTitle';
@@ -469,7 +469,7 @@ export class Orchestrator {
     this.capTimer.unref?.();
     this.checkLeftProcesses(true);
     // After those that go on by themselves have (hub.ts): the others stay cut off, and list what they had changed.
-    setTimeout(() => void this.endCutOff(), 6000).unref?.();
+    setTimeout(() => void this.endCutOff().catch(() => undefined), 6000).unref?.();
   }
 
   // ---------- public API ----------
@@ -2533,6 +2533,9 @@ export class Orchestrator {
     return now;
   }
 
+  /** Folders whose start took too long to keep, and why: the next workflows there do not wait for it again (until Aivenue restarts). */
+  private tooBig = new Map<string, string>();
+
   /** Before any agent works in the folder: keep what it holds, to show line by line what changes (changes.ts). */
   private async recordStart(run: WorkflowRun, goesOn: boolean): Promise<void> {
     const began = goesOn && Object.keys(run.agents).length > 0;
@@ -2541,7 +2544,11 @@ export class Orchestrator {
     // A stopped message this one follows cannot go on any more: what was kept of its start for that is dropped.
     const thread = run.config.threadId ?? run.id;
     for (const r of this.runs.values()) if (r !== run && r.status === 'cancelled' && (r.config.threadId ?? r.id) === thread) void forgetStart(this.changesDir(r)).catch(() => undefined);
-    const { why, left } = await recordStart(this.changesDir(run), run.config.cwd, { goesOn: began });
+    const key = folderKey(run.config.cwd);
+    const at = now();
+    // (It never stops a workflow: without it there is only no comparison.)
+    const { why, left } = await (this.tooBig.has(key) ? Promise.reject(new Error(this.tooBig.get(key))) : recordStart(this.changesDir(run), run.config.cwd, { goesOn: began })).catch((e: Error): { why?: string; left?: number } => ({ why: e.message }));
+    if (why && now() - at >= START_MS) this.tooBig.set(key, why);
     run.changes = why ? { why } : {};
     if (left) this.log(run, L(`有 ${left.toLocaleString()} 個檔案太大、太多或讀不到，沒有留下開始時的內容：之後看不到它們改了哪幾行`, `${left.toLocaleString()} file(s) were too big, too many or not readable: their content at the start was not kept, so their changed lines cannot be shown`));
     this.touch(run);
@@ -2656,7 +2663,9 @@ export class Orchestrator {
     if (!run) throw new Error(L('找不到工作流', 'Workflow not found'));
     if (!run.changes || run.changes.why) return { none: true, note: run.changes?.why ?? L('這則訊息的工作流沒有留下開始時的內容，所以沒有比較。', "This message's workflow kept no content from its start, so there is no comparison.") };
     const cwd = run.config.cwd;
-    const base = this.baselines.get(id) ?? (run.status === 'interrupted' ? this.startFiles(run, true) : undefined);
+    // (One that was cut off is looked at as it is now until its end is recorded, see endCutOff.)
+    const cut = run.status === 'interrupted' && !run.outputs?.some((o) => o.restore);
+    const base = this.baselines.get(id) ?? (cut ? this.startFiles(run, true) : undefined);
     const abs = path.resolve(cwd, file);
     if (!base) return (await savedChange(this.changesDir(run), cwd, file)) ?? { none: true, note: L('這個檔案在這則訊息裡沒有改動。', 'This message did not change this file.') };
     if (!isInside(cwd, abs) || !(this.isOutputFile(abs) || run.outputs?.some((o) => path.resolve(o.abs) === abs))) throw new Error('not an output of any run');
@@ -2914,6 +2923,8 @@ export class Orchestrator {
       this.endRunResources(run);
       // The idle countdown of the CLIs it kept starts now.
       this.pool.ownerEnded(run.id);
+      // (Stopped in its first moments, it is still being recorded.)
+      await recorded;
       await this.recordEnd(run, this.updateOutputs(run));
       this.graphifyEnd(run);
       this.baselines.delete(run.id);

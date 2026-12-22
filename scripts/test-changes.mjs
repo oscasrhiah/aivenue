@@ -235,9 +235,28 @@ test('不是 git 專案、git 設定在工作流中被改動、開始時的內�
   const fine = await workflow(cwd, changes, () => write(cwd, { 'a.txt': 'c\n' }));
   git(cwd, 'config', 'branch.main.remote', 'origin');
   assert.deepEqual(await fine.lines('a.txt'), ['-b', '+c']);
+  // A filter program that could not be turned off (its name has a "="): git does not look.
+  git(cwd, 'config', 'filter.a=b.clean', 'touch pwned');
+  assert.match((await C.recordStart(path.join(plain, 'changes'), cwd)).why, /名稱特殊的篩選程式/);
   // Not even the project has to be there still.
   fs.rmSync(cwd, { recursive: true, force: true });
   assert.deepEqual(await fine.lines('a.txt'), ['-b', '+c']);
+});
+
+test('停止的工作流：沒改到的檔案不留內容（沒進版控的可能很多），接續時再留一次；停止期間你改過的就說無法確定，不會拿錯的內容來比', async () => {
+  const { cwd, changes } = project({ 'a.txt': 'a\n' });
+  write(cwd, { 'one.txt': '1\n', 'two.txt': '2\n', 'three.txt': '3\n' });
+  const w = await workflow(cwd, changes, () => write(cwd, { 'a.txt': 'A\n', 'one.txt': 'I\n' }), { goesOn: true });
+  assert.equal(fs.readdirSync(path.join(changes, 'bytes')).length, 4, 'a.txt and one.txt, before and after');
+  write(cwd, { 'three.txt': 'by hand\n' });
+  assert.deepEqual(await C.recordStart(changes, cwd, { goesOn: true }), {});
+  write(cwd, { 'one.txt': 'II\n', 'two.txt': 'II\n', 'three.txt': 'III\n' });
+  const now = C.snapshot(cwd);
+  const rows = C.diffSnapshots(cwd, w.base, now);
+  assert.equal(await C.recordEnd(changes, cwd, w.base, now, rows), undefined);
+  assert.deepEqual([await w.lines('a.txt'), await w.lines('one.txt'), await w.lines('two.txt')], [['-a', '+A'], ['-1', '+II'], ['-2', '+II']]);
+  assert.match((await w.change('three.txt')).note, /無法確定這個檔案開始時的內容/);
+  assert.deepEqual(rows.map((r) => [r.path, r.restore]), [['a.txt', 'can'], ['one.txt', 'can'], ['three.txt', undefined], ['two.txt', 'can']]);
 });
 
 test('工作資料夾是專案裡的子資料夾、或另一份 git worktree 時也一樣；只看工作資料夾裡的檔案', async () => {

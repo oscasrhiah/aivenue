@@ -32,6 +32,12 @@ async function run(cwd: string, args: string[], o: { env?: Record<string, string
 
 const zlist = (s: string) => s.split('\0').filter(Boolean);
 
+/** Several at once; when one fails, the others have ended too (none goes on in a folder already given up). */
+const all = async <T extends readonly unknown[] | []>(jobs: T) => {
+  await Promise.allSettled(jobs);
+  return Promise.all(jobs);
+};
+
 /** What is done in one run's folder goes one after the other: two windows looking share its files. */
 const turns = new Map<string, Promise<unknown>>();
 function inTurn<T>(dir: string, fn: () => Promise<T>): Promise<T> {
@@ -123,13 +129,13 @@ export function copyChanges(wt: Copy, dir: string): Promise<ChangedFile[]> {
     if (!fs.existsSync(wt.path)) throw new Error(L('隔離副本的資料夾已經不在了：', "The isolated copy's folder is no longer there: ") + wt.path);
     assertIntact(wt);
     const own = ownFiles(dir);
-    const [plain, objects] = await Promise.all([noFilters(wt.path), run(wt.path, ['rev-parse', '--git-path', 'objects']), copyIndex(wt.path, own.GIT_INDEX_FILE)]);
+    const [plain, objects] = await all([noFilters(wt.path), run(wt.path, ['rev-parse', '--git-path', 'objects']), copyIndex(wt.path, own.GIT_INDEX_FILE)]);
     await fsp.mkdir(path.join(own.GIT_OBJECT_DIRECTORY, 'info'), { recursive: true });
     await fsp.writeFile(path.join(own.GIT_OBJECT_DIRECTORY, 'info', 'alternates'), `${path.resolve(wt.path, objects.trim())}\n`);
     // Files the copy got since are new to its index: named there without their content (-N), nothing is stored to look.
     await run(wt.path, [...plain, 'add', '-N', '--', '.', ...NO_NUL], { env: own });
     // Counted without the line ends; listed with them, or newer versions of git leave out a file that changed only those.
-    const [list, lines] = await Promise.all([diffCopy(wt, dir, plain, ['--raw', '-z']), diffCopy(wt, dir, plain, ['--numstat', '-z', '--ignore-cr-at-eol'])]);
+    const [list, lines] = await all([diffCopy(wt, dir, plain, ['--raw', '-z']), diffCopy(wt, dir, plain, ['--numstat', '-z', '--ignore-cr-at-eol'])]);
     return parseChanges(list + lines);
   });
 }
@@ -160,8 +166,8 @@ export function copyFileChange(wt: Copy, dir: string, file: { path: string; from
 /** The most kept of the files not in git (and of the content before, and after): what does not fit is left out and said. */
 const MAX_KEPT = 200 * 1024 * 1024;
 const MAX_FILES = 20000;
-/** The start waits for this at most. */
-const START_MS = 15000;
+/** A workflow's start waits for this at most. */
+export const START_MS = 10000;
 
 /**
  * What was at a path: a file (`copy`: the name its bytes are kept under; `mode` as it was, or only whether it could be
@@ -322,14 +328,26 @@ export function recordStart(dir: string, cwd: string, o: { goesOn?: boolean } = 
     if (!stamp) return none('這個資料夾不是 git 專案', 'This folder is not a git project');
     let earlier: Change[] = [];
     if (o.goesOn) {
-      const end = await readJson<End>(dir, 'end.json');
-      // What it had changed when it stopped, and a 還原 since, are no longer the last word.
-      const goOn = async () => {
+      const [was, end] = await Promise.all([readJson<Start>(dir, 'start.json'), readJson<End>(dir, 'end.json')]);
+      if (was?.cwd === cwd) {
+        // The files it had not changed when it stopped were not kept meanwhile (recordEnd): they are copied again, if
+        // they are still the ones of the start.
+        const again = Object.entries(was.kept).flatMap(([p, s]) => (s && 'size' in s && !s.copy ? [p] : []));
+        const { kept } = await keepFiles(dir, cwd, again, { bytes: MAX_KEPT, files: MAX_FILES });
+        for (const p of again) {
+          const [then, now] = [was.kept[p] as { size: number; mtime?: number }, kept[p]];
+          if (now && 'copy' in now && now.size === then.size && now.mtime === then.mtime) was.kept[p] = now;
+          else {
+            delete was.kept[p];
+            was.left[p] = 'unsure';
+          }
+        }
+        await writeJson(dir, 'start.json', was);
+        // What it had changed when it stopped, and a 還原 since, are no longer the last word.
         await Promise.all(['end.json', 'undo.json'].map((f) => fsp.rm(path.join(dir, f), { force: true })));
         await trim(dir);
         return {};
-      };
-      if ((await readJson<Start>(dir, 'start.json'))?.cwd === cwd) return goOn();
+      }
       // In another folder than it began in (its isolated copy was applied): what is known of the files it changed stays.
       if (end?.cwd !== cwd) return none('這個工作流是先前開始的', 'This workflow had started earlier');
       earlier = end.changes;
@@ -338,9 +356,9 @@ export function recordStart(dir: string, cwd: string, o: { goesOn?: boolean } = 
       const until = Date.now() + START_MS;
       const late = () => Date.now() > until;
       const index = path.join(dir, 'start.index');
-      const [plain] = await Promise.all([noFilters(cwd), copyIndex(cwd, index)]);
+      const [plain] = await all([noFilters(cwd), copyIndex(cwd, index)]);
       const env = { GIT_INDEX_FILE: index };
-      const [changed, others] = await Promise.all([
+      const [changed, others] = await all([
         run(cwd, [...plain, 'diff-files', '--name-only', '-z', '--relative', '--ignore-submodules=all', '--', '.'], { env, timeoutMs: START_MS }),
         run(cwd, ['ls-files', '-o', '--exclude-standard', '-z'], { env, timeoutMs: START_MS }),
       ]);
@@ -381,7 +399,7 @@ async function before(dir: string, cwd: string, start: Start, base: Snapshot, ch
   const left = lookup(Object.entries(start.left));
   const only = paths.length <= 20 ? ['--', ...paths.map((p) => `:(literal${process.platform === 'win32' ? ',icase' : ''})${p}`)] : [];
   const asked = paths.some((p) => kept(p) === undefined && !left(p));
-  const [stage, others] = asked ? await Promise.all([run(cwd, ['ls-files', '-s', '-v', '-z', ...only], { env }), run(cwd, ['ls-files', '-o', '--exclude-standard', '-z', ...only], { env })]) : ['', ''];
+  const [stage, others] = asked ? await all([run(cwd, ['ls-files', '-s', '-v', '-z', ...only], { env }), run(cwd, ['ls-files', '-o', '--exclude-standard', '-z', ...only], { env })]) : ['', ''];
   const tracked = lookup(zlist(stage).flatMap((l): [string, { tag: string; mode: string; sha: string }][] => {
     const m = /^(\S) (\d+) ([0-9a-f]+) 0\t([\s\S]+)$/.exec(l);
     return m ? [[m[4], { tag: m[1], mode: m[2], sha: m[3] }]] : [];
@@ -394,7 +412,9 @@ async function before(dir: string, cwd: string, start: Start, base: Snapshot, ch
     out.push(c);
     const size = base.files.get(p.split('/').join(path.sep))?.size;
     const t = tracked(p);
-    if (kept(p) !== undefined) c.from = kept(p);
+    const k = kept(p);
+    if (k && 'size' in k && !k.copy) c.why = 'unsure';
+    else if (k !== undefined) c.from = k;
     else if (left(p)) c.why = left(p);
     else if (t) {
       // One the user told git to take as unchanged (a lower-case letter) or as not there (S): git cannot say what it held.
@@ -453,7 +473,8 @@ const CONFIG_CHANGED = () => L('git 設定在工作流進行中被改動，為�
 /**
  * Keeps what changed in the folder since the start: those files as they were and as they are. `base`, `now`: its files
  * at the start and now; `rows`: the list shown (the files of a folder shown as one row are not kept as they are now).
- * `goesOn`: the workflow may go on from here, so the whole start stays.
+ * `goesOn`: the workflow may go on from here, so its start stays; the content of files that are still as they were then
+ * does not (there may be a lot outside git), only their size and time.
  */
 export function recordEnd(dir: string, cwd: string, base: Snapshot, now: Snapshot, rows: OutputFile[], o: { goesOn?: boolean } = {}): Promise<string | undefined> {
   return inTurn(dir, async () => {
@@ -479,14 +500,21 @@ export function recordEnd(dir: string, cwd: string, base: Snapshot, now: Snapsho
       const at = now.files.get(c.path.split('/').join(path.sep));
       c.to = c.path in kept ? kept[c.path] : at ? { size: at.size, mtime: at.mtimeMs } : left[c.path] ? undefined : null;
       if (left[c.path]) c.why ??= left[c.path];
-      if (c.from !== undefined && c.to !== undefined && (await same(dir, c.from, c.to))) c.same = true;
     }
+    await each(changes, async (c) => {
+      if (c.from !== undefined && c.to !== undefined && (await same(dir, c.from, c.to))) c.same = true;
+    });
     // The folders there were at the start: those of its files, and the empty ones.
     const were = new Set([...[...base.files.keys()].flatMap((f) => above(slashed(f))), ...(base.empty ?? []).flatMap((d) => [slashed(d), ...above(slashed(d))])]);
     const dirs = [...new Set(changed.filter((c) => c.status === 'added').flatMap((c) => above(c.path)))].filter((d) => !were.has(d));
     await writeJson(dir, 'end.json', { cwd, changes, dirs });
     markRows(rows, changes);
     if (!o.goesOn) await forget();
+    else {
+      const touched = lookup(changes.map((c): [string, boolean] => [c.path, true]));
+      for (const [p, s] of Object.entries(start.kept)) if (s && 'copy' in s && !touched(p)) delete s.copy;
+      await writeJson(dir, 'start.json', start);
+    }
     await trim(dir);
     return undefined;
   });

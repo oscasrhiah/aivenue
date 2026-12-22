@@ -4871,7 +4871,8 @@ test('中斷、停止後接續：仍和這則訊息第一次開始時比；停�
   await until(() => Object.values(orch.runs.get(next).agents).some((a) => a.status === 'running'));
   orch.cancel(next);
   await finished(orch, next);
-  assert.equal(fs.readdirSync(path.join(nextKept, 'bytes')).length, 2, 'idle.txt and a.txt as they were at its start');
+  assert.ok(fs.existsSync(path.join(nextKept, 'start.json')));
+  assert.deepEqual(fs.readdirSync(path.join(nextKept, 'bytes')), [], 'nothing changed: no content waits for it to go on');
   await finished(orch, orch.start(withSubs(first.cwd, { continueFrom: next })).id);
   assert.deepEqual(fs.readdirSync(nextKept).sort(), ['bytes', 'end.json']);
   assert.deepEqual(fs.readdirSync(path.join(nextKept, 'bytes')), []);
@@ -4902,6 +4903,16 @@ test('停止後馬上刪除對話：收尾的步驟不會把它的紀錄寫回�
   await ending;
   await new Promise((res) => setTimeout(res, 600));
   assert.ok(!fs.existsSync(orch.d.store.dirOf(id)));
+
+  // Failed and deleted in its very first moments, while its start is still being kept.
+  orch.preflight = () => Promise.reject(new Error('no folder'));
+  const early = orch.start(withSubs(cwd)).id;
+  assert.equal((await settle(orch, early)).status, 'failed');
+  const last = orch.executions.get(early);
+  orch.delete(early);
+  await last;
+  await new Promise((res) => setTimeout(res, 600));
+  assert.ok(!fs.existsSync(orch.d.store.dirOf(early)));
 });
 
 test('還原這則訊息的檔案：清單標出已還原，對話記一行；有工作流在這個資料夾工作時不能還原；還原到一半開始的工作流會等它做完；Aivenue 重新開啟後仍可取消還原', async () => {
@@ -4934,11 +4945,16 @@ test('還原這則訊息的檔案：清單標出已還原，對話記一行；�
   assert.deepEqual(await orch.restoreFiles(r.id, { path: 'gone.txt', status: 'deleted' }), { files: 1, undo: 1, cannot: [] });
   assert.equal(orch.readOutput(path.join(cwd, 'gone.txt')).text, 'g\n');
   assert.throws(() => orch.readOutput(path.join(cwd, 'other.txt')), /not an output/);
-  // A message sent while the rest goes back: its agents find the folder as it is afterwards.
-  const back = orch.restoreFiles(r.id);
+  // A message sent while the rest goes back: its agents find the folder as it is afterwards. That it can be undone is on
+  // disk before the first file goes.
+  const unlink = fs.promises.unlink;
+  let onDisk;
+  fs.promises.unlink = (f) => ((onDisk ??= JSON.parse(fs.readFileSync(path.join(orch.d.store.dirOf(r.id), 'run.json'), 'utf8')).changes), unlink(f));
+  const back = orch.restoreFiles(r.id).finally(() => (fs.promises.unlink = unlink));
   await assert.rejects(orch.restoreFiles(r.id), /正在還原檔案/);
   const next = orch.start(config(cwd, { continueFrom: r.id })).id;
   assert.deepEqual(await back, { files: 2, undo: 2, cannot: [] });
+  assert.deepEqual(onDisk, { undo: 2 });
   assert.deepEqual([read('a.txt'), read('n.txt'), read('gone.txt')], ['a\n', undefined, 'g\n']);
   const after = await finished(orch, next);
   assert.deepEqual([seen, after.outputs], ['a\n', []]);

@@ -17,11 +17,13 @@ const some = (t: T, list: string[], n = 5) => list.slice(0, n).join(t('、', ', 
  */
 export function useRestore(run: WorkflowRun) {
   const t = useT();
-  const [busy, setBusy] = useState(false);
+  // Not shown on the buttons: one that goes, or is disabled, while its question is open could not get the focus back.
+  const busy = useRef(false);
   const [said, setSaid] = useState<string>();
   const [done, setDone] = useState(0);
   const doing = async (fn: () => Promise<RestoreResult | undefined>) => {
-    setBusy(true);
+    if (busy.current) return undefined;
+    busy.current = true;
     setSaid(undefined);
     try {
       const r = await fn();
@@ -31,7 +33,7 @@ export function useRestore(run: WorkflowRun) {
       setSaid((e as Error).message);
       return undefined;
     } finally {
-      setBusy(false);
+      busy.current = false;
     }
   };
   const takeBack = (f?: OutputFile) =>
@@ -64,31 +66,31 @@ export function useRestore(run: WorkflowRun) {
       return r;
     });
   const undo = () => doing(() => hub.call<RestoreResult>('workflows.undoRestore', { id: run.id }));
-  return { busy, said, done, takeBack, undo };
+  return { said, done, takeBack, undo };
 }
 
 /**
- * Under a message's files after 「還原」: how many went back and 「取消還原」, there until the next one; and what was
- * left alone. The button takes the focus when what was pressed is gone; `after`: where the focus goes when it is gone
- * itself.
+ * After 「還原」: how many files went back (or `what`) and 「取消還原」, there until the next one; and what was left alone.
+ * The button takes the focus when what was pressed is gone; `after`: called once it is gone itself.
  */
-export function RestoreNote({ run, r, after }: { run: WorkflowRun; r: ReturnType<typeof useRestore>; after: () => void }) {
+export function RestoreNote({ run, r, what, after }: { run: WorkflowRun; r: ReturnType<typeof useRestore>; what?: string; after?: () => void }) {
   const t = useT();
   const button = useRef<HTMLButtonElement>(null);
   const seen = useRef(0);
   const undo = canRestore(run) ? run.changes?.undo : undefined;
   useEffect(() => {
-    if (!undo || r.done === seen.current) return;
+    // (Each time the run comes anew: the row that was pressed goes only then.)
+    if (!undo || r.done === seen.current || document.activeElement !== document.body) return;
     seen.current = r.done;
-    if (document.activeElement === document.body) button.current?.focus();
-  }, [undo, r.done]);
+    button.current?.focus();
+  }, [run.changes, r.done]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!undo && !r.said) return null;
   return (
     <div className="restore-note small" role="status">
       {undo ? (
         <span>
-          {t(`已還原 ${undo.toLocaleString()} 個檔案。`, `${undo.toLocaleString()} file(s) restored.`)}{' '}
-          <button ref={button} type="button" className="link" disabled={r.busy} onClick={() => void r.undo().then((x) => x?.files && after())}>
+          {what ?? t(`已還原 ${undo.toLocaleString()} 個檔案。`, `${undo.toLocaleString()} file(s) restored.`)}{' '}
+          <button ref={button} type="button" className="link" onClick={() => void r.undo().then((x) => x?.files && after?.())}>
             {t('取消還原', 'Undo')}
           </button>
         </span>

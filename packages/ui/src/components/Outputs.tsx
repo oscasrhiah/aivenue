@@ -53,6 +53,7 @@ export function FileWindow({ run, path, abs, onClose }: { run: WorkflowRun; path
   const r = useRestore(run);
   const row = run.outputs?.find((o) => !o.count && o.path.replace(/\\/g, '/') === name);
   const [error, setError] = useState<string>();
+  const restored = t('這個檔案已還原，下面是當時的改動。', 'This file was restored; below is what had been changed.');
   const open = (reveal: boolean) => void hub.call('files.open', { path: abs, reveal }).then(() => setError(undefined), (e: Error) => setError(e.message));
   return (
     <Dialog
@@ -63,7 +64,7 @@ export function FileWindow({ run, path, abs, onClose }: { run: WorkflowRun; path
       foot={
         <>
           {row?.restore === 'can' && canRestore(run) && (
-            <button type="button" className="btn danger" disabled={r.busy} onClick={() => void r.takeBack(row)}>
+            <button type="button" className="btn danger" onClick={() => void r.takeBack(row)}>
               {t('還原', 'Restore')}
             </button>
           )}
@@ -80,22 +81,18 @@ export function FileWindow({ run, path, abs, onClose }: { run: WorkflowRun; path
         </>
       }
     >
-      {row?.restore === 'done' && (
-        <p className="diff-note small">
-          {t('這個檔案已還原，下面是當時的改動。', 'This file was restored; below is what had been changed.')}{' '}
-          {/* 「取消還原」 is for all that went back together: offered here when that was this one file. */}
-          {run.changes?.undo === 1 && canRestore(run) && (
-            <button type="button" className="link" disabled={r.busy} onClick={() => void r.undo()}>
-              {t('取消還原', 'Undo')}
-            </button>
-          )}
-        </p>
+      {/* 「取消還原」 is for all that went back together: offered here when that was this one file. */}
+      {row?.restore === 'done' && run.changes?.undo === 1 ? (
+        <RestoreNote run={run} r={r} what={restored} />
+      ) : (
+        (row?.restore === 'done' || r.said) && (
+          <div className="restore-note small" role="status">
+            {row?.restore === 'done' && <span>{restored}</span>}
+            {r.said && <span>{r.said}</span>}
+          </div>
+        )
       )}
-      {(error ?? r.said) && (
-        <p className="diff-note small" role="status">
-          {error ?? r.said}
-        </p>
-      )}
+      {error && <div className="note err">{error}</div>}
       {compared && (
         <div className="diff-head">
           <Seg
@@ -227,14 +224,14 @@ export function Outputs({ run, onImage }: { run: WorkflowRun; onImage: (src: str
           <div className="outputs-caption muted small">
             <span>{t('這次產生或修改的檔案', 'Files created or changed in this run')}</span>
             {back && (
-              <button type="button" className="link" disabled={r.busy} onClick={() => void r.takeBack()}>
+              <button type="button" className="link" onClick={() => void r.takeBack()}>
                 {t('全部還原', 'Restore all')}
               </button>
             )}
             {run.changes?.why && <div>{run.changes.why}</div>}
           </div>
           {shown.map((f) => (
-            <Row key={f.path} f={f} onImage={onImage} onDiff={compared && !f.count && !isImage(f.path) ? () => setFile(f) : undefined} onRestore={back && f.restore === 'can' && !r.busy ? () => void r.takeBack(f) : undefined} />
+            <Row key={f.path} f={f} onImage={onImage} onDiff={compared && !f.count && !isImage(f.path) ? () => setFile(f) : undefined} onRestore={back && f.restore === 'can' ? () => void r.takeBack(f) : undefined} />
           ))}
           {list.length > shown.length && (
             <button className="link" onClick={() => setAll(true)}>
