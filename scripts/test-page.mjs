@@ -1051,7 +1051,7 @@ test('「用這組設定開新對話」打開的新對話就是這組設定，�
   await new Promise((r) => setTimeout(r, 150));
   await p.at('window.hold = []; window.go()');
   await p.until(`location.hash === '#/new' && !!${BOX} && !document.querySelector('.topbar')`);
-  assert.equal(await p.at(shown), 'mine|手動核准|直接實作 · Claude Code');
+  assert.equal(await p.until(`(${shown}).includes('Co') && ${shown}`), 'mine|手動核准|直接實作 · Claude Code');
   await go('a');
   await p.at("window.hold = ['settings.set']");
   await reuse();
