@@ -2294,7 +2294,7 @@ test('只回答別的 agent 問題的那一輪不能改檔案：唯讀旗標和�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('只用 Aivenue 分享的 MCP 與 Skill：這一版 CLI 不認得的參數不帶，並說明自己的仍會載入；常駐的 CLI 在開關改變後不沿用', async () => {
+test('只用 Aivenue 分享的 MCP 與 Skill：這一版 CLI 不認得的參數不帶，並說明自己的仍會載入；常駐的 CLI 在開關或帳號的金鑰改變後不沿用', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-shared-only-'));
   const cli = path.join(dir, 'cli.js');
   // It stays running and answers each message with its PID and how it was started; its help lists only one of the two flags.
@@ -2306,9 +2306,9 @@ else require('readline').createInterface({ input: process.stdin }).on('line', ()
   const spec = { id: 'fake', name: 'Fake', command: process.execPath, run: { fresh: [[cli]], resume: [[cli], ['--resume', '{sessionId}']], common: [], prompt: 'stdin', persistent: { args: [], stdinTemplate: '{promptJson}' } }, output: 'claude-stream' };
   const { args, noCommands } = W.BUILTIN_PROVIDERS.find((p) => p.id === 'claude').run.sharedOnly;
   const pool = new W.CliPool(60000);
-  const turn = async (auth, resumeSessionId) => {
+  const turn = async (auth, resumeSessionId, env = {}) => {
     const told = [];
-    const r = await W.runAgent({ spec, prompt: 'q', cwd: dir, mode: 'write', tmpDir: dir, resumeSessionId, auth: { env: {}, args: auth }, signal: new AbortController().signal, keepAlive: { pool, secret: 'x', onReuse() {}, onClose() {} }, onEvent: (e) => e.kind === 'info' && told.push(e.text) });
+    const r = await W.runAgent({ spec, prompt: 'q', cwd: dir, mode: 'write', tmpDir: dir, resumeSessionId, auth: { env, args: auth }, signal: new AbortController().signal, keepAlive: { pool, secret: 'x', onReuse() {}, onClose() {} }, onEvent: (e) => e.kind === 'info' && told.push(e.text) });
     return { ...JSON.parse(r.finalText), told: told.join('\n') };
   };
   try {
@@ -2320,6 +2320,8 @@ else require('readline').createInterface({ input: process.stdin }).on('line', ()
     assert.match(on.told, /這一版 Fake 不認得 --disable-slash-commands，這次仍會載入你自己的 MCP 與 Skill/);
     assert.equal((await turn([...args, ...noCommands], 's1')).pid, on.pid, 'nothing changed: it goes on');
     assert.notEqual((await turn([], 's1')).pid, on.pid, 'turned off again');
+    const old = await turn([], 's1', { KEY: 'old' });
+    assert.notEqual((await turn([], 's1', { KEY: 'new' })).pid, old.pid, 'a key was changed');
   } finally {
     pool.closeAll();
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });

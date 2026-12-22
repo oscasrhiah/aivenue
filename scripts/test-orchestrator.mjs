@@ -7021,6 +7021,29 @@ test('對外動作等你核准時 agent 不等了：呼叫立刻結束，不算�
   assert.equal(r.log.filter((l) => l.text.startsWith('你拒絕了')).length, 1);
 });
 
+test('同一個 agent 的兩個呼叫等同一張對外動作的卡片：按一次「拒絕」，清單只列一筆', async () => {
+  const { orch, cwd } = setup();
+  const said = [];
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret) => {
+        const run = [...o.runs.values()].at(-1);
+        const calls = [1, 2].map(() => o.callTool(secret, 'confirm_external_action', PUSH));
+        await until(() => run.approvals?.length);
+        await new Promise((res) => setTimeout(res, 50));
+        assert.equal(run.approvals.length, 1);
+        o.approve(run.id, run.approvals[0].id, 'deny');
+        said.push(...(await Promise.all(calls)));
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const r = await settle(orch, orch.start(withSubs(cwd)).id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.ok(said.length === 2 && said.every((s) => s.startsWith('denied')), said.join('\n'));
+  assert.deepEqual(r.deniedActions.map((d) => [d.kind, d.details]), [[PUSH.kind, PUSH.details]]);
+});
+
 test('「這次對話都允許」說的範圍就是它真正放行的：對外動作是那一種，指令是那個程式，串接的指令只有同一行，其他是那個工具；沒說到的照樣問', async () => {
   const { orch, cwd } = setup();
   const seen = [];

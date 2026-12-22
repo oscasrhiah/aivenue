@@ -3159,14 +3159,14 @@ export class Orchestrator {
         }
         const d = await this.requestApproval(run, info, 'external_action', input, call);
         if (d.gone) return d.message!;
-        // (As the user allowed it; once, also when two calls waited for the same answer.)
+        // (As the user allowed it; once, also when two calls waited for the same answer. A denial is listed once as well.)
         const { target, details } = d.allowed ?? input;
         if (d.allow && !run.sideEffects?.some((e) => e.kind === kind && e.target === target && e.details === details)) {
           (run.sideEffects ??= []).push({ kind, target, details, agentId: info.id, ts: now(), ...(this.maybeUnread(info, call) ? { unsure: true } : {}) });
           this.touch(run);
         }
         if (d.allow) this.settleDenied(run, { kind, target, details });
-        else {
+        else if (!run.deniedActions?.some((e) => !e.missed && !e.continuedIn && e.kind === kind && e.target === target && e.details === details)) {
           (run.deniedActions ??= []).push({ id: randomUUID().slice(0, 8), agentId: info.id, kind: input.command, target: input.target, details: input.details, note: d.message, ts: now() });
           this.touch(run);
         }
