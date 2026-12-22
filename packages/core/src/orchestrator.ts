@@ -95,6 +95,7 @@ import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneL
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
 import { applyWorktree, createWorktree, gitStamp, keepWorktree, removeWorktree, safeGit } from './worktree';
+import { deleteNulFile, isNulFile } from './nulFiles';
 import * as P from './prompts';
 import { advisorPairing } from './advisorPairing';
 import { taskTitle } from './taskTitle';
@@ -2507,10 +2508,25 @@ export class Orchestrator {
     const base = this.baselines.get(run.id);
     if (!base) return;
     const now = snapshot(run.config.cwd);
+    this.dropNulFiles(run, base, now);
     run.outputs = diffSnapshots(run.config.cwd, base, now);
     run.outputsTruncated = base.truncated || now.truncated;
     run.outputsPartial = !!(base.unreadable || now.unreadable || now.leadsOut) || undefined;
     this.touch(run);
+  }
+
+  /**
+   * Windows: the files called `nul` that the agents' commands left since the run started (nulFiles.ts) are deleted, not
+   * listed, and named in the record once. One that was there before stays; so does every one when the folder was not
+   * listed whole at the start, since it is not known then which was there.
+   */
+  private dropNulFiles(run: WorkflowRun, before: Snapshot, after: Snapshot) {
+    if (before.truncated || before.unreadable) return;
+    const gone = [...after.files.keys()].filter((f) => isNulFile(f, this.d.platform) && !before.files.has(f) && deleteNulFile(path.join(run.config.cwd, f)));
+    if (!gone.length) return;
+    for (const f of gone) after.files.delete(f);
+    const text = L(`刪除了 agent 的指令誤留的檔案 ${gone.join('、')}，它會讓 git add 失敗`, `Deleted ${gone.join(', ')}, left by mistake by an agent's command: git add fails on it`);
+    if (!run.log.some((l) => l.text === text)) this.log(run, text, 'info', true);
   }
 
   /** True when the path is a file some run produced (so the UI may preview / open it), or one in its folder that an agent still at work changed. */
@@ -3756,7 +3772,7 @@ export class Orchestrator {
       const seenWords = resume ? (run.wordsSeen?.[resume] ?? []) : [];
       const earlierWords = earlier?.text && (!resume || earlierIds.some((id) => !seenWords.includes(id))) ? earlier.text : '';
       // Whole-computer access is said every turn: the user can turn it on or off while the conversation runs.
-      const rules = plain ? '' : lean ? P.extraDirsBlock(extraDirs) + (earlierWords ? `\n\n${earlierWords}` : '') : P.extraDirsBlock(extraDirs) + (run.config.permission === 'full' && mode !== 'readonly' ? P.fullAccessRule(run.config.cwd) : '') + (resume ? '' : P.externalRule(this.d.github?.() ?? undefined)) + (resume || !['executor', 'subagent', 'verifier'].includes(info.role) ? '' : P.backgroundRule()) + (resume || !['executor', 'subagent', 'verifier', 'code_reviewer'].includes(info.role) ? '' : P.checksAloneRule()) +(resume || mode !== 'write' ? '' : P.windowsFilesRule(this.d.platform ?? process.platform)) + (securitySkill ? P.securityReviewRule(securitySkill) : '') + (earlierWords ? `\n\n${earlierWords}` : '') + previousText + ciText + reviewText + (resume ? '' : P.askRule(askable(run, info).map((r) => r.role))) + P.doneEffectsBlock(run.sideEffects);
+      const rules = plain ? '' : lean ? P.extraDirsBlock(extraDirs) + (earlierWords ? `\n\n${earlierWords}` : '') : P.extraDirsBlock(extraDirs) + (run.config.permission === 'full' && mode !== 'readonly' ? P.fullAccessRule(run.config.cwd) : '') + (resume ? '' : P.externalRule(this.d.github?.() ?? undefined)) + (resume || !['executor', 'subagent', 'verifier'].includes(info.role) ? '' : P.backgroundRule()) + (resume || !['executor', 'subagent', 'verifier', 'code_reviewer'].includes(info.role) ? '' : P.checksAloneRule()) +(resume || mode !== 'write' ? '' : P.windowsFilesRule(this.d.platform ?? process.platform)) + (resume ? '' : P.discardOutputRule(this.d.platform)) + (securitySkill ? P.securityReviewRule(securitySkill) : '') + (earlierWords ? `\n\n${earlierWords}` : '') + previousText + ciText + reviewText + (resume ? '' : P.askRule(askable(run, info).map((r) => r.role))) + P.doneEffectsBlock(run.sideEffects);
       // What this prompt is made of (observation only, docs/workflow-efficiency-plan.md A1).
       const turn = promptTurn(
         [

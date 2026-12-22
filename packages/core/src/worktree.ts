@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { capture, type CaptureResult } from './proc';
+import { deleteNulFiles, isNulFile } from './nulFiles';
 import { L } from './i18n';
 
 /** A folder that never exists, so git finds no hooks. */
@@ -69,7 +70,7 @@ export interface Worktree {
 /**
  * Create an isolated git worktree for a run. It starts from the current working state:
  * uncommitted changes (via `git stash create`, which leaves the user's files untouched)
- * and untracked, non-ignored files are copied in.
+ * and untracked, non-ignored files are copied in. When it fails, nothing of it is left behind.
  */
 export async function createWorktree(cwd: string, dataDir: string, runId: string): Promise<Worktree> {
   let repo: string;
@@ -86,25 +87,33 @@ export async function createWorktree(cwd: string, dataDir: string, runId: string
   const base = stash || head;
   const wtPath = path.join(dataDir, 'worktrees', runId);
   const branch = `aivenue/${runId}`;
-  await git(repo, ['worktree', 'add', '-b', branch, wtPath, base]);
-  // Untracked (but not ignored) files are part of the user's working state too.
-  const untracked = (await git(repo, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean);
-  for (const rel of untracked) {
-    const src = path.join(repo, rel);
-    const dest = path.join(wtPath, rel);
-    try {
-      fs.mkdirSync(path.dirname(dest), { recursive: true });
-      fs.copyFileSync(src, dest);
-    } catch {
-      // unreadable file; skip
+  // A folder or branch already there under this name holds an earlier result: not this call's to clean up.
+  const taken = fs.existsSync(wtPath) || !!(await git(repo, ['branch', '--list', branch]));
+  try {
+    await git(repo, ['worktree', 'add', '-b', branch, wtPath, base]);
+    // Untracked (but not ignored) files are part of the user's working state too.
+    const untracked = (await git(repo, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean);
+    for (const rel of untracked) {
+      if (isNulFile(rel)) continue;
+      const src = path.join(repo, rel);
+      const dest = path.join(wtPath, rel);
+      try {
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.copyFileSync(src, dest);
+      } catch {
+        // unreadable file; skip
+      }
     }
+    // Commit the starting point so the final diff contains only the agents' changes.
+    await git(wtPath, ['add', '-A']);
+    await git(wtPath, ['-c', 'user.name=Aivenue', '-c', 'user.email=aivenue@localhost', 'commit', '--no-verify', '--allow-empty', '-q', '-m', 'Aivenue: starting point']);
+    const baseCommit = await git(wtPath, ['rev-parse', 'HEAD']);
+    const rel = path.relative(repo, path.resolve(cwd));
+    return { cwd: path.join(wtPath, rel), path: wtPath, branch, baseCommit, repo };
+  } catch (e) {
+    if (!taken) await removeWorktree({ repo, path: wtPath, branch }).catch(() => undefined);
+    throw e;
   }
-  // Commit the starting point so the final diff contains only the agents' changes.
-  await git(wtPath, ['add', '-A']);
-  await git(wtPath, ['-c', 'user.name=Aivenue', '-c', 'user.email=aivenue@localhost', 'commit', '--no-verify', '--allow-empty', '-q', '-m', 'Aivenue: starting point']);
-  const baseCommit = await git(wtPath, ['rev-parse', 'HEAD']);
-  const rel = path.relative(repo, path.resolve(cwd));
-  return { cwd: path.join(wtPath, rel), path: wtPath, branch, baseCommit, repo };
 }
 
 /**
@@ -118,6 +127,7 @@ function assertIntact(wt: Pick<Worktree, 'path' | 'repo'>): void {
   } catch {
     // missing
   }
+  if (!link) throw new Error(L('隔離副本已經不完整（例如刪除到一半），不能套用或保留。請檢查資料夾內容，或把它捨棄：', 'The isolated copy is not whole any more (deleted halfway, for example), so it cannot be applied or kept. Inspect the folder, or discard it: ') + wt.path);
   const gitdir = /gitdir:\s*(.+)/.exec(link)?.[1]?.trim();
   const rel = gitdir ? path.relative(path.join(wt.repo, '.git', 'worktrees'), path.resolve(wt.path, gitdir)) : '';
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
@@ -128,6 +138,7 @@ function assertIntact(wt: Pick<Worktree, 'path' | 'repo'>): void {
 /** The agents' changes as a binary-safe patch against the starting point. */
 async function patchOf(wt: Pick<Worktree, 'path' | 'baseCommit' | 'repo'>): Promise<string> {
   assertIntact(wt);
+  await deleteNulFiles(wt.path);
   await git(wt.path, ['add', '-A']);
   return (await safeGit(wt.path, ['diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', wt.baseCommit])).stdout;
 }
@@ -150,18 +161,41 @@ export async function applyWorktree(wt: Worktree): Promise<string> {
 /** Keep the result on its branch (committed) and remove the worktree folder. */
 export async function keepWorktree(wt: Worktree): Promise<string> {
   assertIntact(wt);
+  await deleteNulFiles(wt.path);
   await git(wt.path, ['add', '-A']);
   await git(wt.path, ['-c', 'user.name=Aivenue', '-c', 'user.email=aivenue@localhost', 'commit', '--no-verify', '--allow-empty', '-q', '-m', 'Aivenue: result']);
-  await git(wt.repo, ['worktree', 'remove', '--force', wt.path]);
+  // The result is on its branch now; a folder that can't be removed yet must not make this look failed.
+  await removeFolder(wt).catch(() => undefined);
   return L(`已保留在分支 ${wt.branch}，可以用 git merge 或 cherry-pick 取用`, `Kept on branch ${wt.branch}; merge or cherry-pick it with git`);
+}
+
+/**
+ * Remove the worktree folder and its entry in the user's repository. Its link to the repository goes first: a copy
+ * deleted only in part (a file held open, Aivenue closed meanwhile) is then never applied or kept (assertIntact), with
+ * all that is missing in it taken for the agents' deletions.
+ */
+async function removeFolder(wt: Pick<Worktree, 'repo' | 'path'>): Promise<void> {
+  // Only ever delete Aivenue's own worktree folders (dataDir/worktrees/<runId>).
+  if (path.basename(path.dirname(path.resolve(wt.path))) !== 'worktrees') throw new Error(`not an isolated copy of Aivenue's: ${wt.path}`);
+  await deleteNulFiles(wt.path);
+  try {
+    if (fs.lstatSync(wt.path).isDirectory()) fs.unlinkSync(path.join(wt.path, '.git'));
+  } catch {
+    // gone already, or not the link file it should be
+  }
+  try {
+    await fs.promises.rm(wt.path, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+  } finally {
+    // Its entry alone; where that is refused (the folder is still there in part), the entries of all missing folders.
+    await git(wt.repo, ['worktree', 'remove', '--force', wt.path]).catch(() => git(wt.repo, ['worktree', 'prune'])).catch(() => undefined);
+  }
 }
 
 /** Remove the worktree folder and its branch. */
 export async function removeWorktree(wt: Pick<Worktree, 'repo' | 'path' | 'branch'>): Promise<void> {
-  await git(wt.repo, ['worktree', 'remove', '--force', wt.path]).catch(() => {
-    // Only ever delete Aivenue's own worktree folders (dataDir/worktrees/<runId>).
-    if (path.basename(path.dirname(path.resolve(wt.path))) === 'worktrees') fs.rmSync(wt.path, { recursive: true, force: true });
-  });
-  await git(wt.repo, ['worktree', 'prune']).catch(() => undefined);
-  await git(wt.repo, ['branch', '-D', wt.branch]).catch(() => undefined);
+  try {
+    await removeFolder(wt);
+  } finally {
+    await git(wt.repo, ['branch', '-D', wt.branch]).catch(() => undefined);
+  }
 }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { test } from './lib/test-shard.mjs';
 import { build } from 'esbuild';
@@ -56,6 +57,8 @@ const bundled = await build({
       export { readPending, isPending } from './packages/core/src/memoryEntries';
       export { scanSkill, skillHash } from './packages/core/src/skillScan';
       export { ownUserWords, conversationUserWords, carryUserWords, earlierUserWordsBlock, userWordsTopic } from './packages/core/src/userWords';
+      export * as Nul from './packages/core/src/nulFiles';
+      export * as Copy from './packages/core/src/worktree';
       export * as P from './packages/core/src/prompts';`,
     resolveDir: process.cwd(),
   },
@@ -1496,6 +1499,102 @@ test('失敗的編輯：壓縮後的「自己做過的事」也分開列出確�
 test('Windows 檔案提醒：只在 Windows 回傳；其他平台是空字串，prompt 不變', () => {
   assert.match(W.P.windowsFilesRule('win32'), /^\n\nWINDOWS FILES: when you read a file known to be UTF-8 with Windows PowerShell 5\.1, use `Get-Content -Encoding UTF8`\. For a partial change prefer `apply_patch`/);
   for (const p of ['linux', 'darwin', 'freebsd']) assert.equal(W.P.windowsFilesRule(p), '');
+});
+
+// ---------- Windows 上叫 nul 的檔案 ----------
+
+test('丟掉輸出的提醒：只在 Windows，100 個字元以內，三種 shell 都寫到；其他平台是空字串', () => {
+  const rule = W.P.discardOutputRule('win32');
+  assert.ok(rule.length < 100, `${rule.length}`);
+  assert.match(rule, /\/dev\/null in bash \(nul makes a file\), \$null in PowerShell, NUL in cmd/);
+  for (const p of ['linux', 'darwin']) assert.equal(W.P.discardOutputRule(p), '');
+});
+
+test('叫 nul 的檔案只在 Windows 會被找出來刪掉：任何資料夾、任何大小寫；別的檔案、資料夾、連結指到的地方不動；Linux 與 macOS 上完全不碰', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-nul-'));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-nul-out-'));
+  // The \\?\ form makes such a file on Windows too; elsewhere the path stays as it is.
+  const put = (...p) => fs.writeFileSync(path.toNamespacedPath(path.join(...p)), 'x');
+  const all = (d) => fs.readdirSync(d, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => path.relative(d, path.join(e.parentPath, e.name)).replace(/\\/g, '/')).filter((f) => !f.startsWith('link/')).sort();
+  for (const d of ['src/deep', 'node_modules/pkg', 'nul-dir']) fs.mkdirSync(path.join(dir, d), { recursive: true });
+  put(dir, 'nul');
+  put(dir, 'src', 'deep', 'NUL');
+  put(dir, 'node_modules', 'pkg', 'Nul');
+  for (const keep of ['null', 'annul', 'nul-dir/a.txt']) put(dir, keep);
+  put(outside, 'nul');
+  fs.symlinkSync(outside, path.join(dir, 'link'), 'junction');
+  const before = all(dir);
+  for (const p of ['linux', 'darwin']) {
+    await W.Nul.deleteNulFiles(dir, p);
+    assert.equal(W.Nul.isNulFile('nul', p), false);
+  }
+  assert.deepEqual(all(dir), before);
+  await W.Nul.deleteNulFiles(dir, 'win32');
+  assert.deepEqual(all(dir), ['annul', 'nul-dir/a.txt', 'null']);
+  assert.deepEqual(all(outside), ['nul']);
+  for (const [f, is] of [['a/nul', true], ['a\\NUL', true], ['nul', true], ['a/nul.txt', false], ['nul/a', false], ['anul', false]]) assert.equal(W.Nul.isNulFile(f, 'win32'), is, f);
+  for (const d of [dir, outside]) fs.rmSync(d, { recursive: true, force: true });
+});
+
+/** A repository with one commit; `git` runs in it. */
+function repoIn(dir) {
+  const repo = path.join(dir, 'proj');
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  git('init', '-q');
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'a');
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'build/\n');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'first');
+  return { repo, git };
+}
+
+test('隔離副本建立到一半失敗：副本資料夾、git 裡的登記和分支都清掉；同名的分支原本就在時不動它', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-half-'));
+  const { repo, git } = repoIn(dir);
+  const home = path.join(dir, 'home');
+  // Adding this file fails (its filter does), after the copy and its branch were made.
+  git('config', 'filter.broken.clean', 'false');
+  git('config', 'filter.broken.required', 'true');
+  fs.writeFileSync(path.join(repo, '.gitattributes'), '*.bad filter=broken\n');
+  fs.writeFileSync(path.join(repo, 'x.bad'), 'x');
+  await assert.rejects(W.Copy.createWorktree(repo, home, 'r1'), /git add: .*filter/s);
+  assert.equal(fs.existsSync(path.join(home, 'worktrees', 'r1')), false);
+  assert.equal(git('branch', '--list', 'aivenue/*'), '');
+  assert.equal(git('worktree', 'list').trim().split('\n').length, 1);
+  assert.equal(fs.readFileSync(path.join(repo, 'x.bad'), 'utf8'), 'x');
+  // A branch of that name with an earlier result: the copy cannot be made, and the branch is not this call's to delete.
+  fs.rmSync(path.join(repo, 'x.bad'));
+  git('branch', 'aivenue/r2');
+  await assert.rejects(W.Copy.createWorktree(repo, home, 'r2'), /already exists/);
+  assert.match(git('branch', '--list', 'aivenue/*'), /aivenue\/r2/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('叫 nul 的檔案不會擋住隔離副本：專案裡原有的不帶過去也不動它；副本裡的刪掉後，套用、保留、捨棄都成功（其他系統它是一般檔案，照樣帶過去、套用回來）', async () => {
+  const win = process.platform === 'win32';
+  const put = (text, ...p) => fs.writeFileSync(path.toNamespacedPath(path.join(...p)), text);
+  for (const action of ['applyWorktree', 'keepWorktree', 'removeWorktree']) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-nulcopy-'));
+    const { repo, git } = repoIn(dir);
+    put('mine', repo, 'nul');
+    const wt = await W.Copy.createWorktree(repo, path.join(dir, 'home'), 'r1');
+    assert.equal(fs.readdirSync(wt.path).includes('nul'), !win);
+    fs.writeFileSync(path.join(wt.path, 'new.txt'), 'n');
+    fs.mkdirSync(path.join(wt.path, 'sub'));
+    put('left by 2>nul', wt.path, 'sub', 'nul');
+    // In an ignored folder too: git does not add it, but cannot remove the folder with it.
+    fs.mkdirSync(path.join(wt.path, 'build'));
+    put('left by 2>nul', wt.path, 'build', 'NUL');
+    await W.Copy[action](wt);
+    assert.equal(fs.existsSync(wt.path), false, action);
+    assert.equal(fs.readFileSync(path.toNamespacedPath(path.join(repo, 'nul')), 'utf8'), 'mine', action);
+    assert.equal(git('worktree', 'list').trim().split('\n').length, 1, action);
+    assert.equal(git('branch', '--list', 'aivenue/*').trim(), action === 'keepWorktree' ? 'aivenue/r1' : '', action);
+    if (action === 'applyWorktree') assert.deepEqual([fs.existsSync(path.join(repo, 'new.txt')), fs.existsSync(path.join(repo, 'sub'))], [true, !win]);
+    if (action === 'keepWorktree') assert.equal(git('ls-tree', '-r', '--name-only', 'aivenue/r1').includes('sub/nul'), !win);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ---------- wait_for 檢查指令的輸出：依實際位元組解碼，不強制轉 UTF-8 ----------

@@ -2251,6 +2251,30 @@ test('Windows：會改檔的實作者 prompt 有一次 UTF-8 提醒；唯讀的�
   for (const role of ['planner', 'plan_reviewer', 'code_reviewer']) for (const text of p[role]) assert.equal(count(text, 'WINDOWS FILES'), 0, role);
 });
 
+test('Windows：每個角色（唯讀的也有）的 prompt 有一次丟掉輸出的提醒，接續的回合不重複；其他平台沒有', async () => {
+  const RULE = 'To discard output: /dev/null in bash';
+  for (const platform of ['win32', 'linux']) {
+    const p = await promptsOn(platform);
+    assert.deepEqual(Object.keys(p).sort(), ['code_reviewer', 'executor', 'plan_reviewer', 'planner']);
+    for (const [role, list] of Object.entries(p)) for (const text of list) assert.equal(count(text, RULE), platform === 'win32' ? 1 : 0, `${platform} ${role}`);
+  }
+  // The same conversation goes on: it has the line already.
+  const { orch, cwd } = setup({ platform: 'win32', resumable: true });
+  const got = [];
+  fakeAgents(orch, {
+    executor: [
+      async (_o, _s, a) => (got.push([a.resumeSessionId, count(a.prompt, RULE)]), { lastSeq: 1, exitCode: 0, resumed: false, finalText: '', sessionId: 's1' }),
+      async (o, secret, a) => {
+        got.push([a.resumeSessionId, count(a.prompt, RULE)]);
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const r = await settle(orch, orch.start(config(cwd, { verify: undefined, plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual(got, [[undefined, 1], ['s1', 0]]);
+});
+
 test('檢查要單獨執行的提醒：實作者、程式審查各一次（會跑檢查的角色）；計畫、計畫審查沒有', async () => {
   const p = await promptsOn('linux');
   for (const role of ['executor', 'code_reviewer']) {
@@ -5102,6 +5126,61 @@ test('刪掉一個資料夾裡的很多檔案：檔案清單的那一列註明�
     rows.push(last.outputs.map((f) => [f.path, f.status, f.count, f.emptied]));
   }
   assert.deepEqual(rows, [[['tmp/', 'added', 401, undefined]], [['tmp/', 'deleted', 200, undefined]], [['tmp/', 'deleted', 201, true]]]);
+});
+
+/** A file called `nul`, on Windows too (as Git Bash makes one from `2>nul`). */
+const putNul = (dir, text) => {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.toNamespacedPath(path.join(dir, 'nul')), text);
+};
+const withoutPlan = { verify: undefined, plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } };
+
+test('Windows：agent 的指令留下的 nul 檔案，那一輪結束就刪掉、不列進檔案，紀錄只寫一次；開始前就有的不動；開始時沒有完整列出資料夾就不刪；其他系統當成一般檔案', async () => {
+  for (const o of [{ platform: 'win32' }, { platform: 'win32', partial: true }, { platform: 'linux' }]) {
+    const { orch, cwd } = setup({ platform: o.platform });
+    putNul(path.join(cwd, 'old'), 'mine');
+    const seen = [];
+    const leave = async (_o, secret, tool, args) => {
+      seen.push(fs.readdirSync(cwd).includes('nul'));
+      putNul(cwd, 'ls: cannot access');
+      putNul(path.join(cwd, 'data'), 'x');
+      await _o.callTool(secret, tool, args);
+    };
+    fakeAgents(orch, {
+      planner: [
+        async (_o, secret) => {
+          // Only part of the folder was listed when the run started (too many files): which were there is not known.
+          if (o.partial) for (const b of _o.baselines.values()) b.truncated = true;
+          await leave(_o, secret, 'submit_plan', defaults.planner.args);
+        },
+      ],
+      executor: [
+        async (_o, secret) => {
+          // Many files in one folder become one row: the `nul` among them is found all the same.
+          for (let i = 0; i < 200; i++) fs.writeFileSync(path.join(cwd, 'data', `${i}.txt`), 'x');
+          await leave(_o, secret, 'submit_work', { summary: 'done' });
+        },
+      ],
+    });
+    const r = await finished(orch, orch.start(config(cwd, { verify: undefined })).id);
+    assert.equal(r.status, 'completed', r.error);
+    const lines = r.log.filter((l) => /誤留的檔案|left by mistake/.test(l.text));
+    const left = ['', 'data', 'old'].map((d) => fs.readdirSync(path.join(cwd, d)).includes('nul'));
+    assert.equal(fs.readFileSync(path.toNamespacedPath(path.join(cwd, 'old', 'nul')), 'utf8'), 'mine');
+    const rows = r.outputs.map((f) => [f.path, f.status, f.count]);
+    if (o.platform === 'win32' && !o.partial) {
+      // Gone before the next agent started, and at the end.
+      assert.deepEqual([seen, left], [[false, false], [false, false, true]]);
+      assert.deepEqual(rows, [['data/', 'added', 200]]);
+      assert.equal(lines.length, 1);
+      assert.equal(lines[0].chat, true);
+      assert.ok(lines[0].text.includes(path.join('data', 'nul')), lines[0].text);
+    } else {
+      assert.deepEqual([seen, left], [[false, true], [true, true, true]]);
+      assert.deepEqual(rows, [['data/', 'added', 201], ['nul', 'added', undefined]]);
+      assert.equal(lines.length, 0);
+    }
+  }
 });
 
 test('隔離副本套用後：檔案清單指向專案裡的檔案；停止後再接續，清單仍只有它改過的檔案，不把整個專案列成修改', async () => {
