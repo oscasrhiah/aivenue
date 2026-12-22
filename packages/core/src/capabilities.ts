@@ -162,6 +162,13 @@ export class CapabilityStore {
     for (const [k, v] of Object.entries(s?.headers ?? {})) if (typeof v === 'object') await this.secrets.delete(secretKey(id, 'header', k));
   }
 
+  /** The encrypted values of shared servers that this side does not hold, by server: the app and VS Code share the servers, but each keeps the keys given to it. */
+  async missingKeys(): Promise<Record<string, string[]>> {
+    const here = new Set(await this.secrets.keys());
+    const of = (s: McpServerConfig, kind: 'env' | 'header') => Object.entries((kind === 'env' ? s.env : s.headers) ?? {}).flatMap(([k, v]) => (typeof v === 'object' && 'secret' in v && !here.has(secretKey(s.id, kind, k)) ? [k] : []));
+    return Object.fromEntries(this.cfg.mcpServers.map((s): [string, string[]] => [s.id, [...of(s, 'env'), ...of(s, 'header')]]).filter(([, keys]) => keys.length));
+  }
+
   /** Enabled servers for one provider, with secret values filled in. */
   async serversFor(providerId: string): Promise<ResolvedMcpServer[]> {
     const out: ResolvedMcpServer[] = [];

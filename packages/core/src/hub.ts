@@ -202,9 +202,9 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
   void pushUsage(true);
   registry.catalogLoader = () => loadCatalog(dataDir);
   const capabilities = new CapabilityStore(dataDir, secrets);
-  const capsState = () => ({ config: capabilities.get(), skills: capabilities.listSkills(), projectSkills: capabilities.listProjectSkills() });
-  const capsChanged = () => {
-    const data = capsState();
+  const capsState = async () => ({ config: capabilities.get(), skills: capabilities.listSkills(), projectSkills: capabilities.listProjectSkills(), missingKeys: await capabilities.missingKeys() });
+  const capsChanged = async () => {
+    const data = await capsState();
     push({ topic: 'capabilities', data });
     return data;
   };
@@ -270,12 +270,12 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
   if (settings.get().autoResume !== false) setTimeout(() => orchestrator.autoResume(), 3000);
   void registry.checkAll();
   // The app and VS Code run side by side on these files: what the other one changed shows here within seconds.
-  const followTimer = setInterval(() => {
+  const followTimer = setInterval(async () => {
     try {
       if (registry.follow()) push({ topic: 'providers', data: registry.list() });
       if (capabilities.follow()) {
         extensions.follow();
-        capsChanged();
+        await capsChanged();
       }
     } catch (e) {
       // (A file edited by hand into something no version writes: not a reason to end the hub.)
@@ -448,7 +448,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
       const folder = await opts.hooks.pickFolder?.();
       if (!folder) return null;
       const name = capabilities.importSkill(folder);
-      capsChanged();
+      await capsChanged();
       return name;
     },
     'skills.openFolder': (p: { name?: string }) => {

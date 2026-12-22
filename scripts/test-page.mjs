@@ -23,6 +23,7 @@ function standInHub(data) {
   let socket;
   window.hub = data;
   window.saved = [];
+  window.asked = {};
   window.push = (topic, d) => setTimeout(() => socket.onmessage({ data: JSON.stringify({ push: { topic, data: d } }) }));
   window.relist = () => window.push('workflows', lists());
   const lists = () => data.runs.map((r) => ({ id: r.id, threadId: r.id, title: r.config.title, status: r.status, waiting: r.waiting, createdAt: r.createdAt, updatedAt: r.updatedAt, cwd: r.config.cwd }));
@@ -39,6 +40,10 @@ function standInHub(data) {
     'update.get': () => data.update,
     'providers.list': () => data.providers ?? [],
     'providers.models': () => [],
+    // What the capabilities page reads besides.
+    ...Object.fromEntries(['extensions.list', 'extensions.packSkills', 'capabilities.presets'].map((m) => [m, () => []])),
+    'github.status': () => ({ git: { installed: false }, gh: { installed: false }, auth: { loggedIn: false }, gitCredential: false, checkedAt: 0 }),
+    ...(data.caps && { 'capabilities.get': () => data.caps, 'capabilities.setInstructions': (p) => void (window.asked.setInstructions = p), 'capabilities.saveServer': (p) => void (window.asked.saveServer = p) }),
     'providers.setSharedOnly': ({ id, on }) => {
       data.providers = data.providers.map((p) => (p.spec.id === id ? { ...p, sharedOnly: on || undefined } : p));
       window.push('providers', data.providers);
@@ -421,6 +426,32 @@ test('供應商頁：Claude Code 有「只用 Aivenue 分享的 MCP 與 Skill」
   assert.deepEqual(await p.at('window.hub.providers.map((x) => !!x.sharedOnly)'), [true, false, false]);
   await p.at("window.push('providers', window.hub.providers.map((x) => ({ ...x, sharedOnly: undefined })))");
   await p.until(`!${input}.checked`);
+});
+
+test('能力頁：另一邊存了別的角色的指示時，正在寫的那段留著；共用伺服器的金鑰只在另一邊時說出來，編輯視窗也不寫「已加密保存」，沒有輸入就存檔也不會把那一列拿掉', async () => {
+  const server = { id: 'docs', enabled: true, transport: 'http', url: 'https://example.com/mcp', headers: { Authorization: { secret: true }, 'X-Team': 'web' } };
+  const caps = (instructions, missingKeys = {}) => ({ config: { mcpServers: [server], instructions, skills: {} }, skills: [], projectSkills: [], missingKeys });
+  const p = await open({ runs: [], caps: caps({ planner: '先看測試' }, { docs: ['Authorization'] }) }, { hash: '#/settings/capabilities' });
+  const box = "document.querySelector('.cap textarea')";
+  const press = (within, text) => p.until(`(() => { const b = [...document.querySelectorAll(${JSON.stringify(within)})].find((e) => e.textContent.trim().startsWith(${JSON.stringify(text)})); b?.click(); return !!b; })()`);
+  await p.until(`!!${box}`);
+  await p.at(`${box}.focus()`);
+  await p.type('註解用中文');
+  // VS Code saved the reviewer's and changed the planner's: those are taken over, what is being written stays.
+  await p.at(`window.push('capabilities', ${JSON.stringify(caps({ planner: '先看規格', code_reviewer: '要有測試' }, { docs: ['Authorization'] }))})`);
+  await p.until("document.querySelectorAll('.tabs-mini .has').length === 3");
+  assert.equal(await p.at(`${box}.value`), '註解用中文');
+  await press('[role=radio]', '撰寫計畫');
+  assert.equal(await p.until(`${box}.value`), '先看規格');
+  await press('.cap button', '儲存');
+  assert.deepEqual(await p.until('window.asked.setInstructions'), { instructions: { all: '註解用中文' } });
+
+  assert.match(await p.until("document.querySelector('.crow .note.warn')?.innerText"), /^這一邊還沒有它的金鑰（Authorization）.*請按「編輯」再輸入一次/s);
+  await press('.crow button', '編輯');
+  assert.deepEqual(await p.until("[...document.querySelectorAll('.kvrow input.grow')].map((i) => i.placeholder)"), ['這一邊還沒有，請輸入', '值']);
+  await press('dialog button, [role=dialog] button', '儲存');
+  const saved = await p.until('window.asked.saveServer');
+  assert.deepEqual([saved.server.headers, saved.secrets], [server.headers, {}]);
 });
 
 test('成本分解：角色表有「模型呼叫」，不完整的寫「至少」、沒回報的寫「未知」；另外兩列寫出工具說明和 CLI 自帶的內容，都標明是估算；以前的紀錄看起來和原本一樣；窄視窗的文字不會被切掉，表也不用左右捲', onPage, async () => {

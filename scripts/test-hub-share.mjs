@@ -759,9 +759,11 @@ test('App 與 VS Code 同時開著：在 App 改的能力，幾秒內出現在 V
     // VS Code's page has its list; then the app gets another server and an extension's setting.
     assert.deepEqual((await va.call('capabilities.get')).config.mcpServers, []);
     va.pushes.length = 0;
-    await vapp.call('capabilities.saveServer', { server: { id: 'from-app', enabled: true, transport: 'stdio', command: 'x' } });
+    await vapp.call('capabilities.saveServer', { server: { id: 'from-app', enabled: true, transport: 'stdio', command: 'x', env: { TOKEN: { secret: true }, PLAIN: '1' } }, secrets: { 'env:TOKEN': 'sk-app' } });
     await vapp.call('extensions.setOptions', { id: 'ponytail', level: 'lite' });
     await until(() => va.last('capabilities')?.config.mcpServers.some((s) => s.id === 'from-app'), "VS Code's page to show the app's server", 8000);
+    // Its key was given to the app only: each side says what it has.
+    assert.deepEqual([(await vapp.call('capabilities.get')).missingKeys, va.last('capabilities').missingKeys], [{}, { 'from-app': ['TOKEN'] }]);
     await until(() => va.last('extensions')?.find((x) => x.id === 'ponytail')?.level === 'lite', "VS Code's page to show the extension's level", 8000);
     // The other way round; and one's own change is told once, not again as the other's.
     await va.call('capabilities.deleteServer', { id: 'from-app' });

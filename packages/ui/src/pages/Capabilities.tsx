@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { CircleCheck, CircleDashed, CircleX, ExternalLink, FolderOpen, Info, LoaderCircle, Lock, LockOpen, Pencil, PlugZap, Plus, Square, SquareCheck, Trash2, TriangleAlert, X } from 'lucide-react';
 import { Ico } from '../icons';
 import type { ConfigValue, ExtensionId, ExtensionStatus, InstructionRole, McpServerConfig, PackSkillId, PonytailLevel, ProjectSkillInfo, SkillInfo, SkillReview } from '../../../core/src/types';
@@ -52,8 +52,13 @@ function Instructions() {
   const [role, setRole] = useState<InstructionRole>('all');
   const [saved, setSaved] = useState(false);
   const { error, busy, run } = useBusy();
-  // (By what they say: any other change of the capabilities, here or in the other Aivenue, leaves what is being written.)
-  useEffect(() => setDraft(config.instructions), [JSON.stringify(config.instructions)]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Saved here or in the other Aivenue: the roles that are not being written follow, the others keep what is being written.
+  const before = useRef(config.instructions);
+  useEffect(() => {
+    const was = before.current;
+    before.current = config.instructions;
+    setDraft((d) => Object.fromEntries(ROLES.map((r) => [r, (d[r] ?? '') === (was[r] ?? '') ? config.instructions[r] : d[r]])));
+  }, [JSON.stringify(config.instructions)]); // eslint-disable-line react-hooks/exhaustive-deps
   const edited = ROLES.filter((r) => (draft[r] ?? '').trim() !== (config.instructions[r] ?? ''));
   const dirty = edited.length > 0;
   return (
@@ -124,11 +129,12 @@ function Instructions() {
 
 // ---------------- MCP servers ----------------
 
-type KV = { key: string; value: string; secret: boolean; stored: boolean; gh?: { prefix?: string } };
+/** `elsewhere`: stored, but only by the other Aivenue. The row stays when it is saved without a value: that one needs it. */
+type KV = { key: string; value: string; secret: boolean; stored: boolean; elsewhere?: boolean; gh?: { prefix?: string } };
 
-function toRows(map: Record<string, ConfigValue> | undefined): KV[] {
+function toRows(map: Record<string, ConfigValue> | undefined, missing: string[]): KV[] {
   return Object.entries(map ?? {}).map(([key, v]) =>
-    typeof v === 'string' ? { key, value: v, secret: false, stored: false } : 'ghToken' in v ? { key, value: '', secret: false, stored: true, gh: { prefix: v.prefix } } : { key, value: '', secret: true, stored: true },
+    typeof v === 'string' ? { key, value: v, secret: false, stored: false } : 'ghToken' in v ? { key, value: '', secret: false, stored: true, gh: { prefix: v.prefix } } : { key, value: '', secret: true, stored: true, elsewhere: missing.includes(key) },
   );
 }
 
@@ -144,7 +150,7 @@ function KVEditor({ rows, onChange, keyLabel }: { rows: KV[]; onChange: (r: KV[]
             className="mono grow"
             type={r.secret ? 'password' : 'text'}
             disabled={!!r.gh}
-            placeholder={r.gh ? t('使用 GitHub 登入，啟動 agent 時自動帶入', 'GitHub sign-in, filled in when an agent starts') : r.secret && r.stored ? t('已加密保存，輸入即取代', 'Stored encrypted, type to replace') : t('值', 'value')}
+            placeholder={r.gh ? t('使用 GitHub 登入，啟動 agent 時自動帶入', 'GitHub sign-in, filled in when an agent starts') : r.elsewhere ? t('這一邊還沒有，請輸入', 'Not on this side yet: enter it') : r.secret && r.stored ? t('已加密保存，輸入即取代', 'Stored encrypted, type to replace') : t('值', 'value')}
             value={r.value}
             onChange={(e) => set(i, { value: e.target.value })}
             autoComplete="off"
@@ -155,7 +161,7 @@ function KVEditor({ rows, onChange, keyLabel }: { rows: KV[]; onChange: (r: KV[]
             title={t('加密保存：用於金鑰、Token', 'Store encrypted: for keys and tokens')}
             aria-label={t(`加密保存 ${r.key || keyLabel}`, `Store ${r.key || keyLabel} encrypted`)}
             aria-pressed={r.secret}
-            onClick={() => set(i, { secret: !r.secret, stored: false })}
+            onClick={() => set(i, { secret: !r.secret, stored: false, elsewhere: false })}
           >
             <Ico i={r.secret ? Lock : LockOpen} size={16} />
           </button>
@@ -171,13 +177,13 @@ function KVEditor({ rows, onChange, keyLabel }: { rows: KV[]; onChange: (r: KV[]
   );
 }
 
-function ServerEditor({ initial, isNew, onClose }: { initial: McpServerConfig; isNew: boolean; onClose: () => void }) {
+function ServerEditor({ initial, missing = [], isNew, onClose }: { initial: McpServerConfig; missing?: string[]; isNew: boolean; onClose: () => void }) {
   const t = useT();
   const providers = useProviders();
   const [s, setS] = useState(initial);
   const [args, setArgs] = useState((initial.args ?? []).join('\n'));
-  const [env, setEnv] = useState(toRows(initial.env));
-  const [headers, setHeaders] = useState(toRows(initial.headers));
+  const [env, setEnv] = useState(toRows(initial.env, missing));
+  const [headers, setHeaders] = useState(toRows(initial.headers, missing));
   const { error, busy, run } = useBusy();
   const save = () =>
     run(async () => {
@@ -352,7 +358,7 @@ function ImportJson({ onClose }: { onClose: () => void }) {
   );
 }
 
-function ServerRow({ s }: { s: McpServerConfig }) {
+function ServerRow({ s, missing }: { s: McpServerConfig; missing?: string[] }) {
   const t = useT();
   const providers = useProviders();
   const [editing, setEditing] = useState(false);
@@ -391,6 +397,14 @@ function ServerRow({ s }: { s: McpServerConfig }) {
           <Switch label={s.id} checked={s.enabled} onChange={(on) => void hub.call('capabilities.saveServer', { server: { ...s, enabled: on } })} />
         </div>
       </div>
+      {s.enabled && missing && (
+        <div className="note warn small">
+          {t(
+            `這一邊還沒有它的金鑰（${missing.join('、')}），agent 用它的工具可能會失敗。桌面版和 VS Code 各自保存金鑰，請按「編輯」再輸入一次。`,
+            `This side does not have its key yet (${missing.join(', ')}), so its tools may fail. The desktop app and VS Code each keep their own keys: press Edit and enter it once more.`,
+          )}
+        </div>
+      )}
       {probe?.error && <div className="note err">{probe.error}</div>}
       {probe?.tools && (
         <div className="note">
@@ -400,7 +414,7 @@ function ServerRow({ s }: { s: McpServerConfig }) {
           <span className="mono small">{probe.tools.map((x) => x.name).join(', ')}</span>
         </div>
       )}
-      {editing && <ServerEditor initial={s} isNew={false} onClose={() => setEditing(false)} />}
+      {editing && <ServerEditor initial={s} missing={missing} isNew={false} onClose={() => setEditing(false)} />}
     </div>
   );
 }
@@ -475,7 +489,7 @@ function BrowserPresets({ servers }: { servers: McpServerConfig[] }) {
 
 function McpServers() {
   const t = useT();
-  const { config } = useCapabilities();
+  const { config, missingKeys } = useCapabilities();
   const [adding, setAdding] = useState(false);
   const [importing, setImporting] = useState(false);
   return (
@@ -506,7 +520,7 @@ function McpServers() {
       <div className="clist">
         {config.mcpServers.length === 0 && <div className="empty-row muted small">{t('尚未設定共用 MCP 伺服器', 'No shared MCP servers yet')}</div>}
         <ShowAll list={config.mcpServers}>
-          {(shown) => shown.map((s) => <ServerRow key={s.id} s={s} />)}
+          {(shown) => shown.map((s) => <ServerRow key={s.id} s={s} missing={missingKeys?.[s.id]} />)}
         </ShowAll>
       </div>
       {adding && <ServerEditor isNew initial={{ id: '', enabled: true, transport: 'stdio', args: [], env: {} }} onClose={() => setAdding(false)} />}

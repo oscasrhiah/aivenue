@@ -252,8 +252,9 @@ export const useUsage = (): ProviderUsage[] => useSyncExternalStore(watchUsage, 
 /** Changes when an account's quota does (not with every token counted): for what depends on it, such as who auto assignment picks. */
 export const useQuotas = () => useSyncExternalStore(watchUsage, quotasNow, quotasNow);
 
-export function useCapabilities(): { config: CapabilitiesConfig; skills: SkillInfo[]; projectSkills?: ProjectSkillInfo[] } {
-  return useSynced('capabilities.get', undefined, 'capabilities', { config: { mcpServers: [], instructions: {}, skills: {} }, skills: [] as SkillInfo[], projectSkills: [] as ProjectSkillInfo[] })[0];
+/** `missingKeys`: by server, the encrypted values given to the other Aivenue (the app, or VS Code) but not to this one. */
+export function useCapabilities(): { config: CapabilitiesConfig; skills: SkillInfo[]; projectSkills?: ProjectSkillInfo[]; missingKeys?: Record<string, string[]> } {
+  return useSynced('capabilities.get', undefined, 'capabilities', { config: { mcpServers: [], instructions: {}, skills: {} }, skills: [] as SkillInfo[], projectSkills: [] as ProjectSkillInfo[], missingKeys: {} as Record<string, string[]> })[0];
 }
 
 export function useExtensions(): ExtensionStatus[] {
