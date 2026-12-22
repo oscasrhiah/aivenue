@@ -125,9 +125,9 @@ export class CapabilityStore {
     return this.file.get(1000);
   }
 
-  /** Whether the other hub changed them since the last call. */
-  follow(): boolean {
-    return !!this.file.news();
+  /** When the other hub changed them since the last call: what they were then. */
+  follow(): CapabilitiesConfig | undefined {
+    return this.file.news();
   }
 
   // ---------- MCP servers ----------

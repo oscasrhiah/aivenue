@@ -291,8 +291,9 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
       const was = settings.follow();
       if (was) settingsChanged(was);
       if (registry.follow()) push({ topic: 'providers', data: registry.list() });
-      if (capabilities.follow()) {
-        extensions.follow();
+      const could = capabilities.follow();
+      if (could) {
+        extensions.follow(could.extensions);
         await capsChanged();
       }
     } catch (e) {
