@@ -21,6 +21,8 @@ export function useRestore(run: WorkflowRun) {
   const busy = useRef(false);
   const [said, setSaid] = useState<string>();
   const [done, setDone] = useState(0);
+  // An isolated copy's changes came into the folder when it was applied, not while its workflow ran.
+  const [zh, en] = run.worktree ? ['套用到你的專案之前', 'before the copy was applied to your project'] : ['這則訊息的工作流開始時', "when this message's workflow started"];
   const doing = async (fn: () => Promise<RestoreResult | undefined>) => {
     if (busy.current) return undefined;
     busy.current = true;
@@ -41,7 +43,7 @@ export function useRestore(run: WorkflowRun) {
       const row = f && { path: f.path, status: f.status, count: f.count };
       const plan = await hub.call<RestorePlan>('changes.plan', { id: run.id, row });
       if (!plan.files) {
-        if (!plan.cannot.length) setSaid(t('這些檔案已經是工作流開始時的樣子了。', 'These files are already as they were when the workflow started.'));
+        if (!plan.cannot.length) setSaid(t(`已經是${zh}的樣子了。`, `Already as it was ${en}.`));
         // (Rows whose files somebody had put back by hand are marked.)
         return plan.cannot.length ? { files: 0, cannot: plan.cannot } : hub.call<RestoreResult>('workflows.restore', { id: run.id, row });
       }
@@ -49,14 +51,14 @@ export function useRestore(run: WorkflowRun) {
       if (many || plan.later.length || plan.unsure || plan.other) {
         const name = f?.path.replace(/\\/g, '/');
         const detail = [
-          many ? t('新增的檔案會移除，改過和刪除的會回來。', 'New files are removed; changed and deleted ones come back.') : '',
-          plan.later.length ? (many ? t(`其中 ${plan.later.length} 個在工作流結束後又改過，也會蓋掉：${some(t, plan.later)}。`, `${plan.later.length} of them changed again since the workflow ended and are overwritten too: ${some(t, plan.later)}.`) : t('這個檔案在工作流結束後又改過，也會蓋掉。', 'The file changed again since the workflow ended; that is overwritten too.')) : '',
+          many ? t('新增的檔案會移除，改過和刪除的會回來。', 'New files are removed; changed and deleted ones come back.') + (run.worktree ? '' : t('工作流進行中你自己改的也算在內。', ' What you changed yourself while the workflow ran is among them.')) : '',
+          plan.later.length ? (many ? t(`其中 ${plan.later.length} 個之後又改過，也會蓋掉：${some(t, plan.later, 10)}。`, `${plan.later.length} of them changed again since and are overwritten too: ${some(t, plan.later, 10)}.`) : t('這個檔案之後又改過，也會蓋掉。', 'The file changed again since; that is overwritten too.')) : '',
           plan.unsure ? t('這個工作流是中斷的，不確定這些檔案之後有沒有再改過。', 'This workflow was cut off, so it is not known whether the files changed again since.') : '',
           plan.other ? t(`同一段時間「${plan.other}」也在這個資料夾工作，它改的內容分不開，會一起還原。`, `"${plan.other}" worked in this folder in the same span; what it changed cannot be told apart and goes back too.`) : '',
           plan.cannot.length ? t(`${plan.cannot.length} 個拿不回原樣，不會動：${some(t, plan.cannot.map((x) => x.path))}。`, `${plan.cannot.length} cannot be brought back exactly and are left alone: ${some(t, plan.cannot.map((x) => x.path))}.`) : '',
           t('現在的內容會先留一份，之後可以「取消還原」。', 'What is there now is kept first: you can undo this.'),
         ].filter(Boolean);
-        const yes = await ask(many ? t(`把 ${plan.files.toLocaleString()} 個檔案還原成這則訊息的工作流開始時的樣子？`, `Bring ${plan.files.toLocaleString()} file(s) back to how they were when this message's workflow started?`) : t(`把「${name}」還原成這則訊息的工作流開始時的樣子？`, `Bring "${name}" back to how it was when this message's workflow started?`), { detail: detail.join('\n'), ok: t('還原', 'Restore'), danger: true });
+        const yes = await ask(many ? t(`把 ${plan.files.toLocaleString()} 個檔案還原成${zh}的樣子？`, `Bring ${plan.files.toLocaleString()} file(s) back to how they were ${en}?`) : t(`把「${name}」還原成${zh}的樣子？`, `Bring "${name}" back to how it was ${en}?`), { detail: detail.join('\n'), ok: t('還原', 'Restore'), danger: true });
         if (!yes) return undefined;
       }
       const r = await hub.call<RestoreResult>('workflows.restore', { id: run.id, row, anyway: plan.later });

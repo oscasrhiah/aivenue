@@ -5017,6 +5017,28 @@ test('隔離副本：處理之前沒有還原（有捨棄）；套用後看得�
   }
 });
 
+test('工作資料夾是專案裡的子資料夾，套用隔離副本後還原：只動工作資料夾裡的檔案，外面的留著套用後的樣子', async () => {
+  const { orch, cwd: root } = setup();
+  const cwd = path.join(root, 'packages', 'app');
+  fs.mkdirSync(cwd, { recursive: true });
+  gitProject(root, { 'top.txt': 't\n', 'packages/app/a.txt': 'a\n' });
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => {
+        fs.writeFileSync(path.join(a.cwd, 'a.txt'), 'A\n');
+        fs.writeFileSync(path.join(a.cwd, '..', '..', 'top.txt'), 'T\n');
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const r = await finished(orch, orch.start(config(cwd, { isolation: 'worktree', plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id);
+  assert.deepEqual((await orch.copyChanges(r.id)).map((f) => f.path), ['packages/app/a.txt', 'top.txt']);
+  await orch.worktreeAction(r.id, 'apply');
+  assert.deepEqual(linesOf(await orch.fileChange(r.id, 'a.txt')), ['-a', '+A']);
+  assert.equal((await orch.restoreFiles(r.id)).files, 1);
+  assert.deepEqual([fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), fs.readFileSync(path.join(root, 'top.txt'), 'utf8')], ['a\n', 'T\n']);
+});
+
 test('隔離副本停止後先套用、再接續：之後看差異和還原都以套用之前的專案為準，套用進來的和接續後改的都算這則訊息', async () => {
   const { orch, cwd } = setup();
   gitProject(cwd, { 'a.txt': 'a\n', 'b.txt': 'b\n' });

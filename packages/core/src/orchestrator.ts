@@ -283,6 +283,11 @@ const foldersMeet = (a: string, b: string) => isInside(a, b) || isInside(b, a);
 
 const now = () => Date.now();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** What a promise gives, or `otherwise` when it has not come within `ms` (reading a file on a network drive can hang for good). */
+const within = <T>(ms: number, p: Promise<T>, otherwise: () => T): Promise<T> => {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([p, new Promise<T>((r) => (timer = setTimeout(() => r(otherwise()), ms)))]).finally(() => clearTimeout(timer));
+};
 
 /**
  * What "always allow" covers: a shell command's program (allowing `npm test` does not allow `curl`),
@@ -1629,7 +1634,7 @@ export class Orchestrator {
     this.runs.delete(id);
     // Stopped just now, it still finishes up and saves itself once more: its records go after that.
     const ending = this.executions.get(id);
-    if (ending) void ending.finally(() => this.d.store.delete(id));
+    if (ending) void ending.finally(() => this.d.store.delete(id)).catch(() => undefined);
     else this.d.store.delete(id);
     // Every window: the list, and a page open on this workflow (it shows it was deleted).
     this.d.push({ topic: 'deleted', data: { id } });
@@ -2547,7 +2552,14 @@ export class Orchestrator {
     const key = folderKey(run.config.cwd);
     const at = now();
     // (It never stops a workflow: without it there is only no comparison.)
-    const { why, left } = await (this.tooBig.has(key) ? Promise.reject(new Error(this.tooBig.get(key))) : recordStart(this.changesDir(run), run.config.cwd, { goesOn: began })).catch((e: Error): { why?: string; left?: number } => ({ why: e.message }));
+    const known = this.tooBig.get(key);
+    const { why, left }: { why?: string; left?: number } = known
+      ? { why: known }
+      : await within(
+          START_MS + 2000,
+          recordStart(this.changesDir(run), run.config.cwd, { goesOn: began }).catch((e: Error) => ({ why: e.message })),
+          () => ({ why: L('開始前來不及讀完這個資料夾，沒有留下開始時的內容，所以沒有比較。', 'The folder could not be read in time before the start: its content was not kept, so there is no comparison.') }),
+        );
     if (why && now() - at >= START_MS) this.tooBig.set(key, why);
     run.changes = why ? { why } : {};
     if (left) this.log(run, L(`有 ${left.toLocaleString()} 個檔案太大、太多或讀不到，沒有留下開始時的內容：之後看不到它們改了哪幾行`, `${left.toLocaleString()} file(s) were too big, too many or not readable: their content at the start was not kept, so their changed lines cannot be shown`));
@@ -2558,7 +2570,12 @@ export class Orchestrator {
   private async recordEnd(run: WorkflowRun, now?: Snapshot): Promise<void> {
     const base = this.baselines.get(run.id);
     if (!base || !now || !run.changes || run.changes.why) return;
-    const why = await recordEnd(this.changesDir(run), run.config.cwd, base, now, run.outputs ?? [], { goesOn: run.status === 'cancelled' }).catch((e) => L(`沒有留下改動的內容，所以沒有比較：${(e as Error).message}`, `What changed could not be kept, so there is no comparison: ${(e as Error).message}`));
+    const failed = (e: string) => L(`沒有留下改動的內容，所以沒有比較：${e}`, `What changed could not be kept, so there is no comparison: ${e}`);
+    const why = await within(
+      120_000,
+      recordEnd(this.changesDir(run), run.config.cwd, base, now, run.outputs ?? [], { goesOn: run.status === 'cancelled' }).catch((e: Error) => failed(e.message)),
+      () => failed(L('讀取太久', 'reading took too long')),
+    );
     run.changes = why ? { why } : {};
   }
 
@@ -2567,14 +2584,13 @@ export class Orchestrator {
    * new one changes is not theirs, and it finds the files as they leave them.
    */
   private othersFinish(run: WorkflowRun): Promise<unknown> | undefined {
-    const key = folderKey(run.config.cwd);
-    const ends = [...this.executions].filter(([id]) => {
+    const ends: Promise<unknown>[] = [];
+    for (const [id, done] of this.executions) {
       const r = id === run.id ? undefined : this.runs.get(id);
-      return r && !LIVE.has(r.status) && folderKey(r.config.cwd) === key;
-    }).map(([, done]): Promise<unknown> => done);
-    const back = this.restoring.get(key);
-    if (back) ends.push(back);
-    return ends.length ? Promise.race([Promise.all(ends), new Promise((r) => void setTimeout(r, 15000).unref?.())]) : undefined;
+      if (r && !LIVE.has(r.status) && foldersMeet(r.config.cwd, run.config.cwd)) ends.push(done);
+    }
+    for (const [cwd, done] of this.restoring) if (foldersMeet(cwd, run.config.cwd)) ends.push(done);
+    return ends.length ? within<unknown>(15000, Promise.all(ends), () => undefined) : undefined;
   }
 
   /** True when the path is a file some run produced (so the UI may preview / open it), or one in its folder that an agent still at work changed. */
@@ -2686,7 +2702,7 @@ export class Orchestrator {
     if (run.worktree && run.worktree.state !== 'applied') throw new Error(L('這次的變更不在你的專案裡，沒有東西要還原', 'These changes are not in your project: there is nothing to bring back'));
     const other = [...this.runs.values()].find(works);
     if (other) throw new Error(L(`「${other.config.title}」正在這個資料夾工作，請等它結束再還原`, `"${other.config.title}" is working in this folder: wait until it has ended`));
-    if (this.restoring.has(folderKey(cwd))) throw new Error(L('正在還原檔案，請等它完成', 'Files are being brought back: wait until that is done'));
+    if ([...this.restoring.keys()].some((d) => foldersMeet(d, cwd))) throw new Error(L('正在還原檔案，請等它完成', 'Files are being brought back: wait until that is done'));
     return run;
   }
 
@@ -2739,7 +2755,8 @@ export class Orchestrator {
         },
       });
       if (r.undo !== undefined) run.changes = r.undo ? { undo: r.undo } : {};
-      if (r.files) this.log(run, L(`你把 ${r.files.toLocaleString()} 個檔案還原成這則訊息的工作流開始時的樣子`, `You brought ${r.files.toLocaleString()} file(s) back to how they were when this message's workflow started`), 'info', true);
+      const [zh, en] = run.worktree ? ['套用到你的專案之前', 'before the copy was applied to your project'] : ['這則訊息的工作流開始時', "when this message's workflow started"];
+      if (r.files) this.log(run, L(`你把 ${r.files.toLocaleString()} 個檔案還原成${zh}的樣子`, `You brought ${r.files.toLocaleString()} file(s) back to how they were ${en}`), 'info', true);
       return r;
     });
   }
@@ -2798,10 +2815,10 @@ export class Orchestrator {
     const cwd = run.worktree!.origCwd;
     let after: ((rows: OutputFile[]) => Promise<void>) | undefined;
     try {
-      // As the paths of the working folder (it may be one below the repository's own).
-      const inside = (p: string) => path.relative(cwd, path.join(wt.repo, p)).replace(/\\/g, '/');
-      const files = (await copyChanges(wt, dir)).flatMap((f) => (f.from ? [f.from, f.path] : [f.path])).map(inside);
-      after = await aroundApply(dir, cwd, [...new Set(files)].filter((p) => !p.startsWith('../')));
+      // Their paths in the working folder (it may be one below the repository's own; those outside it are not its files).
+      const below = path.relative(wt.path, wt.cwd).split(path.sep).filter(Boolean).map((d) => `${d}/`).join('');
+      const files = (await copyChanges(wt, dir)).flatMap((f) => (f.from ? [f.from, f.path] : [f.path])).filter((p) => p.startsWith(below));
+      after = await aroundApply(dir, cwd, [...new Set(files)].map((p) => p.slice(below.length)));
     } catch {
       // Not kept: it is applied all the same, only without 還原.
     }
@@ -2883,7 +2900,7 @@ export class Orchestrator {
       }
       await this.graphifyStart(run);
       await this.memoryStart(run, !from);
-      await recorded;
+      if (recorded && !this.aborted(run)) await Promise.race([recorded, new Promise((r) => this.aborts.get(run.id)?.signal.addEventListener('abort', r, { once: true }))]);
       this.startWatchdog(run);
       await this.cycle(run, from);
       run.status = 'completed';

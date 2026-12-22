@@ -231,7 +231,7 @@ export function Outputs({ run, onImage }: { run: WorkflowRun; onImage: (src: str
             {run.changes?.why && <div>{run.changes.why}</div>}
           </div>
           {shown.map((f) => (
-            <Row key={f.path} f={f} onImage={onImage} onDiff={compared && !f.count && !isImage(f.path) ? () => setFile(f) : undefined} onRestore={back && f.restore === 'can' ? () => void r.takeBack(f) : undefined} />
+            <Row key={`${f.status} ${f.path}`} f={f} onImage={onImage} onDiff={compared && !f.count && !isImage(f.path) ? () => setFile(f) : undefined} onRestore={back && f.restore === 'can' ? () => void r.takeBack(f) : undefined} />
           ))}
           {list.length > shown.length && (
             <button className="link" onClick={() => setAll(true)}>
