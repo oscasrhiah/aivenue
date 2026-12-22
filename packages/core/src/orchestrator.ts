@@ -1689,6 +1689,7 @@ export class Orchestrator {
     if (again.length && run.status === 'paused') this.log(run, L(`你按了「立即重新派發」：${zh} 會用新設定重來，按「繼續」後開始`, `Re-dispatch now: ${en} will start again with the new settings once you press Continue`), 'info', true);
     else if (again.length) this.log(run, L(`你按了「立即重新派發」：${zh} 停下，用新設定重來`, `Re-dispatch now: ${en} stopped, to start again with the new settings`), 'info', true);
     else if (!old.length) this.log(run, L('你按了「立即重新派發」：沒有 agent 需要重來，之後開始的都用現在的設定', 'Re-dispatch now: no agent had to start again; those that start from now on use the settings as they are'), 'info', true);
+    this.touch(run);
     return run;
   }
 
@@ -6352,12 +6353,12 @@ export class Orchestrator {
   }
 
   /** The line in a conversation that cannot be saved: one for each, which then says that it is saved again. */
-  private unsavedLines = new Map<string, WorkflowRun['log'][number]>();
+  private unsavedLines = new WeakMap<WorkflowRun, WorkflowRun['log'][number]>();
   private noteUnsaved(run: WorkflowRun, error?: Error) {
-    let line = this.unsavedLines.get(run.id);
+    let line = this.unsavedLines.get(run);
     if (!line) {
       if (!error) return;
-      this.unsavedLines.set(run.id, (line = { ts: now(), text: '', level: 'warn', chat: true }));
+      this.unsavedLines.set(run, (line = { ts: now(), text: '', level: 'warn', chat: true }));
       run.log.push(line);
     }
     line.level = error ? 'warn' : 'info';
