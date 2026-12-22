@@ -216,6 +216,12 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
   const githubMcpOn = () => capabilities.get().mcpServers.some((s) => s.id === GITHUB_MCP_ID && s.enabled);
   // The VS Code extension's chats are its own; the app (and its browser preview) keeps its own.
   const store = new RunStore(dataDir, side);
+  try {
+    // Read once at the start, like the other files: the settings page then names a damaged one from the beginning.
+    store.loadPresets();
+  } catch {
+    // cannot be read right now: read when it is asked for
+  }
   const attachments = new AttachmentStore(dataDir, side);
   // Built-in extensions (Ponytail, Agent Skills, Graphify, OmniRoute): off until the user turns them on.
   const extensions = new ExtensionService({ dataDir, bundledDir: opts.bundledDir ?? path.join(path.dirname(opts.bridgePath), 'bundled'), capabilities, registry, secrets, onChange: (data) => push({ topic: 'extensions', data }), onPackChange: (data) => push({ topic: 'packSkills', data }), openExternal: (url) => opts.hooks.openExternal?.(url) });
@@ -267,11 +273,23 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
   // Settings → General: how long kept CLIs stay idle after their workflow ended.
   orchestrator.setCliIdleMinutes(settings.get().cliIdleMinutes ?? 5);
   // Workflows an update or a restart cut off go on by themselves (Settings → General can turn it off).
-  if (settings.get().autoResume !== false) setTimeout(() => orchestrator.autoResume(), 3000);
+  const resumeTimer = settings.get().autoResume === false ? undefined : setTimeout(() => orchestrator.autoResume(), 3000);
   void registry.checkAll();
+  /** The settings changed, on this side or the other: the page, and what else goes by them. */
+  const settingsChanged = (before: AppSettings) => {
+    const v = settings.get();
+    setLocale(v.locale);
+    if (v.cliIdleMinutes !== before.cliIdleMinutes) orchestrator.setCliIdleMinutes(v.cliIdleMinutes ?? 5);
+    push({ topic: 'settings', data: v });
+    if (v.locale !== before.locale) void registry.checkAll();
+    if (v.checkUpdates !== before.checkUpdates) void updates.look();
+    return v;
+  };
   // The app and VS Code run side by side on these files: what the other one changed shows here within seconds.
   const followTimer = setInterval(async () => {
     try {
+      const was = settings.follow();
+      if (was) settingsChanged(was);
       if (registry.follow()) push({ topic: 'providers', data: registry.list() });
       if (capabilities.follow()) {
         extensions.follow();
@@ -320,13 +338,9 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     },
     'settings.get': () => settings.get(),
     'settings.set': (p: { patch: Partial<AppSettings> }) => {
-      const v = settings.set(p.patch);
-      setLocale(v.locale);
-      if (p.patch.cliIdleMinutes !== undefined) orchestrator.setCliIdleMinutes(v.cliIdleMinutes ?? 5);
-      push({ topic: 'settings', data: v });
-      if (p.patch.locale) void registry.checkAll();
-      if (p.patch.checkUpdates !== undefined) void updates.look();
-      return v;
+      const was = settings.get();
+      settings.set(p.patch);
+      return settingsChanged(was);
     },
     'update.get': () => updates.newer(),
     'usage.get': (p?: { refresh?: boolean; last?: boolean }) => usage.summary(registry.specs(), { refresh: p?.refresh, last: p?.last }),
@@ -758,7 +772,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
             if (op) store.endOp(op, { error: (e as Error).message });
             throw e;
           } finally {
-            if (change) store.flush();
+            if (change) store.flush(op);
           }
         };
         // A kept answer that stands for a workflow is answered with that workflow as it is now.
@@ -796,6 +810,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     closeQuestion: () => closeQuestion(orchestrator.runs.values(), settings.get().autoResume !== false),
     close: () =>
       new Promise((resolve) => {
+        clearTimeout(resumeTimer);
         // Stop agent processes so no CLI keeps running after the app exits; the workflows stay resumable.
         try {
           orchestrator.suspendAll();
@@ -814,8 +829,9 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
         // Every connection ends with the hub, VS Code windows' control channels too: else the server waits on them.
         for (const c of wss.clients) c.terminate();
         wss.close();
-        // The agents' CLIs (and what they started) are really gone before another Aivenue may take over, or this one exits.
-        server.close(() => void orchestrator.stopsDone().then(() => lease?.release()).then(() => resolve()));
+        // The agents' CLIs (and what they started) are really gone, and their last words written, before another Aivenue may
+        // take over, or this one exits.
+        server.close(() => void orchestrator.stopsDone().then(() => store.eventsWritten()).then(() => lease?.release()).then(() => resolve()));
         server.closeAllConnections();
       }),
   };

@@ -746,6 +746,8 @@ test('App 與 VS Code 分流：App 的 hub 列不出、也讀不到 VS Code 對�
 test('App 與 VS Code 同時開著：在 App 改的能力，幾秒內出現在 VS Code 的畫面，不用重新啟動；讀不出來的設定檔列在 host.info，兩邊都看得到', async () => {
   const dir = tmp('follow');
   fs.writeFileSync(path.join(dir, 'capabilities.json'), '{"mcpServers":[{"id":"lost');
+  // Nothing has asked for the presets yet when the settings page is the first one opened.
+  fs.writeFileSync(path.join(dir, 'presets.json'), '[{"id":"p1","name":"mi');
   const { hub, ep } = await sharedHub(dir);
   const app = await startHub({ uiDir, bridgePath: 'x', dataDir: dir, hooks: { host: 'desktop' } });
   try {
@@ -753,8 +755,9 @@ test('App 與 VS Code 同時開著：在 App 改的能力，幾秒內出現在 V
     const va = new View(ep, a.id);
     const vapp = new View({ port: app.port, token: app.token }, 'app');
     const [mine, theirs] = [await va.call('host.info'), await vapp.call('host.info')];
-    assert.equal(mine.brokenFiles.length, 1, 'kept once, though both hubs met it');
+    assert.equal(mine.brokenFiles.length, 2, 'each kept once, though both hubs met it');
     assert.match(mine.brokenFiles[0], /^capabilities\.json\.broken-\d{8}-\d{6}-\d{3}$/);
+    assert.match(mine.brokenFiles[1], /^presets\.json\.broken-/);
     assert.deepEqual(theirs.brokenFiles, mine.brokenFiles);
     // VS Code's page has its list; then the app gets another server and an extension's setting.
     assert.deepEqual((await va.call('capabilities.get')).config.mcpServers, []);
@@ -777,6 +780,43 @@ test('App 與 VS Code 同時開著：在 App 改的能力，幾秒內出現在 V
   }
 });
 
+test('App 與 VS Code 同時開著：在一邊改的外觀、語言和常駐 CLI 的閒置時間，幾秒內也在另一邊生效，不用重新啟動；自己改的只通知一次', async () => {
+  const dir = tmp('follow-settings');
+  const { hub, ep } = await sharedHub(dir);
+  const app = await startHub({ uiDir, bridgePath: 'x', dataDir: dir, hooks: { host: 'desktop' } });
+  // What each hub does besides telling its page.
+  const did = { vscode: [], app: [] };
+  for (const [name, { orchestrator: o }] of [['vscode', hub], ['app', app]]) {
+    const idle = o.setCliIdleMinutes.bind(o);
+    o.setCliIdleMinutes = (m) => (did[name].push(`idle ${m}`), idle(m));
+    o.d.registry.checkAll = async () => void did[name].push('check');
+  }
+  try {
+    const a = await windowOf(ep, 'win-a', path.join(dir, 'projA'));
+    const va = new View(ep, a.id);
+    const vapp = new View({ port: app.port, token: app.token }, 'app');
+    assert.equal((await va.call('settings.get')).theme, 'system');
+    await vapp.call('settings.set', { patch: { theme: 'dark', accent: '#123456' } });
+    await until(() => va.last('settings')?.theme === 'dark', "VS Code's page to take the app's theme", 8000);
+    assert.equal(va.last('settings').accent, '#123456');
+    assert.deepEqual(did, { vscode: [], app: [] }, 'nothing else goes by a color');
+    // The other way round: how long kept CLIs stay, and the language (the providers' texts come from the hub).
+    await va.call('settings.set', { patch: { cliIdleMinutes: 30, locale: 'en' } });
+    await until(() => vapp.last('settings')?.locale === 'en', "the app's page to take the language", 8000);
+    assert.equal(vapp.last('settings').cliIdleMinutes, 30);
+    assert.deepEqual(did, { vscode: ['idle 30', 'check'], app: ['idle 30', 'check'] });
+    // One's own change is told once, not again as the other's.
+    va.pushes.length = 0;
+    await va.call('settings.set', { patch: { locale: 'zh-TW' } });
+    await sleep(3500);
+    assert.equal(va.pushes.filter((p) => p.topic === 'settings').length, 1);
+    assert.deepEqual(did, { vscode: ['idle 30', 'check', 'check'], app: ['idle 30', 'check', 'check'] });
+  } finally {
+    await app.close();
+    await hub.close();
+  }
+});
+
 test('hub 關閉時，還沒存的用量一起寫進去（平常每秒存一次，VS Code 的背景服務關閉後立刻結束）', async () => {
   const dir = tmp('usage-close');
   const { hub, ep } = await sharedHub(dir);
@@ -788,6 +828,55 @@ test('hub 關閉時，還沒存的用量一起寫進去（平常每秒存一次�
   await hub.close();
   const { days } = JSON.parse(fs.readFileSync(path.join(dir, 'usage.json'), 'utf8'));
   assert.deepEqual(Object.values(days.fake ?? {}).map((d) => d.runs), [1], id);
+});
+
+test('hub 關閉時，等 agent 紀錄還在寫的那幾行寫完（VS Code 的背景服務關閉後立刻結束）；同一筆的新舊狀態照順序寫；硬碟卡住時最多等兩秒，這段時間裡也不會又自動接續上次中斷的工作', async () => {
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { appendFile } = nfs;
+  const dir = tmp('events-close');
+  const events = (id) => path.join(dir, 'runs', id, 'events');
+  let [turns, opened] = [0, 0];
+  const work = async (window, slow) => {
+    opened = Date.now();
+    const { hub, ep } = await sharedHub(dir);
+    const a = await windowOf(ep, window, path.join(dir, 'projA'));
+    const va = new View(ep, a.id);
+    let say;
+    const speaks = new Promise((r) => (say = r));
+    globalThis.__fakeAgent = async (opts) => {
+      turns++;
+      say(opts.onEvent);
+      await new Promise((r) => opts.signal.addEventListener('abort', r));
+      // Its last words, while it is being stopped.
+      opts.onEvent({ seq: 3, ts: 3, kind: 'message', text: 'stopping here' }, false);
+      return { lastSeq: 3, exitCode: 1, resumed: false, finalText: '', error: 'Cancelled' };
+    };
+    const id = await va.call('workflows.start', { config: cfg(a.cwd) });
+    const emit = await speaks;
+    // A slow disk: the first line takes longest, so lines written side by side would come out in another order.
+    nfs.appendFile = slow;
+    const tool = { id: 't', name: 'shell', category: 'command', title: 'npm test' };
+    emit({ seq: 1, ts: 1, kind: 'tool', tool: { ...tool, status: 'running' } }, false);
+    emit({ seq: 1, ts: 1, kind: 'tool', tool: { ...tool, status: 'ok', output: '12 passing' } }, true);
+    emit({ seq: 2, ts: 2, kind: 'message', text: 'all green' }, false);
+    const t0 = Date.now();
+    await hub.close();
+    return { id, took: Date.now() - t0 };
+  };
+  try {
+    const left = [400, 100, 100, 100];
+    const { id } = await work('win-a', (file, text, done) => setTimeout(() => appendFile(file, text, done), left.shift() ?? 0));
+    // Read as the next process finds it, right after the hub closed.
+    const lines = fs.readdirSync(events(id)).flatMap((f) => fs.readFileSync(path.join(events(id), f), 'utf8').trim().split('\n').map((l) => JSON.parse(l)));
+    assert.deepEqual(lines.map((e) => [e.seq, e.tool?.status ?? e.text]), [[1, 'running'], [1, 'ok'], [2, 'all green'], [3, 'stopping here']]);
+    const stuck = await work('win-b', () => undefined);
+    assert.ok(stuck.took >= 1500 && stuck.took < 4000, `${stuck.took} ms`);
+    // The first hub's workflow was to go on by itself three seconds after the second one started, which is closed by then.
+    await sleep(Math.max(0, opened + 4500 - Date.now()));
+    assert.equal(turns, 2);
+  } finally {
+    nfs.appendFile = appendFile;
+  }
 });
 
 // ---------- the connection an agent's tool call waits on (/bridge/call, packages/bridge) ----------
@@ -878,6 +967,45 @@ test('CLI 取消等核准的呼叫（自己的時限到了），或它的 bridge
     assert.deepEqual(run.deniedActions.map((d) => [d.kind, d.missed]), [['comment', 'unanswered']]);
   } finally {
     await hub.close();
+  }
+});
+
+test('經由 bridge 使用的共用 MCP 工具：一次最多跑 10 分鐘，不是 SDK 預設的 60 秒；CLI 取消這次呼叫時，那個 MCP 伺服器也會收到', { timeout: 60_000 }, async () => {
+  const dir = tmp('proxy');
+  // A shared MCP server (stdio): "slow" answers after a second, "stuck" never does. It notes what it is asked and told.
+  const notes = path.join(dir, 'notes.txt');
+  const serverFile = path.join(dir, 'server.cjs');
+  fs.writeFileSync(serverFile, `const fs = require('fs');
+const say = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n');
+const note = (s) => fs.appendFileSync(${JSON.stringify(notes)}, s + '\\n');
+require('readline').createInterface({ input: process.stdin }).on('line', (l) => {
+  const { id, method, params } = JSON.parse(l);
+  if (method === 'initialize') say({ id, result: { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 's', version: '1' } } });
+  if (method === 'tools/list') say({ id, result: { tools: ['slow', 'stuck'].map((name) => ({ name, inputSchema: { type: 'object' } })) } });
+  if (method === 'tools/call') note('asked ' + params.name + ' ' + id);
+  if (method === 'tools/call' && params.name === 'slow') setTimeout(() => say({ id, result: { content: [{ type: 'text', text: 'done after a while' }] } }), 1000);
+  if (method === 'notifications/cancelled') note('cancelled ' + params.requestId);
+});`);
+  // In the bridge a minute passes in 0.3 seconds, so ten take 3: a limit of 60 seconds would end "slow" first.
+  const quick = path.join(dir, 'quick.cjs');
+  fs.writeFileSync(quick, "const real = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...a) => real(f, ms >= 60000 ? ms / 200 : ms, ...a);");
+  const { createServer } = await import('node:http');
+  const server = { name: 'shared', transport: 'stdio', command: process.execPath, args: [serverFile], env: {}, secretEnv: [], headers: {}, secretHeaders: [] };
+  const hub = createServer((req, res) => res.end(JSON.stringify(req.url === '/bridge/servers' ? { servers: [server] } : { tools: [] })));
+  await new Promise((r) => hub.listen(0, '127.0.0.1', r));
+  const cli = await bridgeOf(dir, { AIVENUE_URL: `http://127.0.0.1:${hub.address().port}`, AIVENUE_SESSION: 's', AIVENUE_PROXY: '1', NODE_OPTIONS: `--require ${JSON.stringify(quick.replace(/\\/g, '/'))}` });
+  try {
+    assert.deepEqual((await cli.listTools()).tools.map((x) => x.name), ['shared__slow', 'shared__stuck']);
+    const slow = await cli.callTool({ name: 'shared__slow', arguments: {} }).then((r) => r.content[0].text, (e) => `failed: ${e.message}`);
+    assert.equal(slow, 'done after a while');
+    // As the MCP SDK does it when a CLI's own limit passes, or its user stops the turn.
+    await assert.rejects(cli.callTool({ name: 'shared__stuck', arguments: {} }, undefined, { timeout: 400 }), /timed out/i);
+    const said = await until(() => /cancelled \d+/.test(fs.readFileSync(notes, 'utf8')) && fs.readFileSync(notes, 'utf8'), 'the shared server to be told', 2000);
+    assert.equal(/cancelled (\d+)/.exec(said)[1], /asked stuck (\d+)/.exec(said)[1]);
+  } finally {
+    await cli.close();
+    hub.closeAllConnections();
+    hub.close();
   }
 });
 
@@ -1024,6 +1152,43 @@ test(
     }
   },
 );
+
+test('另一段對話存不進硬碟時，這一段的操作照樣成功；存不進去的那一段，你的操作會收到原因，hub 照常執行', async () => {
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { renameSync } = nfs;
+  const dir = tmp('unsaved');
+  const { hub, ep } = await sharedHub(dir);
+  const a = await windowOf(ep, 'win-a', path.join(dir, 'projA'));
+  const va = new View(ep, a.id);
+  const fake = agents(hub, { hold: true });
+  try {
+    const [bad, good] = [await va.call('workflows.start', { config: cfg(a.cwd) }), await va.call('workflows.start', { config: cfg(a.cwd) })];
+    await until(() => fake.turns.length === 2, 'both agents to work');
+    const title = (id) => JSON.parse(fs.readFileSync(path.join(dir, 'runs', id, 'run.json'), 'utf8')).config.title;
+    nfs.renameSync = (from, to) => {
+      if (String(to).includes(bad)) throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' });
+      return renameSync(from, to);
+    };
+    // The one that cannot be saved has a change waiting when something is done to the other.
+    hub.orchestrator.d.store.save(hub.orchestrator.runs.get(bad));
+    assert.equal((await va.call('workflows.rename', { id: good, title: 'renamed' })).title, 'renamed');
+    assert.equal(title(good), 'renamed');
+    // A run that was fine until this very operation.
+    hub.orchestrator.d.store.unsaved.clear();
+    clearTimeout(hub.orchestrator.d.store.saveTimers.get(bad));
+    hub.orchestrator.d.store.saveTimers.delete(bad);
+    await assert.rejects(va.call('workflows.rename', { id: bad, title: 'not saved' }), /EPERM/);
+    assert.equal((await va.call('workflows.get', { id: bad })).config.title, 'not saved');
+    nfs.renameSync = renameSync;
+    fake.release();
+    await until(() => ['completed', 'completed'].join() === [bad, good].map((id) => hub.orchestrator.runs.get(id).status).join(), 'both to end');
+    await hub.close();
+    assert.equal(title(bad), 'not saved', 'saved with what came meanwhile');
+  } finally {
+    nfs.renameSync = renameSync;
+    await hub.close();
+  }
+});
 
 test('回覆成功的那一刻，改變已經在磁碟上（不等 400 ms 後的存檔）：執行中追加的訊息、改名', async () => {
   const dir = tmp('answered-on-disk');

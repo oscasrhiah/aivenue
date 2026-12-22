@@ -3,8 +3,8 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { CheckShell, ConditionWait, GpuDetail } from './types';
-import { childEnv, decodeShellOutput } from './proc';
-import { endProcesses } from './endProcesses';
+import { childEnv, decodeShellOutput, killTree } from './proc';
+import { endProcesses, endTree } from './endProcesses';
 
 /** A GPU as nvidia-smi reports it. */
 export interface GpuInfo {
@@ -172,9 +172,11 @@ export class ResourceManager {
 
   /**
    * Run the condition once (60 s at most), in the wait's shell. `broken`: the check itself could not run (a syntax
-   * error, an unknown command), so waiting longer would never help.
+   * error, an unknown command), so waiting longer would never help. Undefined: nobody waits for the answer any more
+   * (`gone`). Cut short, by that or by the limit, it ends with everything it started.
    */
-  check(w: ConditionWait, cwd: string): Promise<{ ok: boolean; output: string; broken?: boolean }> {
+  check(w: ConditionWait, cwd: string, gone?: AbortSignal, limitMs = 60_000): Promise<{ ok: boolean; output: string; broken?: boolean } | undefined> {
+    if (gone?.aborted) return Promise.resolve(undefined);
     return new Promise((resolve) => {
       const shell = w.shell ?? checkShell(w.check);
       const bash = shell === 'bash' && process.platform === 'win32' ? findGitBash() : undefined;
@@ -190,20 +192,27 @@ export class ResourceManager {
       // that code page instead of turning into replacement characters (decodeShellOutput).
       const stdout: Buffer[] = [];
       const stderr: Buffer[] = [];
-      const timer = setTimeout(() => child.kill(), 60000);
+      const end = (r?: { ok: boolean; output: string; broken?: boolean }) => {
+        clearTimeout(timer);
+        gone?.removeEventListener('abort', giveUp);
+        resolve(r);
+      };
+      const giveUp = () => (killTree(child), end());
+      gone?.addEventListener('abort', giveUp);
+      const timer = setTimeout(() => (killTree(child), done(null)), limitMs);
       child.stdout?.on('data', (d: Buffer) => stdout.push(d));
       child.stderr?.on('data', (d: Buffer) => stderr.push(d));
-      child.on('error', (e) => (clearTimeout(timer), resolve({ ok: false, output: e.message, broken: true })));
-      child.on('close', (code) => {
-        clearTimeout(timer);
+      child.on('error', (e) => end({ ok: false, output: e.message, broken: true }));
+      const done = (code: number | null) => {
         // Errors first, the output last: a PowerShell "False" at the very end still reads as a failed test.
         const out = [stderr, stdout].map((b) => (b.length ? decodeShellOutput(Buffer.concat(b)) : '')).filter((s) => s.trim()).join('\n');
         const output = out.trim().slice(-2000);
         // PowerShell prints False (and still exits 0) for a test that does not hold, e.g. Test-Path.
         const falsy = shell === 'powershell' && /(^|\n)\s*False\s*$/.test(output);
         const ok = code === 0 && !falsy && (!w.contains || output.includes(w.contains));
-        resolve({ ok, output, broken: !ok && CHECK_BROKEN.test(output) });
-      });
+        end({ ok, output, broken: !ok && CHECK_BROKEN.test(output) });
+      };
+      child.on('close', done);
     });
   }
 }
@@ -260,13 +269,22 @@ export function pidAlive(pid: number): boolean {
 }
 
 /**
- * Stop a background process an agent registered, with what it started, but (on Linux and macOS) not the others that are
- * `registered`. True when it is gone. PID 1 and Aivenue's own are never stopped, whatever was registered.
+ * Stop a background process an agent registered, with what it started, but not the others that are `registered`. True when
+ * it is gone. PID 1 and Aivenue's own are never stopped, whatever was registered.
  */
-export async function killPid(pid: number, registered?: () => number[]): Promise<boolean> {
+export async function killPid(pid: number, registered: () => number[] = () => []): Promise<boolean> {
   if (pid <= 1 || pid === process.pid) return false;
   if (!isWin) return endProcesses(pid, registered);
-  await new Promise((done) => spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', done).on('close', done));
+  if (registered().some((p) => p !== pid)) {
+    // (Without the process list only the program itself: what else its tree holds is not known.)
+    if (!(await endTree(pid, registered))) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // gone, or another user's
+      }
+    }
+  } else await new Promise((done) => spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', done).on('close', done));
   for (let i = 0; i < 20 && pidAlive(pid); i++) await new Promise((r) => setTimeout(r, 100));
   return !pidAlive(pid);
 }

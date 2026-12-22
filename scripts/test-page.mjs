@@ -56,7 +56,15 @@ function standInHub(data) {
       data.providers = data.providers.map((p) => (p.spec.id === id ? { ...p, sharedOnly: on || undefined } : p));
       window.push('providers', data.providers);
     },
-    'presets.list': () => [],
+    'presets.list': () => data.presets ?? [],
+    'presets.save': ({ preset }) => {
+      if (window.refuse) throw new Error(window.refuse);
+      return (data.presets = [...(data.presets ?? []), preset]);
+    },
+    'presets.delete': ({ id }) => {
+      if (window.refuse) throw new Error(window.refuse);
+      return (data.presets = data.presets.filter((x) => x.id !== id));
+    },
     'workflows.list': lists,
     'workflows.get': ({ id }) => data.runs.find((r) => r.id === id),
     'workflows.cost': ({ id }) => data.costs[id],
@@ -1071,6 +1079,31 @@ test('角色用的帳號已經移除時，工作流設定照實寫出來，不�
   assert.deepEqual(await p.until(chosen), ['codex~work', 'codex~work · 已移除', 3]);
   await p.at("(() => { const s = document.querySelector('.wf-modal .role-pick select'); s.value = 'claude'; s.dispatchEvent(new Event('change', { bubbles: true })); })()");
   assert.deepEqual(await p.until(`(${chosen})[2] === 2 && ${chosen}`), ['claude', 'Claude Code', 2]);
+});
+
+test('存成或刪除常用組合時檔案讀不到：視窗裡寫出原因，打好的名稱和原本的組合都還在；再按一次成功，那行字就不見', onPage, async () => {
+  const p = await open({ runs: [], providers: PROVIDERS });
+  await p.click('.composer .wf-folder');
+  await p.click('.wf-modal input[aria-label="組合名稱"]');
+  await p.type('Claude 寫');
+  const said = "document.querySelector('.wf-modal [role=alert]')?.textContent";
+  const names = "[...document.querySelectorAll('.wf-modal .preset .chip-btn')].map((b) => b.textContent.trim()).join()";
+  const typed = "document.querySelector('.wf-modal input[aria-label=\"組合名稱\"]').value";
+  const press = (label) => p.at(`[...document.querySelectorAll('.wf-modal button')].find((b) => (b.getAttribute('aria-label') ?? b.textContent).trim() === '${label}').click()`);
+  await p.at("window.refuse = '現在讀不到 presets.json'");
+  await press('存成組合');
+  assert.equal(await p.until(said), '現在讀不到 presets.json');
+  assert.deepEqual([await p.at(typed), await p.at(names)], ['Claude 寫', '']);
+  await p.at("window.refuse = ''");
+  await press('存成組合');
+  await p.until(`${names} === 'Claude 寫' && !(${said}) && ${typed} === ''`);
+  await p.at("window.refuse = '還是讀不到'");
+  await press('刪除組合「Claude 寫」');
+  assert.equal(await p.until(said), '還是讀不到');
+  assert.equal(await p.at(names), 'Claude 寫');
+  await p.at("window.refuse = ''");
+  await press('刪除組合「Claude 寫」');
+  await p.until(`${names} === '' && !(${said})`);
 });
 
 // No page shows this view at the moment, so it is drawn without a browser.

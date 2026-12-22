@@ -113,7 +113,7 @@ import type { Worktree } from './worktree';
 import type { GraphifyService } from './graphify';
 import { CODEGRAPH_TOOLS, type CodeGraphService, type CodeGraphStatus, type CodeGraphTool } from './codegraph';
 
-const unended = (run: WorkflowRun) => (run.processes ?? []).filter((p) => !p.endedAt).map((p) => p.pid);
+const unended = (run: WorkflowRun) => (run.processes ?? []).filter(stillRuns).map((p) => p.pid);
 
 export interface OrchestratorDeps {
   registry: ProviderRegistry;
@@ -373,16 +373,17 @@ interface WaitingCall {
 
 /**
  * Extra folders as given by the user: absolute, existing folders, not the working folder itself,
- * without duplicates (max 20). Throws with a clear message for one that can't be used.
+ * without duplicates (max 20). Throws with a clear message for one that can't be used. `had`: those in use already, which
+ * may be gone by now (the agents then do without).
  */
-function checkExtraDirs(dirs: string[] | undefined, cwd: string): string[] {
+function checkExtraDirs(dirs: string[] | undefined, cwd: string, had: string[] = []): string[] {
   const out: string[] = [];
   const same = (a: string, b: string) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
   for (const raw of dirs ?? []) {
     const d = path.resolve(String(raw ?? '').trim());
     if (!String(raw ?? '').trim()) continue;
     if (!path.isAbsolute(String(raw).trim())) throw new Error(L(`額外資料夾要用完整路徑：${raw}`, `Extra folders need a full path: ${raw}`));
-    if (!fs.existsSync(d) || !fs.statSync(d).isDirectory()) throw new Error(L(`找不到額外資料夾：${d}`, `Extra folder not found: ${d}`));
+    if (!had.includes(d) && (!fs.existsSync(d) || !fs.statSync(d).isDirectory())) throw new Error(L(`找不到額外資料夾：${d}`, `Extra folder not found: ${d}`));
     if (same(d, path.resolve(cwd)) || out.some((x) => same(x, d))) continue;
     out.push(d);
   }
@@ -546,6 +547,7 @@ export class Orchestrator {
 
   constructor(private d: OrchestratorDeps) {
     this.tmpDir = openTmp(d.dataDir, d.store.host);
+    d.store.onUnsaved = (run, error) => this.noteUnsaved(run, error);
     for (const r of d.store.loadAll()) {
       this.runs.set(r.id, r);
       this.loadApprovals(r);
@@ -557,6 +559,7 @@ export class Orchestrator {
     }, 60000);
     this.capTimer.unref?.();
     this.checkLeftProcesses(true);
+    setImmediate(() => void this.checkTakenPids());
     // After those that go on by themselves have (hub.ts): the others stay cut off, and list what they had changed.
     setTimeout(() => void this.endCutOff().catch(() => undefined), 6000).unref?.();
   }
@@ -954,9 +957,11 @@ export class Orchestrator {
       const said = this.agentNotes.get(info.id);
       this.agentNotes.delete(info.id);
       const paused = await this.waitIfPaused(run);
+      const again = this.startsOver(run, info);
+      if (again) resume = undefined;
       // (One that answers a question goes on with that: the agent that asked gets the user's message.)
       const note = info.answersAs ? undefined : [said, paused].filter(Boolean).join('\n') || undefined;
-      const session = moved ? undefined : (res.sessionId ?? info.sessionId);
+      const session = moved || again ? undefined : (res.sessionId ?? info.sessionId);
       const spec = this.d.registry.get(info.provider);
       const canResume = !!(session && spec?.run.resume && spec.capabilities?.resume !== false);
       // It replied that the message changes the plan: the planner updates it, then this agent goes on with that.
@@ -1378,14 +1383,15 @@ export class Orchestrator {
 
   /**
    * The agent's account is at a usage cap the user set: the workflow waits for the user before the agent goes on —
-   * move it to another provider, raise the cap, pause, or end the workflow. True when it moved to another provider
-   * (its conversation stays behind; the turn starts over there).
+   * move it to another provider, raise the cap, pause, or end the workflow. True when it moved to another provider, or its
+   * role's settings were changed (its conversation stays behind; the turn starts over there).
    */
   private async capGate(run: WorkflowRun, info: AgentRunInfo): Promise<boolean> {
     if (info.role === 'compactor') return false;
     let moved = false;
     let refresh = false;
     for (;;) {
+      if (this.startsOver(run, info)) moved = true;
       const over = this.aborted(run) ? undefined : await this.capHit(info.provider, refresh);
       if (!over) return moved;
       // One that answers a question: nothing for the user to decide, the agent that asked goes on without the answer.
@@ -1439,16 +1445,58 @@ export class Orchestrator {
     }
   }
 
+  /** What an agent of a role runs with: what the role leaves open is the provider's default. */
+  private startWith(role: RoleConfig) {
+    const def = this.d.registry.defaults(role.provider);
+    return { provider: role.provider, model: role.model || def.model, modelDefault: !role.model || undefined, effort: role.effort || def.effort };
+  }
+
+  /** An agent goes on with other settings, in a new conversation. */
+  private setUp(info: AgentRunInfo, role: RoleConfig) {
+    Object.assign(info, this.startWith(role), { sessionId: undefined, context: undefined });
+    this.requestedModel.set(info.id, info.model);
+  }
+
+  /** The settings, as they are now, of the role an agent works in. Undefined: it has none of its own, or the role was taken away. */
+  private roleOf(run: WorkflowRun, info: AgentRunInfo): RoleConfig | undefined {
+    const { plan, implement, verify, review } = run.config;
+    if (info.role === 'planner') return plan.author;
+    if (info.role === 'plan_reviewer') return plan.reviewer ?? undefined;
+    if (info.role === 'executor') return implement.author;
+    if (info.role === 'code_reviewer') return implement.reviewer ?? (review ? implement.author : undefined);
+    if (info.role === 'verifier' && verify?.enabled) return verify.by === 'planner' ? (plan.enabled ? plan.author : implement.author) : verify.verifier;
+    return undefined;
+  }
+
+  /** An agent's result is in (its turn may still be ending). */
+  private handedIn(agentId: string): boolean {
+    const s = this.submissions.get(agentId);
+    return !!s && [s.plan, s.review, s.work, s.verification, s.rulings].some((v) => v !== undefined);
+  }
+
+  /**
+   * Whether an agent at work runs with other settings than its role has now. The permission counts for the turn it is in:
+   * the next one takes it anyway.
+   */
+  private outOfDate(run: WorkflowRun, info: AgentRunInfo): boolean {
+    const role = this.roleOf(run, info);
+    if (!role || !['running', 'queued', 'paused'].includes(info.status) || this.handedIn(info.id)) return false;
+    const wanted = this.startWith(role);
+    if (wanted.provider !== info.provider || wanted.model !== this.requestedModel.get(info.id) || wanted.effort !== info.effort) return true;
+    return this.agentAborts.has(info.id) && !!info.snapshot && (info.snapshot.permission ?? 'auto') !== (run.config.permission ?? 'auto');
+  }
+
+  /** "Re-dispatch now" came while the agent was between two turns, paused, or not begun: it starts over with its role's settings. */
+  private startsOver(run: WorkflowRun, info: AgentRunInfo): boolean {
+    if (!this.redispatch.delete(info.id)) return false;
+    this.setUp(info, this.roleOf(run, info) ?? info);
+    return true;
+  }
+
   /** An agent stopped at a usage cap goes on with another provider (its default model); its role keeps that provider. */
   private moveAgent(run: WorkflowRun, info: AgentRunInfo, provider: string) {
     const old = info.provider;
-    const def = this.d.registry.defaults(provider);
-    info.provider = provider;
-    info.model = def.model;
-    info.modelDefault = true;
-    info.effort = def.effort;
-    info.sessionId = undefined;
-    this.requestedModel.set(info.id, info.model);
+    this.setUp(info, { provider });
     for (const key of ['plan', 'implement'] as StageKey[]) {
       if (info.stage !== key) continue;
       const cfg = run.config[key];
@@ -1651,27 +1699,14 @@ export class Orchestrator {
   /**
    * Change settings of a conversation while it runs. Applies to agents started from now on;
    * running agents keep theirs. The working folder and isolation are fixed once a run started.
+   * `restart` ("Re-dispatch now"): the agents at work with other settings than their role has now stop and start again
+   * with them (same round, same task). Told by what each was started with: the window sent every change before.
    */
   updateConfig(id: string, patch: Partial<Pick<WorkflowConfig, 'plan' | 'implement' | 'subagents' | 'permission' | 'contextSharing' | 'context' | 'assignment' | 'advisor' | 'extraDirs' | 'verify' | 'limits'>> & { flow?: WorkflowConfig['flow'] | null; preset?: string | null }, restart = false): WorkflowRun {
     const run = this.runs.get(id);
     if (!run) throw new Error(L('找不到工作流', 'Workflow not found'));
-    // "Apply now": the agents of a changed role stop and start again with the new settings (same round, same task).
-    if (restart && run.status === 'running') {
-      for (const key of ['plan', 'implement'] as StageKey[]) {
-        const next = patch[key];
-        if (!next) continue;
-        const cur = run.config[key];
-        const changed = (a?: RoleConfig | null, b?: RoleConfig | null) => !!a && (!b || a.provider !== b.provider || (a.model ?? '') !== (b.model ?? '') || (a.effort ?? '') !== (b.effort ?? ''));
-        const roles: AgentRole[] = [];
-        if (changed(next.author, cur.author)) roles.push(key === 'plan' ? 'planner' : 'executor');
-        if (next.reviewer !== undefined && changed(next.reviewer, cur.reviewer)) roles.push(key === 'plan' ? 'plan_reviewer' : 'code_reviewer');
-        for (const a of Object.values(run.agents)) {
-          if (a.status !== 'running' || a.stage !== key || !roles.includes(a.role)) continue;
-          this.redispatch.add(a.id);
-          this.agentAborts.get(a.id)?.abort();
-        }
-      }
-    }
+    // First, so that one folder that is refused does not leave the rest half done.
+    const extraDirs = patch.extraDirs && checkExtraDirs(patch.extraDirs, run.worktree?.origCwd ?? run.config.cwd, run.config.extraDirs);
     for (const key of ['plan', 'implement'] as StageKey[]) {
       const next = patch[key];
       if (!next) continue;
@@ -1693,18 +1728,27 @@ export class Orchestrator {
     if (patch.flow !== undefined) run.config.flow = patch.flow ?? undefined;
     if (patch.preset !== undefined) run.config.preset = patch.preset ?? undefined;
     if (patch.advisor) run.config.advisor = patch.advisor;
-    if (patch.extraDirs) run.config.extraDirs = checkExtraDirs(patch.extraDirs, run.worktree?.origCwd ?? run.config.cwd);
+    if (extraDirs) run.config.extraDirs = extraDirs;
     if (patch.verify) {
       run.config.verify = patch.verify;
       if (patch.verify.enabled) run.stages.verify ??= { key: 'verify', status: 'pending', rounds: [], roundLimit: 999 };
     }
     if (patch.limits) run.config.limits = patch.limits;
-    this.log(
-      run,
-      restart
-        ? L('你調整了設定並立即重新派發，受影響的 agent 會用新設定重來', 'You changed the settings and re-dispatched now: affected agents start again with them')
-        : L('你調整了這段對話的設定（套用到接下來開始的 agent）', 'You changed this conversation\'s settings (applies to agents started from now on)'),
-    );
+    if (!restart) {
+      this.log(run, L('你調整了這段對話的設定（套用到接下來開始的 agent）', 'You changed this conversation\'s settings (applies to agents started from now on)'));
+      return run;
+    }
+    const old = Object.values(run.agents).filter((a) => this.outOfDate(run, a));
+    // (Pressed again while they are still ending: said once.)
+    const again = old.filter((a) => !this.redispatch.has(a.id));
+    for (const a of again) {
+      this.redispatch.add(a.id);
+      this.agentAborts.get(a.id)?.abort();
+    }
+    const [zh, en] = [again.map((a) => this.label(a)).join('、'), again.map((a) => this.label(a)).join(', ')];
+    if (again.length && run.status === 'paused') this.log(run, L(`你按了「立即重新派發」：${zh} 會用新設定重來，按「繼續」後開始`, `Re-dispatch now: ${en} will start again with the new settings once you press Continue`), 'info', true);
+    else if (again.length) this.log(run, L(`你按了「立即重新派發」：${zh} 會用新設定重來`, `Re-dispatch now: ${en} will start again with the new settings`), 'info', true);
+    else if (!old.length) this.log(run, L('你按了「立即重新派發」：沒有 agent 需要重來，之後開始的都用現在的設定', 'Re-dispatch now: no agent had to start again; those that start from now on use the settings as they are'), 'info', true);
     this.touch(run);
     return run;
   }
@@ -1902,7 +1946,8 @@ export class Orchestrator {
       p.alive = d.alive;
       p.checkedAt = now();
       if (!d.alive) this.processEnded(run, p);
-      this.touch(run);
+      // Looked at, not changed: an old conversation must not look like a recent one.
+      this.touch(run, run.updatedAt);
     }
     return d;
   }
@@ -1968,8 +2013,8 @@ export class Orchestrator {
     if (p.startMark) this.touch(run, run.updatedAt);
   }
 
-  /** The registered processes that have not ended, of every conversation: stopping an agent's CLI leaves them running. */
-  private registeredPids = () => [...this.keptRunning, ...[...this.runs.values()].flatMap(unended)];
+  /** The registered processes that still run, of every conversation: stopping an agent's CLI leaves them running. */
+  private registeredPids = () => [...this.keptRunning.filter(pidAlive), ...[...this.runs.values()].flatMap(unended)];
   /** Those of conversations deleted since: a CLI that served one is closed only later. */
   private keptRunning: number[] = [];
 
@@ -2106,8 +2151,7 @@ export class Orchestrator {
   /** Dry run: the checks, a save-and-reload of the run, and the routes the controller would take. Runs no agent. */
   private dryRun(run: WorkflowRun) {
     run.dryRun = true;
-    this.d.store.saveNow(run);
-    (run.preflight ??= []).push(this.d.store.readable(run.id) ? { level: 'ok', area: 'recovery', message: L('存檔後可重新載入（中斷可恢復）', 'Saved and reloaded (an interruption can be recovered)') } : { level: 'error', area: 'recovery', message: L('存檔後無法重新載入', 'The run could not be reloaded after saving') });
+    (run.preflight ??= []).push(this.saveNow(run) && this.d.store.readable(run.id) ? { level: 'ok', area: 'recovery', message: L('存檔後可重新載入（中斷可恢復）', 'Saved and reloaded (an interruption can be recovered)') } : { level: 'error', area: 'recovery', message: L('存檔後無法重新載入', 'The run could not be reloaded after saving') });
     const stages = run.config.review ? [L('只做獨立審查，不實作', 'independent review only, no implementation')] : [run.config.plan.enabled && L('撰寫計畫、審查計畫', 'plan, plan review'), run.config.implement.enabled && L('實作、審查程式碼', 'implement, code review'), run.config.verify?.enabled && L(`目標驗收，由${run.config.verify.by === 'planner' ? '計畫者' : '獨立驗收者'}進行`, `goal verification by the ${run.config.verify.by === 'planner' ? 'planner' : 'independent verifier'}`)].filter(Boolean);
     this.log(run, L(`試跑：流程依序是 ${stages.join('，再')}`, `Dry run, in order: ${stages.join('; then ')}`), 'info', true);
     if (run.config.verify?.enabled) {
@@ -2345,6 +2389,24 @@ export class Orchestrator {
     for (const p of late) missed(p, { agentId: p.late!.agentId, ts: p.late!.ts, missed: 'late', ...(p.late!.note ? { note: p.late!.note } : {}) });
     if (late.length) run.config.preApproved = run.config.preApproved!.filter((p) => !p.late);
     return true;
+  }
+
+  /**
+   * An external action was allowed and is recorded as done. The same one, denied or not answered before, leaves the list of
+   * those that were not done: "allow and continue" there would do it a second time. In an earlier message of the
+   * conversation its entry leads to this one instead.
+   */
+  private settleDenied(run: WorkflowRun, x: { kind: string; target: string; details: string }) {
+    const same = sameAsk('external_action', externalInput(x));
+    const thread = (r: WorkflowRun) => r.config.threadId ?? r.id;
+    for (const r of this.runs.values()) {
+      if (thread(r) !== thread(run)) continue;
+      const list = (r.deniedActions ?? []).filter((d) => !d.continuedIn && sameAsk('external_action', externalInput({ ...d, kind: normalizeKind(d.kind) })) === same);
+      if (!list.length) continue;
+      if (r === run) r.deniedActions = r.deniedActions!.filter((d) => !list.includes(d));
+      else for (const d of list) d.continuedIn = run.id;
+      this.touch(r, r === run ? now() : r.updatedAt);
+    }
   }
 
   /** A stopped workflow goes on: what closeApprovals listed is open again, the card or the user's late "allow". */
@@ -2735,7 +2797,8 @@ export class Orchestrator {
           (run.sideEffects ??= []).push({ kind, target, details, agentId: info.id, ts: now(), ...(this.maybeUnread(info, call) ? { unsure: true } : {}) });
           this.touch(run);
         }
-        if (!d.allow) {
+        if (d.allow) this.settleDenied(run, { kind, target, details });
+        else {
           (run.deniedActions ??= []).push({ id: randomUUID().slice(0, 8), agentId: info.id, kind: input.command, target: input.target, details: input.details, note: d.message, ts: now() });
           this.touch(run);
         }
@@ -2856,14 +2919,15 @@ export class Orchestrator {
   /**
    * App shutdown (an update, a reload of VS Code): workflows still running, paused or waiting for an answer are saved as
    * they are, with the time, so the next start can go on with them (running ones by themselves, paused ones when the user
-   * continues); only then are their agents stopped, without that being saved as a cancel.
+   * continues); only then are their agents stopped, without that being saved as a cancel. One that cannot be saved keeps
+   * neither the others from being saved nor any agent from being stopped.
    */
   suspendAll(): void {
     this.closing = true;
     const live = [...this.runs.values()].filter((r) => r.status === 'running' || r.status === 'paused' || r.status === 'waiting_human');
     for (const r of live) {
       r.stoppedAt = now();
-      this.d.store.saveNow(r);
+      this.saveNow(r);
     }
     this.d.store.freeze([...this.runs.values()]);
     for (const r of live) this.cancel(r.id);
@@ -3283,7 +3347,7 @@ export class Orchestrator {
         this.aborts.delete(run.id);
         this.log(run, run.error, 'error', true);
         this.touch(run);
-        this.d.store.saveNow(run);
+        this.saveNow(run);
         return;
       }
     }
@@ -3366,7 +3430,7 @@ export class Orchestrator {
       run.endedAt = now();
       this.aborts.delete(run.id);
       this.touch(run);
-      this.d.store.saveNow(run);
+      this.saveNow(run);
       // Only a stopped one can go on from here (the list is up to 5 MB in a folder of many files).
       if (run.status !== 'cancelled') fs.rm(this.startList(run), { force: true }, () => undefined);
       // Not a reason to keep the process alive (a hub that is stopping has nothing left to release).
@@ -3525,6 +3589,12 @@ export class Orchestrator {
     this.touch(run);
     const work = [...run.stages.implement.rounds].reverse().find((r) => r.submission)?.submission?.summary ?? '';
     const tried = new Set<string>();
+    // Another one checks instead: the verifier from now on, as for every other role (the planner stays the planner).
+    const handTo = (provider: string) => {
+      who = { provider };
+      stage.authorSessionId = undefined;
+      if (!byPlanner && run.config.verify) run.config.verify.verifier = who;
+    };
     let verification: Verification | undefined;
     for (;;) {
       const spec = this.d.registry.get(who.provider);
@@ -3556,12 +3626,16 @@ export class Orchestrator {
         if (basis) verification.fingerprint = basis;
         break;
       }
+      if (this.redispatch.delete(r.info.id)) {
+        stage.rounds.pop();
+        stage.authorSessionId = undefined;
+        return this.runVerify(run, run.config.verify ?? vcfg);
+      }
       tried.add(who.provider);
       const fallback = this.stoppedByUser.has(r.info.id) ? undefined : this.failoverTarget(run, 'review', new Set([...tried, run.config.implement.author.provider])) ?? this.failoverTarget(run, 'review', tried);
       if (fallback) {
         this.log(run, L(`自動換手：驗收者 ${this.providerName(who.provider)} 失敗，改由 ${this.providerName(fallback)} 驗收`, `Auto failover: verifier ${this.providerName(who.provider)} failed; ${this.providerName(fallback)} verifies instead`), 'warn', true);
-        who = { provider: fallback };
-        stage.authorSessionId = undefined;
+        handTo(fallback);
         continue;
       }
       // There is no "accept as met": an unverified goal is not a met goal.
@@ -3571,10 +3645,7 @@ export class Orchestrator {
         { id: 'incomplete', label: L('停止並標為未完成', 'Stop, mark incomplete') },
       ]);
       if (dec.optionId === 'incomplete') throw new Incomplete(L('目標驗收沒有完成', 'goal verification did not finish'));
-      if (dec.optionId.startsWith('switch:')) {
-        who = { provider: dec.optionId.slice(7) };
-        stage.authorSessionId = undefined;
-      }
+      if (dec.optionId.startsWith('switch:')) handTo(dec.optionId.slice(7));
     }
     round.verification = verification;
     if (run.plan?.goal) this.memoryCapture(run, fromVerification(run.id, run.plan.goal, verification, verification.evidence?.at ?? now(), n, run.projectMemory?.checkoutId));
@@ -3806,6 +3877,7 @@ export class Orchestrator {
           break;
         }
         if (this.redispatch.delete(a.info.id)) {
+          if (cfg.author.provider !== a.info.provider) stage.authorSessionId = undefined;
           this.log(run, L(`依新的設定重新派發${roleLabel(a.info.role)}（${this.providerName(cfg.author.provider)}）`, `Re-dispatching the ${roleLabel(a.info.role)} with the new settings (${this.providerName(cfg.author.provider)})`), 'info', true);
           continue;
         }
@@ -3870,6 +3942,11 @@ export class Orchestrator {
       let accepted = false;
       const reviewerTried = new Set<string>();
       for (;;) {
+        // (Taken away while it worked, and it did not finish: this round goes without a review.)
+        if (!cfg.reviewer) {
+          accepted = true;
+          break;
+        }
         const reviewerSpec = this.d.registry.get(cfg.reviewer.provider);
         const reviewerResume = !!(this.keepsSessions(run) && stage.reviewerSessionId && reviewerSpec?.run.resume && reviewerSpec.capabilities?.resume !== false);
         const changes = isPlan ? '' : await this.describeChanges(run);
@@ -3896,7 +3973,10 @@ export class Orchestrator {
           review.evidence = evidence;
           break;
         }
-        if (this.redispatch.delete(r.info.id)) continue;
+        if (this.redispatch.delete(r.info.id)) {
+          if (cfg.reviewer?.provider !== r.info.provider) stage.reviewerSessionId = undefined;
+          continue;
+        }
         reviewerTried.add(cfg.reviewer.provider);
         // Prefer a reviewer from another vendor than the author, if any is left.
         const fallback = this.stoppedByUser.has(r.info.id) ? undefined : (this.failoverTarget(run, 'review', new Set([...reviewerTried, cfg.author.provider])) ?? this.failoverTarget(run, 'review', reviewerTried));
@@ -4069,7 +4149,11 @@ export class Orchestrator {
         if (unchecked) review.workspaceUnchecked = unchecked;
         break;
       }
-      if (this.redispatch.delete(r.info.id)) continue;
+      if (this.redispatch.delete(r.info.id)) {
+        reviewer = cfg.reviewer ?? cfg.author;
+        if (reviewer.provider !== r.info.provider) stage.reviewerSessionId = undefined;
+        continue;
+      }
       tried.add(reviewer.provider);
       const fallback = this.stoppedByUser.has(r.info.id) ? undefined : this.failoverTarget(run, 'review', tried);
       if (fallback) {
@@ -4155,16 +4239,12 @@ export class Orchestrator {
     run: WorkflowRun,
     o: { role: AgentRole; roleCfg: RoleConfig; stage: PhaseKey; round: number; prompt: string; mode: 'write' | 'readonly'; resume?: string; expect: Expect; task: string },
   ): Promise<{ info: AgentRunInfo; res: RunAgentResult; sub?: Submission }> {
-    const def = this.d.registry.defaults(o.roleCfg.provider);
-    const info = this.newAgent(run, { role: o.role, provider: o.roleCfg.provider, model: o.roleCfg.model || def.model, modelDefault: !o.roleCfg.model || undefined, effort: o.roleCfg.effort || def.effort, stage: o.stage, round: o.round, depth: 0, task: o.task });
+    const info = this.newAgent(run, { role: o.role, ...this.startWith(o.roleCfg), stage: o.stage, round: o.round, depth: 0, task: o.task });
     this.adoptWaitedJobs(run, info);
     // Every turn of this role ends the same way: if it handed in nothing with a submit tool while a job whose result it
     // needs runs, it is waiting, not done (its reply text is not its result). Continue it when the job ends, before its
     // reply is read as a result: in the same conversation, or a new one given the task when it cannot be continued.
-    const handedIn = () => {
-      const s = this.submissions.get(info.id);
-      return !!s && [s.plan, s.review, s.work, s.verification, s.rulings].some((v) => v !== undefined);
-    };
+    const handedIn = () => this.handedIn(info.id);
     const turn = async (prompt: string, resume?: string, seq?: number) => {
       const r = await this.invokePausable(run, info, prompt, o.mode, resume, seq);
       return !handedIn() && !r.error ? this.continueTurn(run, info, o.mode, r, handedIn, o.prompt) : r;
@@ -4301,7 +4381,8 @@ export class Orchestrator {
     const wf = this.aborts.get(run.id);
     const onWfAbort = () => ac.abort();
     wf?.signal.addEventListener('abort', onWfAbort);
-    if (wf?.signal.aborted) ac.abort();
+    // (Also when its role's settings were changed, to apply now, while this turn was being prepared.)
+    if (wf?.signal.aborted || this.redispatch.has(info.id)) ac.abort();
     info.status = 'running';
     info.startedAt ??= now();
     // A turn begins: how long the agent was held before (a pause, a question, a cap) is no silence of it.
@@ -6152,7 +6233,9 @@ export class Orchestrator {
           break;
         }
         if (now() >= (w.lastCheck ?? 0) + w.intervalSec * 1000) {
-          const c = await this.resources.check(w, run.config.cwd);
+          const c = await this.resources.check(w, run.config.cwd, call.gone);
+          // (Given up on: the next call for this wait checks anew.)
+          if (!c) break;
           w.lastCheck = now();
           w.lastOutput = c.output.slice(-500);
           // The check itself is wrong: waiting longer would never help.
@@ -6166,8 +6249,8 @@ export class Orchestrator {
             const got = this.resources.acquire({ workflowId: run.id, agentId: info.id }, w.gpus!);
             if (got) {
               // Still true under the lock? Otherwise let the cards go and keep waiting.
-              const again = await this.resources.check(w, run.config.cwd);
-              if (again.ok) {
+              const again = await this.resources.check(w, run.config.cwd, call.gone);
+              if (again?.ok) {
                 gpus = got;
                 w.state = 'met';
                 this.noteGpus(run, info, got);
@@ -6212,7 +6295,7 @@ export class Orchestrator {
     }
     for (const p of run.processes ?? []) {
       if (p.agentId !== info.id || p.cleanup !== 'agent' || p.endedAt) continue;
-      p.alive = pidAlive(p.pid);
+      p.alive = stillRuns(p);
       p.checkedAt = now();
       if (p.alive) this.log(run, L(`${this.label(info)} 結束了，但它負責清理的程序 ${p.pid}（${p.purpose}）還在執行`, `${this.label(info)} ended but process ${p.pid} (${p.purpose}) it was to clean up is still running`), 'warn', true);
     }
@@ -6220,20 +6303,33 @@ export class Orchestrator {
 
   /** Processes of workflows that are over (one kept running, one just stopped): recorded as ended once they are gone. */
   private checkLeftProcesses(atStart = false) {
-    for (const run of this.runs.values()) {
-      if (this.watchdogs.has(run.id)) continue;
-      // One that may go on where it was cut off: its agent still has to be told, so the end is recorded then (watch).
-      const goesOn = run.status === 'interrupted';
-      const gone = (run.processes ?? []).filter((p) => (goesOn ? p.alive !== false : !p.endedAt) && !pidAlive(p.pid));
-      if (!gone.length) continue;
-      for (const p of gone) {
-        // (Known before, or gone while Aivenue was closed: when it was last looked at, not now.)
-        if (!goesOn) p.endedAt = atStart || !p.alive ? (p.checkedAt ?? run.updatedAt) : now();
-        p.alive = false;
+    for (const run of this.runs.values()) if (!this.watchdogs.has(run.id)) this.recordGone(run, (run.processes ?? []).filter((p) => !pidAlive(p.pid)), atStart);
+  }
+
+  /**
+   * After the computer was restarted, a PID in use says little: a registered process whose PID another program has by now
+   * has ended. Looked up one after another beside the start, which waits for none of it (half a second each on Windows).
+   */
+  private async checkTakenPids() {
+    for (const run of [...this.runs.values()])
+      for (const p of run.processes ?? []) {
+        if (this.closing) return;
+        if (stillRuns(p) && (await this.isRegistered(p)) === false) this.recordGone(run, [p], true);
       }
-      // Nothing new in the conversation: an old one must not look like a recent one.
-      this.touch(run, run.updatedAt);
+  }
+
+  private recordGone(run: WorkflowRun, processes: TrackedProcess[], atStart: boolean) {
+    // One that goes on, or may where it was cut off: its agent still has to be told, so the end is recorded then (watch).
+    const goesOn = ['interrupted', 'running', 'paused', 'waiting_human'].includes(run.status);
+    const gone = processes.filter((p) => (goesOn ? p.alive !== false : !p.endedAt));
+    if (!gone.length) return;
+    for (const p of gone) {
+      // (Known before, or gone while Aivenue was closed: when it was last looked at, not now.)
+      if (!goesOn) p.endedAt = atStart || !p.alive ? (p.checkedAt ?? run.updatedAt) : now();
+      p.alive = false;
     }
+    // Nothing new in the conversation: an old one must not look like a recent one.
+    this.touch(run, run.updatedAt);
   }
 
   /** The run ended: every lock goes, open waits are cancelled, processes Aivenue owns are stopped. */
@@ -6542,6 +6638,34 @@ export class Orchestrator {
     run.log.push({ ts: now(), text, level, chat });
     if (run.log.length > 500) run.log.splice(0, run.log.length - 500);
     this.touch(run);
+  }
+
+  /** False when it could not be saved: the conversation says so, and it is tried again (RunStore.saveNow). */
+  private saveNow(run: WorkflowRun): boolean {
+    try {
+      this.d.store.saveNow(run);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The line in a conversation that cannot be saved: one for each, which then says that it is saved again. */
+  private unsavedLines = new WeakMap<WorkflowRun, WorkflowRun['log'][number]>();
+  private noteUnsaved(run: WorkflowRun, error?: Error) {
+    let line = this.unsavedLines.get(run);
+    if (!line) {
+      if (!error) return;
+      this.unsavedLines.set(run, (line = { ts: now(), text: '', level: 'warn', chat: true }));
+      run.log.push(line);
+    }
+    line.level = error ? 'warn' : 'info';
+    const why = (error as NodeJS.ErrnoException | undefined)?.code === 'ENOSPC' ? L('硬碟空間不足', 'no space left') : error?.message;
+    line.text = error
+      ? L(`這段對話存不到硬碟（${why}），每隔幾秒會再試一次。在存好之前關閉 Aivenue，會少掉最近的內容`, `This chat cannot be saved to the disk (${why}); it is tried again every few seconds. Closing Aivenue before it is saved loses the latest part`)
+      : L('這段對話有一陣子存不到硬碟，現在已經存好', 'This chat could not be saved to the disk for a while; it is saved now');
+    // (The disk's trouble, nothing new in the conversation: an old one must not look like a recent one.)
+    this.touch(run, run.updatedAt);
   }
 
   private touch(run: WorkflowRun, at = now()) {

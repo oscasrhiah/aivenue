@@ -508,6 +508,64 @@ test('停止的途中：剛開出來的程式也會結束；PID 已經換成別�
   assert.deepEqual(blind.sent, ['SIGTERM 103', 'SIGKILL 103']);
 });
 
+test('Windows 停止一個 agent：從程序清單找出它開出來的，登記過的背景程序連同它開的留著；PID 後來換了主人的不算上層；讀清單時又開出來的下一次看到；清單讀不到就只結束它自己', async () => {
+  // Aivenue (50) runs a CLI (100): a shell (103) that stays with a registered job (120) and its worker (121), another
+  // shell (104) with a test run (105). An old program (90) still names 100 as its parent, a PID that belonged to a program
+  // before; and one (91) names 104, just as old a story. 130 is somebody else's.
+  const LIST = [[1, 0, 0], [50, 1, 10], [90, 100, 500], [91, 104, 600], [103, 100, 1100], [100, 50, 1000], [120, 103, 1200], [121, 120, 1300], [104, 100, 1400], [105, 104, 1500], [130, 1, 1600]];
+  const machine = (list, onLook = () => undefined) => {
+    let rows = list.map(([pid, ppid, startedAt, node]) => ({ pid, ppid, pgid: 0, startedAt, node }));
+    const m = {
+      looks: 0,
+      pids: () => rows.map((r) => r.pid),
+      ends: [],
+      start: (pid, ppid, startedAt) => rows.push({ pid, ppid, pgid: 0, startedAt }),
+      end: (pid) => (m.ends.push(pid), (rows = rows.filter((r) => r.pid !== pid))),
+      rows: async () => {
+        const seen = rows.map((r) => ({ ...r }));
+        onLook(m, ++m.looks);
+        return seen;
+      },
+    };
+    return m;
+  };
+  const left = async (m, registered = [120]) => (assert.equal(await W.End.endTree(100, () => registered, 1000, m), true), m.pids());
+  const quiet = machine(LIST);
+  assert.deepEqual(await left(quiet), [1, 50, 90, 91, 120, 121, 130]);
+  assert.deepEqual([quiet.looks, quiet.ends[0]], [2, 100], 'looked at again until there is nothing new; the CLI goes first');
+  assert.deepEqual(await left(machine(LIST), []), [1, 50, 90, 91, 130]);
+  // While the list was read, the test run started one more (106), and so did the job; then the PID of the shell that was
+  // ended (104) goes to somebody's new program, which starts one of its own.
+  const busy = machine(LIST, (m, n) => (n === 1 ? (m.start(106, 105, 1700), m.start(122, 121, 1700)) : n === 2 && (m.start(104, 1, 1800), m.start(107, 104, 1900))));
+  assert.deepEqual(await left(busy), [1, 50, 90, 91, 120, 121, 130, 122, 104, 107]);
+  // Told to end, some take a moment and are still in the next list, with something they had just started.
+  const slow = machine(LIST);
+  const { end } = slow;
+  slow.end = (pid) => (pid === 104 && slow.looks === 1 ? (slow.start(108, 104, 1750), setTimeout(end, 20, pid)) : end(pid));
+  assert.deepEqual(await left(slow), [1, 50, 90, 91, 120, 121, 104, 130]);
+  // The CLI ended before the list was there, and its PID is already somebody's new program, with one it started.
+  const late = machine([...LIST.filter(([pid]) => pid !== 100), [100, 1, 9000], [140, 100, 9100]]);
+  assert.deepEqual(await left(late), [1, 50, 90, 91, 120, 121, 130, 100, 140]);
+  // A dev server (150) that a Node program (149) started itself, below a shell (148): Node takes it along as it ends, so
+  // that one is part of the job and stays, but not the shell, nor npm (147) above that. A Node program with no shell
+  // between it and the CLI's launcher (160) may be the CLI itself: it ends, whatever it started.
+  const NODE = [[147, 103, 1300, true], [148, 147, 1400], [149, 148, 1500, true], [150, 149, 1600, true], [151, 150, 1700], [160, 100, 1050, true], [161, 160, 1800, true]];
+  const forked = machine([...LIST, ...NODE]);
+  assert.deepEqual(await left(forked, [120, 150, 161]), [1, 50, 90, 91, 120, 121, 130, 149, 150, 151, 161]);
+  // One background job on its own, without a registered one that it started.
+  const job = machine(LIST);
+  await W.End.endTree(120, () => [120, 121], undefined, job);
+  assert.deepEqual(job.pids(), [1, 50, 90, 91, 103, 100, 121, 104, 105, 130]);
+  // The list cannot be read: nothing is ended here, and that is what is said (the caller then ends the program alone).
+  const blind = machine(LIST);
+  assert.equal(await W.End.endTree(100, () => [120], 1000, { ...blind, rows: async () => undefined }), false);
+  assert.deepEqual(blind.ends, []);
+  // What Aivenue itself runs under is never stopped, whatever was registered.
+  const own = machine([[1, 0, 0], [40, 1, 10], [process.pid, 40, 20], [41, 40, 30]]);
+  await W.End.endTree(40, () => [], undefined, own);
+  assert.deepEqual(own.pids(), [1, 40, process.pid, 41]);
+});
+
 test('讀 ps 的清單：欄位照順序，已結束只等收回的（Z）不算在執行', () => {
   const out = '      1       0       1 Ss   Tue Dec 22 08:00:01 2026\n  50123    1204   50123 Ssl+ Tue Dec  1 23:59:59 2026\n  50124   50123   50123 Z+   Tue Dec  1 23:59:59 2026\nnot a row\n';
   assert.deepEqual(W.End.parseRows(out), [
@@ -569,6 +627,54 @@ test('停止時 CLI 還在準備啟動（正在讀它的 --help）：之後也�
   assert.equal(fs.existsSync(path.join(s.dir, 'started')), false);
 });
 
+test('wait_for 正在跑的檢查：agent 不再等時立刻結束，超過時限也一樣，連同它開出來的程式都不留下；時限到之前印出來的內容仍回報', async () => {
+  const dir = programDir();
+  const rm = new W.ResourceManager(dir);
+  // The check runs a program that starts another one, both far longer than the check may take.
+  const slow = path.join(dir, 'slow.js');
+  fs.writeFileSync(slow, `const c = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' });
+console.log('still 40%');
+require('fs').writeFileSync(process.argv[2], process.pid + ' ' + c.pid);
+setInterval(() => {}, 1000);`);
+  const node = JSON.stringify(process.execPath.replace(/\\/g, '/'));
+  const start = (name, gone, limitMs) => {
+    const file = path.join(dir, name).replace(/\\/g, '/');
+    const pids = async () => {
+      for (let i = 0; i < 200 && !(fs.existsSync(file) && fs.readFileSync(file, 'utf8')); i++) await sleepMs(50);
+      return fs.readFileSync(file, 'utf8').split(' ').map(Number);
+    };
+    // (A step after it: the shell stays, so what it started is two levels below.)
+    return { pids, result: rm.check(rm.newWait('a', { check: `${node} "${slow.replace(/\\/g, '/')}" "${file}"; echo after` }), dir, gone, limitMs) };
+  };
+  const all = [];
+  const ended = async (pids) => {
+    for (let i = 0; i < 140 && pids.some(runs); i++) await sleepMs(50);
+    return pids.map(runs);
+  };
+  try {
+    const ac = new AbortController();
+    const given = start('given-up', ac.signal);
+    const first = await given.pids();
+    all.push(...first);
+    assert.deepEqual(first.map(runs), [true, true]);
+    const t = Date.now();
+    ac.abort();
+    assert.equal(await given.result, undefined, 'no answer is not a check that did not hold');
+    assert.ok(Date.now() - t < 1000, `${Date.now() - t} ms`);
+    assert.deepEqual(await ended(first), [false, false]);
+    assert.equal(await rm.check(rm.newWait('a', { check: 'echo x' }), dir, ac.signal), undefined);
+
+    const late = start('too-long', undefined, 2500);
+    const second = await late.pids();
+    all.push(...second);
+    const r = await late.result;
+    assert.deepEqual([r.ok, r.output, !!r.broken], [false, 'still 40%', false]);
+    assert.deepEqual(await ended(second), [false, false]);
+  } finally {
+    endAll(all.filter(runs));
+  }
+});
+
 test('停止之後，有程式留著並一直開著 CLI 的輸出，這一輪仍會在幾秒內結束，不會一直寫「執行中」', async () => {
   // It started a program that belongs to nobody any more (its parent has ended, a session of its own) and shares its output.
   const s = standIn(`const on = 'setInterval(() => {}, 1000)';
@@ -589,7 +695,7 @@ setInterval(() => {}, 1000);`);
   }
 });
 
-const POSIX_ONLY = process.platform === 'win32' && 'Linux and macOS only (Windows ends the whole tree with taskkill)';
+const POSIX_ONLY = process.platform === 'win32' && 'Linux and macOS only (Windows has a test of its own)';
 
 test('停止 agent（Linux）：CLI、它的子程序、孫程序、上層已結束的程式都結束，不理會結束訊號的 5 秒後強制結束；登記過的背景程序和它開的留著', { skip: POSIX_ONLY }, async () => {
   const s = standIn(`
@@ -627,6 +733,56 @@ setInterval(() => {}, 1000);`);
     assert.deepEqual(Object.fromEntries(names.map((n, i) => [n, runs(pids[i])])), { cli: false, child: false, grandchild: false, orphan: false, job: true, worker: true });
   } finally {
     endAll(pids);
+  }
+});
+
+test('停止 agent（Windows）：啟動它的 shell 還在的背景程序，登記過就繼續執行，連同它開的；CLI 和它開出來的其他程式都結束，隔了幾層也一樣；都沒有登記時照舊全部結束', { exclusive: true, skip: process.platform !== 'win32' && 'Windows only (Linux and macOS have the test above)' }, async () => {
+  // As a CLI's own run-in-background does it: a shell that stays with the job, on the CLI's hidden console.
+  const cli = `
+const keep = 'setInterval(() => {}, 1000)';
+const withOne = (name, other) => "const c = require('child_process').spawn(process.execPath, ['-e', '" + keep + "'], { stdio: 'ignore' }); const w = (n, p) => require('fs').writeFileSync(require('path').join(" + JSON.stringify(__dirname) + ", n), String(p)); w('" + other + "', c.pid); w('" + name + "', process.pid); " + keep;
+const script = (name, code) => { const f = path.join(__dirname, name + '.js'); fs.writeFileSync(f, code); return f; };
+const shell = spawn('"' + process.execPath + '" "' + script('job', withOne('job', 'worker')) + '"', { shell: true, stdio: 'ignore' });
+note('shell', shell.pid);
+// A dev server that forks: the one that listens is what gets registered.
+spawn('"' + process.execPath + '" "' + script('dev', withOne('dev', 'server')) + '"', { shell: true, stdio: 'ignore' });
+spawn(process.execPath, [script('child', withOne('child', 'grandchild'))], { stdio: 'inherit' });
+// A test run two shells down: Node ends the first shell with itself, and nothing would lead to the rest any more.
+spawn('cmd /c ""' + process.execPath + '" "' + script('deep', withOne('deep', 'deeper')) + '""', { shell: true, stdio: 'ignore' });
+note('cli', process.pid);
+setInterval(() => {}, 1000);`;
+  const names = ['cli', 'child', 'grandchild', 'deep', 'deeper', 'shell', 'job', 'worker', 'dev', 'server'];
+  const PATH = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH');
+  const was = process.env[PATH];
+  // Once more without the process list (no PowerShell to be found): then only the CLI itself is ended.
+  for (const [registers, list] of [[true, true], [false, true], [true, false]]) {
+    const s = standIn(cli);
+    const jobs = [];
+    const turn = s.run({ registered: () => jobs });
+    const pids = [];
+    try {
+      for (const n of names) pids.push(await s.pid(n));
+      if (registers) jobs.push(pids[6], pids[9]);
+      await sleepMs(300);
+      assert.deepEqual(pids.map(runs), names.map(() => true));
+      const t = Date.now();
+      if (!list) process.env[PATH] = '';
+      s.ac.abort();
+      if (list) assert.match((await turn).error, /已停止|Stopped/);
+      if (list) assert.ok(Date.now() - t < 6000, `${Date.now() - t} ms`);
+      await W.End.allEnded();
+      for (let i = 0; i < 40 && pids.slice(0, !list ? 1 : registers ? 6 : 10).some(runs); i++) await sleepMs(50);
+      await sleepMs(300);
+      if (!list) {
+        assert.deepEqual(['cli', 'job', 'worker'].map((n) => runs(pids[names.indexOf(n)])), [false, true, true]);
+        continue;
+      }
+      assert.deepEqual(Object.fromEntries(names.map((n, i) => [n, runs(pids[i])])), { cli: false, child: false, grandchild: false, deep: false, deeper: false, shell: false, job: registers, worker: registers, dev: registers, server: registers });
+    } finally {
+      process.env[PATH] = was;
+      endAll(pids.filter(runs));
+      await turn;
+    }
   }
 });
 
@@ -2102,12 +2258,12 @@ else require('readline').createInterface({ input: process.stdin }).on('line', ()
 });
 
 /** One turn of a stand-in CLI that is given a shared MCP server with a key; `during`: the files in the temporary folder while it runs. */
-async function keyedTurn(over = {}) {
+async function keyedTurn({ spec: how, ...over } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-keys-'));
   const tmpDir = path.join(dir, 'tmp-app');
   const script = path.join(dir, 'cli.js');
-  fs.writeFileSync(script, "console.log(JSON.stringify({ type: 'item.completed', item: { id: 'm', type: 'agent_message', text: 'ran ' + process.argv.slice(2).join(' ') } }));");
-  const spec = { id: 'fake', name: 'Fake', command: process.execPath, run: { fresh: [[script]], common: [['--mcp-config', '{mcpConfigFile}'], ['--model', '{model}']], prompt: 'stdin' }, output: 'codex-jsonl' };
+  fs.writeFileSync(script, "const env = ['API_KEY', 'OPENCODE_CONFIG_CONTENT', 'CLI_SETTINGS'].map((k) => process.env[k]).filter(Boolean); console.log(JSON.stringify({ type: 'item.completed', item: { id: 'm', type: 'agent_message', text: 'ran ' + [...process.argv.slice(2), ...env].join(' ') } }));");
+  const spec = { id: 'fake', name: 'Fake', command: process.execPath, output: 'codex-jsonl', ...(how?.(script) ?? { run: { fresh: [[script]], common: [['--mcp-config', '{mcpConfigFile}'], ['--model', '{model}']], prompt: 'stdin' } }) };
   const mcpServers = [{ name: 'shared', transport: 'stdio', command: 'x', args: [], env: { API_KEY: 'sk-secret' }, secretEnv: ['API_KEY'], headers: {}, secretHeaders: [] }];
   const files = () => (fs.existsSync(tmpDir) ? fs.readdirSync(tmpDir) : []);
   const got = { said: '', during: [] };
@@ -2117,7 +2273,7 @@ async function keyedTurn(over = {}) {
       if (e.kind !== 'message') return;
       got.said += e.text;
       got.during = files().map((f) => ({ text: fs.readFileSync(path.join(tmpDir, f), 'utf8'), mode: fs.statSync(path.join(tmpDir, f)).mode & 0o777 }));
-      got.dirMode = fs.statSync(tmpDir).mode & 0o777;
+      got.dirMode = fs.statSync(tmpDir, { throwIfNoEntry: false })?.mode & 0o777;
     },
   });
   got.result = await run.catch((e) => ({ thrown: e.message }));
@@ -2142,6 +2298,35 @@ test('交給 CLI 的設定檔裡有金鑰：執行時才有，結束就刪；CLI
   const stopped = await keyedTurn({ signal: AbortSignal.abort() });
   assert.deepEqual([stopped.said, stopped.left], ['', []]);
   assert.match(stopped.result.error, /已停止|Stopped/);
+});
+
+test('放金鑰的設定檔只寫給會去讀它的 CLI：Codex 和 OpenCode 從環境變數拿到同一份設定，硬碟上不會多一份明文的金鑰；只在環境變數或常駐參數提到這個檔案的也算會讀', async () => {
+  const builtin = (id) => (script) => {
+    const { run, mcpFlags, mcpConfigFormat, mcpServerExtra, mcpHttpStyle } = W.BUILTIN_PROVIDERS.find((p) => p.id === id);
+    // (Node stands in for the CLI and runs the script, whatever comes after it.)
+    return { mcpFlags, mcpConfigFormat, mcpServerExtra, mcpHttpStyle, run: { ...run, persistent: undefined, fresh: [[script], ...(run.fresh ?? [])] } };
+  };
+  const plain = (run) => (script) => ({ run: { fresh: [[script]], common: [], prompt: 'stdin', ...run } });
+  const kept = async (spec, over) => {
+    const { said, during, left } = await keyedTurn({ spec, ...over });
+    assert.match(said + during.map((f) => f.text), /sk-secret/, 'the CLI gets the key one way or the other');
+    assert.deepEqual(left, []);
+    return during.length;
+  };
+  const got = {};
+  for (const id of ['claude', 'qwen', 'copilot', 'codex', 'opencode']) got[id] = await kept(builtin(id));
+  assert.deepEqual(got, { claude: 1, qwen: 1, copilot: 1, codex: 0, opencode: 0 });
+  // OpenCode through an API or OmniRoute: the settings of that go the same way, beside the servers.
+  const api = await keyedTurn({ spec: builtin('opencode'), auth: { env: {}, args: [], settingsExtra: { provider: { mine: { name: 'Mine' } } } } });
+  assert.match(api.said, /"provider":\{"mine":\{"name":"Mine"\}\},"mcp":\{"shared"/);
+  assert.equal(api.during.length, 0);
+  // A CLI of the user's own that is told of the file by a variable (as Gemini's system settings are).
+  assert.equal(await kept(plain({ env: { CLI_SETTINGS: '{mcpConfigFile}' } })), 1);
+  assert.equal(await kept(plain({ env: { CLI_SETTINGS: '{mcpConfigFile}' } }), { mcpServers: [], auth: { env: {}, args: [], settingsExtra: { key: 'sk-secret' } } }), 1);
+  const alive = { persistent: { args: [['--settings', '{mcpConfigFile}']], stdinTemplate: '{promptJson}' } };
+  const pool = new W.CliPool(1000);
+  const stays = await keyedTurn({ spec: plain(alive), keepAlive: { pool, secret: 's', onReuse: () => undefined, onClose: () => undefined } });
+  assert.deepEqual([stays.during.length, stays.left], [1, []]);
 });
 
 test('Linux：放金鑰的暫存資料夾與檔案，只有自己的帳號能讀', { skip: process.platform === 'win32' && 'file permissions are the user profile’s on Windows' }, async () => {

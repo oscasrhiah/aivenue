@@ -2,7 +2,7 @@ import { execFileSync, spawn, type ChildProcess, type ExecFileSyncOptionsWithStr
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { endNow, endProcesses } from './endProcesses';
+import { endNow, endProcesses, endTree } from './endProcesses';
 
 const isWin = process.platform === 'win32';
 
@@ -292,20 +292,20 @@ export function spawnResolved(cmd: ResolvedCommand, args: string[], opts: SpawnO
   return spawn(cmd.file, [...cmd.prefixArgs, ...args], { windowsHide: true, ...opts });
 }
 
-/** The agents' CLIs started here on Linux and macOS, until they closed and a stop of theirs is over. */
-const clis = new Map<ChildProcess, { registered: () => number[]; stopping?: boolean }>();
+/** The agents' CLIs started here, until they closed and a stop of theirs is over. */
+const clis = new Map<ChildProcess, { registered: () => number[]; startedAt: number; stopping?: boolean }>();
 const hasEnded = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null;
 
 /**
- * Start an agent's CLI. On Linux and macOS it leads a process group of its own, so stopping it (killTree) reaches all it
- * started, except the background processes `registered` then. A Ctrl+C in the terminal Aivenue was started from does
- * not reach it any more: whichever way Aivenue ends, it takes them along.
+ * Start an agent's CLI. Stopping it (killTree) reaches all it started, except the background processes `registered` then.
+ * On Linux and macOS it leads a process group of its own for that. A Ctrl+C in the terminal Aivenue was started from does
+ * not reach it any more there: whichever way Aivenue ends, it takes them along.
  */
 export function spawnCli(cmd: ResolvedCommand, args: string[], opts: SpawnOptions, registered: () => number[] = () => []): ChildProcess {
+  const startedAt = Date.now();
   const child = spawnResolved(cmd, args, { ...opts, detached: !isWin });
-  if (isWin) return child;
-  if (!process.listeners('exit').includes(endClis)) process.on('exit', endClis);
-  clis.set(child, { registered });
+  if (!isWin && !process.listeners('exit').includes(endClis)) process.on('exit', endClis);
+  clis.set(child, { registered, startedAt });
   child.once('close', () => clis.get(child)?.stopping || clis.delete(child));
   return child;
 }
@@ -317,11 +317,24 @@ function endClis() {
 /** End a program started here with everything it started. */
 export function killTree(child: ChildProcess): void {
   if (child.pid === undefined) return;
+  const cli = clis.get(child);
   if (isWin) {
-    if (child.exitCode === null) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    if (hasEnded(child) || cli?.stopping) return;
+    if (!cli?.registered().length) {
+      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      return;
+    }
+    // The process list first (under a second): Node takes what it started itself along as it ends, and then nothing leads
+    // to what those had started. The CLI ends in any case, after 5 seconds at most, or alone when there is no list.
+    cli.stopping = true;
+    const last = setTimeout(() => child.kill('SIGKILL'), 5000);
+    void endTree(child.pid, cli.registered, cli.startedAt).then(() => {
+      clearTimeout(last);
+      child.kill('SIGKILL');
+      clis.delete(child);
+    });
     return;
   }
-  const cli = clis.get(child);
   // A CLI that has ended may have left others in its group; anything else that has ended left nothing to go by.
   if (cli?.stopping || (!cli && hasEnded(child))) return;
   if (cli) cli.stopping = true;
