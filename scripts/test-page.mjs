@@ -725,6 +725,27 @@ test('核准沒有生效時，原因留在卡片那裡，卡片收掉後也看�
   await p.until("!document.querySelector('.approvals')");
 });
 
+test('決定卡連按兩下只送出一次，不會變成「這個決定已經失效」；沒有生效時寫出原因，可以再按', onPage, async () => {
+  const options = [{ id: 'more', label: '再審一輪' }, { id: 'switch:claude', label: '改用 Claude Code' }, { id: 'raise', label: '調整上限', input: { min: 1, max: 100, value: 95 } }, { id: 'abort', label: '停止工作流' }];
+  const p = await open({ runs: [chat('a', 'a', { run: { ...LIVE, status: 'waiting_human', pending: { id: 'd1', stage: 'implement', message: '怎麼辦？', allowText: true, options } } })], providers: PROVIDERS }, { hash: '#/run/a' });
+  const decided = asked('workflows.decide', 'c.optionId');
+  const off = "[...document.querySelectorAll('.decision .btn')].map((b) => (b.disabled ? 1 : 0)).join('')";
+  const press = (label) => `[...document.querySelectorAll('.decision .btn')].find((b) => b.textContent.startsWith('${label}')).click()`;
+  await p.until("!!document.querySelector('.decision')");
+  await p.at("window.refused['workflows.decide'] = '連線中斷'");
+  await p.click('.decision .btn');
+  assert.equal(await p.until("document.querySelector('.decision .note.err')?.textContent"), '連線中斷');
+  assert.equal(await p.at(off), '0000', 'it can be tried again');
+  await p.at('window.refused = {}');
+  await p.click('.decision .btn');
+  await p.click('.decision .btn', 2);
+  for (const label of ['改用', '停止工作流']) await p.at(press(label));
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(await p.at(decided), '["more","more"]');
+  assert.equal(await p.at(off), '1111');
+  assert.equal(await p.at("document.querySelector('.decision .note.err')"), null);
+});
+
 test('工作面板的開合沒存成時的紅字：下一次存成了就消失，也可以自己關掉；別的事出的錯不會跟著消失', onPage, async () => {
   const p = await open({ runs: [chat('a', 'a', { run: LIVE })] }, { hash: '#/run/a' });
   const button = '.topbar [aria-label="工作面板"]';
@@ -821,7 +842,9 @@ test('改到一半的已送出訊息，看完別的頁面回來還在；取消�
     await p.until("document.querySelector('.title-text')?.textContent === '第一版'");
   };
   const buttons = "[...document.querySelectorAll('.user-edit-box button')].map((b) => b.textContent + (b.disabled ? '-' : ''))";
-  await start();
+  await p.at("[...document.querySelectorAll('.user-actions button')].find((b) => b.textContent.trim() === '編輯').click()");
+  await p.until(`${edit} && document.activeElement === ${edit}`);
+  assert.equal(await p.at(`${edit}.selectionStart`), 3, 'the cursor stands at the end');
   await p.type('，加上表格');
   await away();
   assert.equal(await p.at(`${edit}?.value`), '第一版，加上表格');
@@ -1289,6 +1312,16 @@ test('角色用的帳號已經移除時，工作流設定照實寫出來，不�
   const chosen = "(() => { const s = document.querySelector('.wf-modal .role-pick select'); return s && [s.value, s.selectedOptions[0].textContent, s.options.length]; })()";
   assert.deepEqual(await p.until(chosen), ['codex~work', 'codex~work · 已移除', 3]);
   await p.at("(() => { const s = document.querySelector('.wf-modal .role-pick select'); s.value = 'claude'; s.dispatchEvent(new Event('change', { bubbles: true })); })()");
+  assert.deepEqual(await p.until(`(${chosen})[2] === 2 && ${chosen}`), ['claude', 'Claude Code', 2]);
+});
+
+test('還沒選顧問時，選單寫「未選擇」，不會顯示成清單的第一家；第一家也選得了', onPage, async () => {
+  const draft = { cwd: '/work/app', plan: { ...stage, enabled: false }, implement: stage, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' }, advisor: { mode: 'cross' } };
+  const p = await open({ runs: [], providers: PROVIDERS, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', draft } });
+  await p.click('.composer .adv-btn');
+  const chosen = "(() => { const s = document.querySelector('.adv-menu .role-pick select'); return s && [s.value, s.selectedOptions[0].textContent, s.options.length]; })()";
+  assert.deepEqual(await p.until(chosen), ['', '未選擇', 3]);
+  await p.at("(() => { const s = document.querySelector('.adv-menu .role-pick select'); s.value = 'claude'; s.dispatchEvent(new Event('change', { bubbles: true })); })()");
   assert.deepEqual(await p.until(`(${chosen})[2] === 2 && ${chosen}`), ['claude', 'Claude Code', 2]);
 });
 

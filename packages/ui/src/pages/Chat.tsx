@@ -414,11 +414,20 @@ export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   const [error, setError] = useState<string>();
   const providers = useProviders();
   const usage = useUsage();
-  const choose = (optionId: string, value = text) =>
+  // Decided: its card goes a moment later, and a second press until then would only be refused.
+  const [sending, setSending] = useState(false);
+  const choose = (optionId: string, value = text) => {
+    if (sending) return;
+    setSending(true);
+    setError(undefined);
     hub.call('workflows.decide', { id: run.id, decisionId: d.id, optionId, text: value }).then(
       () => answered(threadOf(run), d.id),
-      (e) => setError(e.message),
+      (e) => {
+        setError(e.message);
+        setSending(false);
+      },
     );
+  };
   // An option that takes a number (e.g. a new usage cap): its box opens beside the button, and takes the focus then
   // (not when the page is opened again with the number begun).
   const entering = begun?.picked;
@@ -441,11 +450,12 @@ export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
       <div className="row gap wrap">
         {d.options.map((o, i) =>
           o.id.startsWith('switch:') ? (
-            i === at && <SwitchChoices key="switch" options={switches} providers={providers} usage={usage} onChoose={choose} first={at === 0 && !d.auto} />
+            i === at && <SwitchChoices key="switch" options={switches} providers={providers} usage={usage} onChoose={choose} disabled={sending} first={at === 0 && !d.auto} />
           ) : o.input ? (
             <span key={o.id} className={cx('choice-input', entering === o.id && 'open')}>
               <button
                 className={cx('btn', i === 0 && !d.auto && 'primary', entering === o.id && 'active')}
+                disabled={sending}
                 onClick={() => {
                   setOpened(true);
                   keep({ picked: entering === o.id ? undefined : o.id, num: String(o.input!.value ?? '') });
@@ -460,20 +470,19 @@ export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
                     e.preventDefault();
                     const n = Number(num);
                     if (!(n >= o.input!.min && n <= o.input!.max)) return setError(t(`請輸入 ${o.input!.min} 到 ${o.input!.max}`, `Enter ${o.input!.min} to ${o.input!.max}`));
-                    setError(undefined);
                     choose(o.id, [num, text.trim()].filter(Boolean).join('\n'));
                   }}
                 >
                   <input type="number" className="choice-num" autoFocus={opened} min={o.input.min} max={o.input.max} value={num} onChange={(e) => keep({ num: e.target.value })} aria-label={o.label} />
                   {o.input.suffix && <span className="muted">{o.input.suffix}</span>}
-                  <button type="submit" className="btn primary">
+                  <button type="submit" className="btn primary" disabled={sending}>
                     {t('確定', 'OK')}
                   </button>
                 </form>
               )}
             </span>
           ) : (
-            <button key={o.id} className={cx('btn', i === 0 && !d.auto && 'primary', o.id === 'abort' && 'danger')} onClick={() => choose(o.id)}>
+            <button key={o.id} className={cx('btn', i === 0 && !d.auto && 'primary', o.id === 'abort' && 'danger')} disabled={sending} onClick={() => choose(o.id)}>
               {o.label}
             </button>
           ),
@@ -867,6 +876,13 @@ export function Composer({
   );
 }
 
+/** The cursor stands after what is written, in view, when the edit box opens. */
+const toEnd = (el: HTMLTextAreaElement | null) => {
+  if (!el) return;
+  el.setSelectionRange(el.value.length, el.value.length);
+  el.scrollTop = el.scrollHeight;
+};
+
 /**
  * The user's message, editable: saving stops this workflow if it still runs and re-sends the edited text
  * (same settings) as a new one; this one stays in history, linked to the new version. What is written in the edit box, and
@@ -944,6 +960,7 @@ function UserMessage({ run, text, active, config }: { run: WorkflowRun; text: st
   return (
     <div className="user-edit-box">
       <textarea
+        ref={toEnd}
         value={value}
         autoFocus={opened}
         rows={Math.min(12, Math.max(3, value.split('\n').length + 1))}
