@@ -4013,6 +4013,40 @@ test('重新啟動時在等裁定者的額度：不等裁定，對話裡寫明�
   }
 });
 
+test('重新啟動後額度晚一點才讀到：調高上限照樣不用再等，等的是子 agent 的帳號時也一樣；讀到的還在上限、只是同一個重置差幾秒，就繼續等', async () => {
+  for (const [who, made] of [
+    ['its own account', async () => reopen(await atCap())],
+    ['its sub-agent\'s account', async () => {
+      const waits = async (o, secret, a) => {
+        const sub = await spawnChild(o, secret);
+        while (JSON.parse(await o.callTool(secret, 'wait_subagent', { subagent_id: sub, timeout_sec: 1 })).status !== 'waiting');
+        return stoppedTurn(a);
+      };
+      const s = await waitingChild([waits]);
+      await until(() => s.main().resetsAt);
+      return reopen(s, { resumable: true });
+    }],
+  ]) {
+    const s = await made();
+    let read = [];
+    s.orch.d.usage.cachedSummary = () => read;
+    const began = [];
+    fakeAgents(s.orch, { executor: [async (o, secret, a) => (a.signal.aborted || began.push(a.spec.id), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))] });
+    assert.deepEqual(s.orch.autoResume(), [s.id]);
+    await until(() => s.r.pending?.auto);
+    clockAt(s.orch, Date.now());
+    assert.ok(s.r.pending?.auto, `${who}: not read yet`);
+    read = [{ providerId: 'fake', official: { updatedAt: Date.now(), windows: s.windows('fake').map((w) => ({ ...w, resetsAt: w.resetsAt - 5000 })) } }];
+    clockAt(s.orch, Date.now());
+    assert.ok(s.r.pending?.auto, `${who}: still at the cap`);
+    assert.deepEqual(began, []);
+    s.caps.fake['300:'] = 100;
+    clockAt(s.orch, Date.now() + 30000);
+    assert.equal((await settle(s.orch, s.id)).status, 'completed', `${who}: ${s.r.error}`);
+    assert.equal(began.length, 1, who);
+  }
+});
+
 // ---------- 工作流用掉多少額度：開始與結束時的讀數 ----------
 
 /** Accounts with a made-up quota; `last`: the hub's last reading of each, `at`: when a new one is from, `asked`: whose quota was read anew. */

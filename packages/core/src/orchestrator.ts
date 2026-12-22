@@ -1970,10 +1970,12 @@ export class Orchestrator {
       dec = await this.askNext(run, info, info.stage ?? 'run', L(`${who}沒有產出結果：${info.failure.message}`, `${roleLabel(info.role)} (${this.providerName(account)}) produced no result: ${info.failure.message}`), [{ id: 'retry', label: L('重試', 'Retry') }, ...(own ? this.switchOptions(account) : []), abort], at);
       this.tellNext(run, dec.text);
     } else {
-      // (The cap can only be named once the quota was read.)
-      const spec = own ? this.d.registry.get(account) : undefined;
-      const hit = spec && this.capOver(account, this.d.usage.cachedSummary([spec])[0]);
-      dec = await this.untilReset(run, info, at, hit ? this.capOptions(account, hit) : [...(own ? this.switchOptions(account) : []), abort], () => (hit && !hit.holds(at)) || (own && this.roleElsewhere(run, info) !== undefined), account);
+      // It waits at a cap, which can only be named once the quota was read: that may come later, so it is looked at anew each time.
+      const spec = this.d.registry.get(account);
+      const reading = () => (spec ? this.d.usage.cachedSummary([spec])[0] : undefined);
+      const hit = own ? this.capOver(account, reading()) : undefined;
+      const free = () => now() < at && !!reading()?.official?.windows.length && !this.capOver(account, reading())?.holds(at);
+      dec = await this.untilReset(run, info, at, hit ? this.capOptions(account, hit) : [...(own ? this.switchOptions(account) : []), abort], () => free() || (own && this.roleElsewhere(run, info) !== undefined), account);
       if (hit && dec.optionId === 'raise') this.raiseCap(run, account, hit, dec.text);
     }
     if (dec.optionId === 'abort') throw new Cancelled();
