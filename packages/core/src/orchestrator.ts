@@ -671,7 +671,9 @@ export class Orchestrator {
     }
     if (!config.plan.enabled && !config.implement.enabled) throw new Error(L('至少要啟用一個階段', 'Enable at least one stage'));
     // A pre-approval is never inherited by follow-ups or edits; only continueDenied() sets one.
-    config = { ...config, extraDirs: checkExtraDirs(config.extraDirs, config.cwd), preApproved: undefined };
+    // (An extra folder this conversation had may be gone by now: the agents do without it, as in updateConfig.)
+    const had = this.runs.get(config.continueFrom ?? config.replaces ?? '')?.config.extraDirs;
+    config = { ...config, extraDirs: checkExtraDirs(config.extraDirs, config.cwd, had), preApproved: undefined };
     // Auto mode while some sign-in check still runs (right after Aivenue starts): the roles are picked when the run
     // begins (execute), once the checks have settled, instead of failing for "no provider is ready".
     const assignLater = config.assignment?.mode === 'auto' && this.d.registry.list().some((p) => this.unsettled(p));
@@ -5579,7 +5581,9 @@ export class Orchestrator {
     // Also used to collect advice that took longer than ask_advisor waits.
     if (!child || (child.role !== 'subagent' && child.role !== 'advisor')) throw new Error(`Unknown subagent_id ${id}`);
     const timeout = Math.min(Math.max(Number(args.timeout_sec) * 1000 || this.waitMs(info), 1000), this.waitMs(info, 5));
-    if (child.status === 'running' || child.status === 'queued' || child.resetsAt) await this.waitOrMail(run, info, timeout, call, { done: this.agentDone.get(id) });
+    // (Paused: it asked the user something, or the user decides about its quota. It goes on after that.)
+    const ended = () => !['running', 'queued', 'paused'].includes(child.status);
+    if (!ended() || child.resetsAt) await this.waitOrMail(run, info, timeout, call, { done: this.agentDone.get(id) });
     // It waits for a quota reset: this agent's turn ends too, instead of asking again every few minutes until then.
     const noQuota = child.resetsAt && `It waits for a quota reset at ${new Date(child.resetsAt).toISOString()}.`;
     if (noQuota && !this.mail.get(info.id)?.length && !call.gone.aborted && this.resumes(info.provider)) {
@@ -5589,12 +5593,12 @@ export class Orchestrator {
       setTimeout(() => turn?.abort(), 400);
       return JSON.stringify({ subagent_id: id, status: 'waiting', hint: `${noQuota} Stop here and end your turn now: Aivenue continues you when it goes on.` });
     }
-    const finished = child.status !== 'running' && child.status !== 'queued' && !noQuota;
+    const finished = ended() && !noQuota;
     return JSON.stringify({
       subagent_id: id,
       provider: child.provider,
       status: child.status,
-      ...(finished ? { ...this.subagentResult(run, child, Number(args.page) || 1), error: child.error } : { activity: child.activity, hint: noQuota ? `${noQuota} Call wait_subagent again later.` : 'Still running; call wait_subagent again.' }),
+      ...(finished ? { ...this.subagentResult(run, child, Number(args.page) || 1), error: child.error } : { activity: child.activity, hint: noQuota ? `${noQuota} Call wait_subagent again later.` : child.status === 'paused' ? 'It waits for the user; call wait_subagent again.' : 'Still running; call wait_subagent again.' }),
       ...(child.status === 'failed' ? { failure: child.failure?.kind, next: 'Decide: retry it (spawn_subagent again), adjust the task, or replace it with another provider (list_providers).' } : {}),
       files_changed: child.stats.filesChanged,
       // Every edit of these failed: they may or may not have changed.

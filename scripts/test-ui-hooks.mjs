@@ -545,6 +545,10 @@ test('App 與 VS Code 同時計用量（usage.json）：兩邊的次數與 token
   const saved = () => new Promise((r) => setTimeout(r, 1300));
   for (let i = 0; i < 4; i++) app.recordRun('tool', 'm1');
   app.recordUsage('tool', { input: 100, output: 1 }, 'm1');
+  // (Claude Code names the plan's window; an error of the work itself is no limit.)
+  app.recordError('plan', "You've hit your 5-hour limit · resets 3pm");
+  app.recordError('other', 'You have reached your context limit');
+  assert.deepEqual((await app.summary(['plan', 'other'].map((id) => ({ id })))).map((s) => !!s.limitHit), [true, false]);
   app.recordError('tool', 'usage limit reached (first)');
   vscode.recordRun('tool', 'm2');
   vscode.recordUsage('tool', { input: 20 }, 'm2');

@@ -354,6 +354,36 @@ test('子 agent 的提問：選「停止工作流」會停掉整個工作流，�
   assert.deepEqual(Object.values(r.agents).map((a) => [a.role, a.status]), [['executor', 'cancelled'], ['subagent', 'cancelled']]);
 });
 
+test('子 agent 在等你回答時，上層的 wait_subagent 不會把它當成做完了：說它在等你，之後拿到的是真正的結果', async () => {
+  const { orch, cwd } = setup();
+  const got = [];
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret) => {
+        const { subagent_id } = JSON.parse(await o.callTool(secret, 'spawn_subagent', { provider: 'fake2', task: 'clean up the disk' }));
+        await until(() => orch.runs.get(id).pending);
+        got.push(JSON.parse(await o.callTool(secret, 'wait_subagent', { subagent_id, timeout_sec: 1 })));
+        const wait = o.callTool(secret, 'wait_subagent', { subagent_id });
+        orch.decide(id, orch.runs.get(id).pending.id, 'answer:0');
+        got.push(JSON.parse(await wait));
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+    subagent: [
+      async (o, secret, a) => {
+        await o.callTool(secret, 'ask_user', { question: '要刪哪個快取？', options: ['刪 pip 快取'] });
+        return cutOff(a, 's1');
+      },
+      async () => ({ lastSeq: 2, exitCode: 0, resumed: false, finalText: 'cache deleted' }),
+    ],
+  });
+  const id = orch.start(config(cwd, { ...noPlan, subagents: { enabled: true, allowed: ['fake2'], maxDepth: 1, maxConcurrent: 1 } })).id;
+  assert.equal((await finished(orch, id)).status, 'completed');
+  assert.deepEqual(got.map((g) => [g.status, 'result' in g]), [['paused', false], ['completed', true]]);
+  assert.match(got[0].hint, /waits for the user/);
+  assert.match(JSON.stringify(got[1].result), /cache deleted/);
+});
+
 test('agent 的提問：選「其他」自己寫，agent 知道沒有選它列的選項；「其他」一定要寫內容', async () => {
   const { orch, id, prompts, pending } = asking({ question: '磁碟不夠，要刪哪個快取？', options: ['刪 pip 快取', '刪 uv 快取'] });
   const p = await pending();
@@ -4409,6 +4439,21 @@ test('「立即重新派發」也算獨立審查的審查者與驗收者：用�
   assert.equal(r.status, 'completed', r.error);
   assert.deepEqual(checks.map((a) => [a.spec.id, a.model]), [['fake2', 'v1'], ['fake', 'fake-std'], ['fake', 'v2']]);
   assert.deepEqual([r.stages.verify.rounds.length, routes(r)], [1, ['done']]);
+});
+
+test('接著說或編輯訊息時，這段對話之前加的額外資料夾已經不在了：照樣送得出去；新加的資料夾不在就說是哪一個', async () => {
+  const { orch, cwd, dir } = setup();
+  const lib = path.join(dir, 'lib');
+  const missing = path.join(dir, 'not-there');
+  fs.mkdirSync(lib);
+  fakeAgents(orch, {});
+  const first = await finished(orch, orch.start(config(cwd, { ...noPlan, extraDirs: [lib] })).id);
+  fs.rmSync(lib, { recursive: true });
+  const next = await finished(orch, orch.start(config(cwd, { ...noPlan, extraDirs: [lib], continueFrom: first.id })).id);
+  const edited = await finished(orch, orch.start(config(cwd, { ...noPlan, extraDirs: [lib], replaces: next.id })).id);
+  assert.deepEqual([next.status, edited.status], ['completed', 'completed']);
+  assert.throws(() => orch.start(config(cwd, { ...noPlan, extraDirs: [lib, missing], continueFrom: edited.id })), (e) => e.message.includes(missing));
+  assert.throws(() => orch.start(config(cwd, { ...noPlan, extraDirs: [lib] })), (e) => e.message.includes(lib), 'a new chat');
 });
 
 test('執行中改設定：有一個額外資料夾不能用就整次都不改，說出是哪一個，也不會先停下 agent；之前加的資料夾後來不在了，不擋其他改動', async () => {
