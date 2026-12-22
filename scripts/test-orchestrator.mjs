@@ -3762,6 +3762,35 @@ test('標準模式：不開計畫階段，實作後進入程式審查，通過�
   assert.ok(prompts[0].includes('There is no planning stage in this workflow'));
 });
 
+test('計畫階段中途改用「標準」：正在工作的計畫者、審查者做完就接著實作，不再審查或修改計畫；計畫者沒做完也不問你', async () => {
+  const revise = { verdict: 'revise', summary: 'no', issues: [{ id: 'P1', severity: 'major', title: 'step missing' }] };
+  for (const [when, planned] of [['planner', ['planner']], ['plan_reviewer', ['planner', 'plan_reviewer']], ['failed', ['planner']]]) {
+    const { orch, cwd } = setup();
+    let id;
+    // As the page sends it.
+    const standard = () => {
+      const { flow, plan, implement, subagents, verify } = applyStandard(orch.runs.get(id).config);
+      orch.updateConfig(id, structuredClone({ flow, plan, implement, subagents, verify }));
+    };
+    const calls = fakeAgents(orch, {
+      planner: [
+        async (o, secret) => {
+          if (when !== 'plan_reviewer') standard();
+          if (when === 'failed') return { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: 'Invalid model' };
+          await o.callTool(secret, 'submit_plan', defaults.planner.args);
+        },
+      ],
+      plan_reviewer: [async (o, secret) => (standard(), void (await o.callTool(secret, 'submit_review', revise)))],
+    });
+    id = orch.start(config(cwd, { plan: { ...config(cwd).plan, humanGate: true } })).id;
+    const r = await settle(orch, id);
+    assert.equal(r.status, 'completed', r.pending?.message ?? r.error);
+    assert.deepEqual(calls, [...planned, 'executor', 'code_reviewer'], when);
+    assert.deepEqual([r.stages.plan.status, !!r.plan], when === 'failed' ? ['skipped', false] : ['approved', true]);
+    assert.equal(r.log.filter((l) => /^(計畫階段已關閉|Planning was switched off)/.test(l.text)).length, 1);
+  }
+});
+
 test('標準模式：程式審查最多 2 輪，第 2 輪仍要求修改就停下來問使用者', async () => {
   const { orch, cwd } = setup();
   const revise = { tool: 'submit_review', args: { verdict: 'revise', summary: 'no', issues: [{ id: 'R1', severity: 'major', title: 'missing check' }] } };

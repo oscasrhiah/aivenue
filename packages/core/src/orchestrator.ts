@@ -4168,9 +4168,12 @@ export class Orchestrator {
     let pendingReview: Review | undefined;
     let userFeedback: string | undefined;
     let prevIssueKey: string | undefined;
+    // Planning switched off while it runs (e.g. "standard" picked): it ends after the agent now at work.
+    const off = () => isPlan && !cfg.enabled;
 
     for (;;) {
       this.checkCancelled(run);
+      if (off()) break;
       // 0: no limit (the user left it empty).
       if (stage.roundLimit && stage.rounds.length >= stage.roundLimit) {
         const dec = await this.ask(run, key, L(`${stageName}已進行 ${stage.rounds.length} 輪，審查仍未通過。要怎麼處理？`, `${stageName} has gone ${stage.rounds.length} rounds without approval. What next?`), [
@@ -4197,6 +4200,7 @@ export class Orchestrator {
         if (dec.optionId === 'accept') break;
         if (dec.text) userFeedback = dec.text;
       }
+      if (off()) break;
 
       const n = stage.rounds.length + 1;
       const round: Round = { n, userFeedback };
@@ -4223,7 +4227,7 @@ export class Orchestrator {
       let authorResult: Submission | undefined;
       let note = '';
       const authorTried = new Set<string>();
-      for (;;) {
+      while (!off()) {
         const { resume, prompt } = buildPrompt(note);
         // What this round's author may respond to: the issues of the review that sent the work back, and those of a goal
         // verification when the stage restarted from one.
@@ -4248,6 +4252,7 @@ export class Orchestrator {
           authorResult = a.sub;
           break;
         }
+        if (off()) break;
         if (this.redispatch.delete(a.info.id)) {
           if (cfg.author.provider !== a.info.provider) stage.authorSessionId = undefined;
           this.log(run, L(`依新的設定重新派發${roleLabel(a.info.role)}（${this.providerName(cfg.author.provider)}）`, `Re-dispatching the ${roleLabel(a.info.role)} with the new settings (${this.providerName(cfg.author.provider)})`), 'info', true);
@@ -4275,6 +4280,8 @@ export class Orchestrator {
         note = dec.text ? `\n\nUSER NOTE: ${dec.text}` : '';
       }
 
+      if (!authorResult) break;
+
       if (isPlan && authorResult.plan) {
         const { plan, responses, openDecisions } = authorResult.plan;
         round.submission = { summary: plan.summary, plan, responses, openDecisions };
@@ -4295,9 +4302,9 @@ export class Orchestrator {
       this.touch(run);
 
       // ----- reviewer -----
-      if (!cfg.reviewer) {
+      if (!cfg.reviewer || off()) {
         round.handoff = buildHandoff(run, key, round);
-        if (cfg.humanGate) {
+        if (cfg.humanGate && !off()) {
           const g = await this.gate(run, key, L(`${stageName}已完成（未設定審查者）。請確認結果。`, `${stageName} finished (no reviewer). Please check the result.`));
           if (g.revise) {
             userFeedback = g.revise;
@@ -4315,7 +4322,7 @@ export class Orchestrator {
       const reviewerTried = new Set<string>();
       for (;;) {
         // (Taken away while it worked, or could not go on: this round goes without a review.)
-        if (!cfg.reviewer) {
+        if (!cfg.reviewer || off()) {
           accepted = true;
           break;
         }
@@ -4345,6 +4352,7 @@ export class Orchestrator {
           review.evidence = evidence;
           break;
         }
+        if (off()) continue;
         if (this.redispatch.delete(r.info.id)) {
           if (cfg.reviewer?.provider !== r.info.provider) stage.reviewerSessionId = undefined;
           continue;
@@ -4379,6 +4387,10 @@ export class Orchestrator {
       round.review = review;
       if (key === 'implement') this.markRework(run, review!);
       this.touch(run);
+      if (off()) {
+        round.handoff = buildHandoff(run, key, round);
+        break;
+      }
 
       // Rebutted and raised again: an independent ruling on the evidence, not another round of the same argument.
       if (review!.verdict === 'revise') {
@@ -4435,7 +4447,8 @@ export class Orchestrator {
       prevIssueKey = issueKey;
       pendingReview = review;
     }
-    stage.status = 'approved';
+    if (off()) this.log(run, L('計畫階段已關閉：不再審查或修改計畫，接著實作', 'Planning was switched off: no more plan review or revision, on to the implementation'), 'info', true);
+    stage.status = off() && !run.plan ? 'skipped' : 'approved';
     this.touch(run);
     return {};
   }
