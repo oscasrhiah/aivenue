@@ -33,6 +33,7 @@ import type {
   ProcessDetail,
   TrackedProcess,
   HumanDecision,
+  ProviderUsage,
   TestResult,
   WorkflowConfig,
   WorkflowRun,
@@ -87,6 +88,7 @@ import { fromNote, fromRuling, fromUserMessage, fromVerification, goalVersionOf,
 import { classifyTool } from './providers/parsers';
 import { L } from './i18n';
 import { LIMIT_PATTERN, quotaWindowKey, quotaWindowName, type UsageTracker } from './usage';
+import { lastReset, resetsAt, resetTime, usedUp, whileWaiting, withWait } from './quotaWait';
 import type { CapabilityStore, ResolvedMcpServer } from './capabilities';
 import { attachmentsBlock, isImage, type AttachmentStore } from './attachments';
 import { profileForInputs } from './readability';
@@ -226,6 +228,9 @@ const LAUNCH_WINDOW_MS = 10 * 60000;
 
 /** A sub-agent with no sign of life this long is reported to its parent as stalled. */
 const STALL_MS = 10 * 60000;
+/** How often agents that wait for a quota reset look at the clock, and how long after the reset they go on (resets come late). */
+const RESET_CHECK_MS = 30000;
+const RESET_LATE_MS = 60000;
 /** How long the preflight waits for a provider's sign-in check that is still running. */
 const AUTH_WAIT_MS = 30000;
 
@@ -327,6 +332,25 @@ interface WaitingCall {
   end: (d: Decision) => void;
   /** Nobody reads the answer any more. */
   leave: () => void;
+}
+
+/** What the user chose, or `auto`: Aivenue itself, because the time they chose to wait for has come. */
+interface Chosen {
+  optionId: string;
+  text?: string;
+  auto?: boolean;
+}
+
+/** An agent that waits for an account's quota to reset (its own account; another one's when a restart held it for a sub-agent). */
+interface ResetWait {
+  run: WorkflowRun;
+  info: AgentRunInfo;
+  account: string;
+  /** Its question, shown while the user is asked nothing else. */
+  card: HumanDecision;
+  /** Whether there is nothing to wait for any more: the user raised the cap, or gave the role another account. */
+  moot: () => boolean;
+  end: (d: Chosen) => void;
 }
 
 /**
@@ -507,6 +531,8 @@ export class Orchestrator {
       this.checkLeftProcesses();
     }, 60000);
     this.capTimer.unref?.();
+    this.resetTimer = setInterval(() => this.checkResets(), RESET_CHECK_MS);
+    this.resetTimer.unref?.();
     this.checkLeftProcesses(true);
   }
 
@@ -729,25 +755,31 @@ export class Orchestrator {
       }
     }
     const wasStopped = !!stopped;
-    const from = this.resumePoint(run);
-    if (!from) throw new Error(L('這個工作流沒有可以接續的階段，請送出新訊息接著做', 'There is no stage to resume; send a new message to go on'));
+    // It waited for a quota reset: the rest of that comes first (heldUntilReset), and only then the round is taken up again.
+    const held = this.heldFor(run);
+    const from = held ? undefined : this.resumePoint(run);
+    if (!from && !held) throw new Error(L('這個工作流沒有可以接續的階段，請送出新訊息接著做', 'There is no stage to resume; send a new message to go on'));
     // The time since is not time it worked, nor time without progress.
     const idle = Math.max(0, now() - ((stopped ? run.endedAt : run.interruptedAt) ?? now()));
     run.timing = { ...(run.timing ?? { waitingMs: 0 }), idleMs: (run.timing?.idleMs ?? 0) + idle };
     run.lastProgressAt = now();
     run.stoppedAt = undefined;
     if (stopped) this.reopenApprovals(run);
+    // What a sub-agent waited for counts until then only: the agent that started it goes on now.
+    if (!held && !Object.values(run.resets ?? {}).some((r) => r.at > now())) run.resets = undefined;
     run.status = 'running';
     run.endedAt = undefined;
     run.error = undefined;
-    run.resumes = (run.resumes ?? 0) + 1;
-    const stage = run.stages[from.stage];
+    if (!held) run.resumes = (run.resumes ?? 0) + 1;
+    const stage = from && run.stages[from.stage];
     if (stage) stage.status = 'running';
     this.aborts.set(id, new AbortController());
-    const name = from.stage === 'plan' ? L('計畫階段', 'planning') : from.stage === 'implement' ? L('實作階段', 'implementation') : L('目標驗收', 'goal verification');
+    const name = !from ? '' : from.stage === 'plan' ? L('計畫階段', 'planning') : from.stage === 'implement' ? L('實作階段', 'implementation') : L('目標驗收', 'goal verification');
     this.log(
       run,
-      wasStopped
+      held
+        ? L(`Aivenue 重新啟動後，繼續等 ${this.providerName(held.account)} 的額度重置（${resetTime(held.at)}）`, `After Aivenue restarted: still waiting for ${this.providerName(held.account)}'s quota to reset (${resetTime(held.at)})`)
+        : wasStopped
         ? L(`從停止的地方接續：${name}`, `Resumed from where it was stopped: ${name}`)
         : L(`Aivenue 重新啟動後，從${name}接續（${run.interruptedFrom === 'paused' ? '原本已暫停' : '原本執行中'}）`, `Resumed after Aivenue restarted, from ${name} (it was ${run.interruptedFrom === 'paused' ? 'paused' : 'running'})`),
       'info',
@@ -755,7 +787,7 @@ export class Orchestrator {
     );
     run.interruptedFrom = undefined;
     this.touch(run);
-    const execution = this.execute(run, from).finally(() => this.executions.delete(id));
+    const execution = this.execute(run, from, held).finally(() => this.executions.delete(id));
     this.executions.set(id, execution);
     return run;
   }
@@ -763,7 +795,7 @@ export class Orchestrator {
   /**
    * At startup: workflows that were running (or waiting for an answer) when Aivenue closed go on by themselves; paused
    * ones wait for the user. Only recent interruptions (a day), the newest message of each conversation, at most three
-   * resumes each, so a crash does not loop.
+   * resumes each, so a crash does not loop. One the user let wait for a quota reset goes on however long ago that was.
    */
   autoResume(): string[] {
     const latest = new Map<string, WorkflowRun>();
@@ -774,7 +806,7 @@ export class Orchestrator {
     const resumed: string[] = [];
     for (const r of latest.values()) {
       if (r.status !== 'interrupted' || !r.interruptedFrom || r.interruptedFrom === 'paused') continue;
-      if (now() - (r.interruptedAt ?? 0) > 24 * 3600000 || (r.resumes ?? 0) >= 3) continue;
+      if (!r.resets && (now() - (r.interruptedAt ?? 0) > 24 * 3600000 || (r.resumes ?? 0) >= 3)) continue;
       try {
         this.resumeInterrupted(r.id);
         resumed.push(r.id);
@@ -800,6 +832,8 @@ export class Orchestrator {
     const run = this.runs.get(id);
     if (!run) throw new Error(L('找不到工作流', 'Workflow not found'));
     if (run.status !== 'running') throw new Error(L('只有執行中的工作流可以暫停', 'Only a running workflow can be paused'));
+    // (The card of a wait for a quota reset: it comes back when the workflow goes on.)
+    run.pending = undefined;
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     this.pauses.set(id, { gate, release });
@@ -824,6 +858,8 @@ export class Orchestrator {
     this.touch(run);
     p.note = [p.pending, note?.trim()].filter(Boolean).join('\n') || undefined;
     p.release();
+    this.showReset(run);
+    this.checkResets();
   }
 
   /**
@@ -856,9 +892,12 @@ export class Orchestrator {
     } else if (run.status === 'running') {
       // Stop each working agent; invokePausable continues its own conversation with the message.
       for (const a of Object.values(run.agents)) {
+        // One stopped until a quota reset reads it when it goes on.
+        const stopped = a.status === 'paused' && !!a.resetsAt;
         // (One that answers a question goes on: the agent that asked gets the message.)
-        if (a.status !== 'running' || a.role === 'compactor' || a.answersAs) continue;
+        if ((a.status !== 'running' && !stopped) || a.role === 'compactor' || a.answersAs) continue;
         this.agentNotes.set(a.id, [this.agentNotes.get(a.id), msg].filter(Boolean).join('\n'));
+        if (stopped) continue;
         this.pausedAgents.add(a.id);
         this.agentAborts.get(a.id)?.abort();
       }
@@ -883,6 +922,8 @@ export class Orchestrator {
     await this.waitIfPaused(run);
     // Its account is at a usage cap the user set: the user decides first (it may move to another provider).
     if (await this.capGate(run, info)) resume = undefined;
+    // Stopped while it waited there: it does not start.
+    if (this.stoppedByUser.has(info.id)) return { lastSeq: seqStart ?? 0, exitCode: null, finalText: '', error: L('已停止', 'Stopped'), resumed: false };
     // A prompt that only continues a conversation says too little once that one is gone (moved to another provider).
     const start = () => (resume ? prompt : (o.fresh ?? prompt));
     let res = await this.invoke(run, info, start(), mode, resume, seqStart, o.goesOn);
@@ -892,6 +933,9 @@ export class Orchestrator {
       // Stopped at a usage cap: moved to another provider, it starts the turn over in a fresh conversation there.
       const moved = await this.capGate(run, info);
       if (moved) resume = undefined;
+      // It only waited for a sub-agent whose account's quota resets later: it goes on with that one.
+      await this.untilChildGoesOn(run, info);
+      if (this.stoppedByUser.has(info.id)) break;
       // It asked the user something: the user decides (as long as they need), then it goes on with the answer.
       const question = this.questions.get(info.id);
       this.questions.delete(info.id);
@@ -1285,19 +1329,24 @@ export class Orchestrator {
   private capTimer?: NodeJS.Timeout;
 
   /** A quota window of the account at or past the cap the user set for it on the Usage page (none: go on). */
-  private async capHit(providerId: string, refresh = false): Promise<{ key: string; name: string; used: number; cap: number; resetsAt?: number } | undefined> {
-    const caps = this.d.registry.quotaCaps?.(providerId) ?? {};
-    if (!Object.keys(caps).length) return undefined;
+  private async capHit(providerId: string, refresh = false) {
+    if (!Object.keys(this.d.registry.quotaCaps?.(providerId) ?? {}).length) return undefined;
     const spec = this.d.registry.get(providerId);
     if (!spec?.quota) return undefined;
-    const u = (await this.d.usage.summary([spec], { refresh }).catch(() => this.d.usage.cachedSummary([spec])))[0];
-    for (const w of u?.official?.windows ?? []) {
-      const cap = caps[quotaWindowKey(w)];
-      // A window past its reset time starts over (the reading is older than that).
-      if (cap === undefined || w.usedPercent < cap || (w.resetsAt && w.resetsAt <= Date.now())) continue;
-      return { key: quotaWindowKey(w), name: quotaWindowName(w), used: w.usedPercent, cap, resetsAt: w.resetsAt };
-    }
-    return undefined;
+    return this.capOver(providerId, (await this.d.usage.summary([spec], { refresh }).catch(() => this.d.usage.cachedSummary([spec])))[0]);
+  }
+
+  /**
+   * The same from a reading. `until`: when every window over its cap has reset, if that is known; `still`: whether the
+   * caps stop the account with that reading, as they are when it is asked.
+   */
+  private capOver(providerId: string, u: ProviderUsage | undefined): { key: string; name: string; used: number; cap: number; resetsAt?: number; until?: number; still: () => boolean } | undefined {
+    const caps = () => this.d.registry.quotaCaps?.(providerId) ?? {};
+    // A window past its reset time starts over (the reading is older than that).
+    const windows = (u?.official?.windows ?? []).filter((w) => !w.resetsAt || w.resetsAt > now());
+    const over = () => windows.filter((w) => w.usedPercent >= (caps()[quotaWindowKey(w)] ?? Infinity));
+    const [w] = over();
+    return w && { key: quotaWindowKey(w), name: quotaWindowName(w), used: w.usedPercent, cap: caps()[quotaWindowKey(w)], resetsAt: w.resetsAt, until: lastReset(over()), still: () => over().length > 0 };
   }
 
   /** Why an account at a cap cannot be used, for an agent that wanted something from it. */
@@ -1323,13 +1372,15 @@ export class Orchestrator {
 
   /**
    * The agent's account is at a usage cap the user set: the workflow waits for the user before the agent goes on —
-   * move it to another provider, raise the cap, pause, or end the workflow. True when it moved to another provider
-   * (its conversation stays behind; the turn starts over there).
+   * move it to another provider, raise the cap, wait for the reset, pause, or end the workflow. True when it moved to
+   * another provider (its conversation stays behind; the turn starts over there).
    */
   private async capGate(run: WorkflowRun, info: AgentRunInfo): Promise<boolean> {
     if (info.role === 'compactor') return false;
     let moved = false;
     let refresh = false;
+    // The user pressed "try now" on this agent's card: then it asks again, instead of waiting along with another agent.
+    let asks = false;
     for (;;) {
       const over = this.aborted(run) ? undefined : await this.capHit(info.provider, refresh);
       if (!over) return moved;
@@ -1340,11 +1391,14 @@ export class Orchestrator {
         // Another agent's answer may have settled it meanwhile (a higher cap, another provider).
         const hit = await this.capHit(info.provider);
         if (!hit || this.aborted(run)) return undefined;
+        const options = this.capOptions(info.provider, hit);
+        // The user already chose to wait for this account: so does this agent, without another question.
+        const chosen = run.resets?.[info.provider]?.at;
+        if (chosen && chosen > now() && !asks) return { dec: { optionId: 'wait' }, hit, options, at: chosen };
         const name = this.providerName(info.provider);
         const who = `${name} · ${roleLabel(info.role)}`;
         const used = Math.round(hit.used);
-        const when = hit.resetsAt ? L(`，${new Date(hit.resetsAt).toLocaleString()} 重置`, `; it resets ${new Date(hit.resetsAt).toLocaleString()}`) : '';
-        const example = Math.min(100, Math.ceil(hit.cap / 10) * 10 + 10);
+        const when = hit.resetsAt ? L(`，${resetTime(hit.resetsAt)} 重置`, `; it resets at ${resetTime(hit.resetsAt)}`) : '';
         this.log(run, L(`${name} 的${hit.name}已用 ${used}%，達到你設的上限 ${hit.cap}%：${who} 先停下`, `${name}'s ${hit.name} is ${used}% used, at the cap of ${hit.cap}% you set: ${who} stops`), 'warn', true);
         const dec = await this.ask(
           run,
@@ -1353,25 +1407,30 @@ export class Orchestrator {
             `${name} 的${hit.name}已用 ${used}%，達到你設的上限 ${hit.cap}%${when}。${who} 要怎麼繼續？`,
             `${name}'s ${hit.name} is ${used}% used, at the cap of ${hit.cap}% you set${when}. How should ${who} go on?`,
           ),
-          [
-            ...this.switchOptions(info.provider).map((o) => ({ ...o, label: L(`換成 ${this.providerName(o.id.slice(7))} 繼續`, `Go on with ${this.providerName(o.id.slice(7))}`) })),
-            { id: 'raise', label: L(`調整上限，目前 ${hit.cap}%`, `Change the cap, now ${hit.cap}%`), input: { min: 1, max: 100, value: example, suffix: '%' } },
-            { id: 'retry', label: L('重新查詢額度後繼續', 'Check the quota again and go on') },
-            { id: 'abort', label: L('結束工作流', 'End the workflow') },
-          ],
+          hit.until ? withWait(options, hit.until) : options,
           true,
         );
-        return { dec, hit };
+        return { dec, hit, options, at: hit.until };
       });
       if (!got) continue;
-      const { dec, hit } = got;
+      const { hit } = got;
+      let dec: Chosen = got.dec;
+      if (dec.optionId === 'wait') {
+        dec = await this.untilReset(run, info, got.at!, got.options, () => !hit.still() || this.roleElsewhere(run, info) !== undefined);
+        asks = dec.optionId === 'retry' && !dec.auto;
+        const role = this.roleElsewhere(run, info);
+        // (No reviewer any more, as the settings are now: this one does not start.)
+        if (role === null) this.stoppedByUser.add(info.id);
+        if (this.stoppedByUser.has(info.id)) return moved;
+        if (role && dec.optionId === 'retry') {
+          this.moveAgent(run, info, role.provider, role);
+          moved = true;
+          continue;
+        }
+      }
       if (dec.optionId === 'abort') this.endRun(run);
       if (dec.optionId === 'raise') {
-        const n = Number((dec.text ?? '').match(/\d+(?:\.\d+)?/)?.[0]);
-        if (n > 0 && n <= 100) {
-          this.d.registry.setQuotaCap(info.provider, hit.key, n);
-          this.log(run, L(`${this.providerName(info.provider)} 的${hit.name}上限改為 ${n}%`, `${this.providerName(info.provider)}'s ${hit.name} cap is now ${n}%`), 'info', true);
-        } else this.log(run, L('沒有讀到 1 到 100 之間的數字，上限沒有改', 'No number from 1 to 100 was given; the cap is unchanged'), 'warn', true);
+        this.raiseCap(run, info.provider, hit, dec.text);
         continue;
       }
       if (dec.optionId.startsWith('switch:')) {
@@ -1379,21 +1438,48 @@ export class Orchestrator {
         moved = true;
         continue;
       }
-      // "Check again" (also after a pause): read the quota anew.
+      // "Check again" (also after a pause, or once the reset has come): read the quota anew.
       refresh = true;
     }
   }
 
-  /** An agent stopped at a usage cap goes on with another provider (its default model); its role keeps that provider. */
-  private moveAgent(run: WorkflowRun, info: AgentRunInfo, provider: string) {
-    const old = info.provider;
+  /** What the user can do about an account at a cap. */
+  private capOptions(provider: string, hit: { cap: number }): HumanDecision['options'] {
+    const example = Math.min(100, Math.ceil(hit.cap / 10) * 10 + 10);
+    return [
+      ...this.switchOptions(provider).map((o) => ({ ...o, label: L(`換成 ${this.providerName(o.id.slice(7))} 繼續`, `Go on with ${this.providerName(o.id.slice(7))}`) })),
+      { id: 'raise', label: L(`調整上限，目前 ${hit.cap}%`, `Change the cap, now ${hit.cap}%`), input: { min: 1, max: 100, value: example, suffix: '%' } },
+      { id: 'retry', label: L('重新查詢額度後繼續', 'Check the quota again and go on') },
+      { id: 'abort', label: L('結束工作流', 'End the workflow') },
+    ];
+  }
+
+  /** The cap changed to the number the user gave. */
+  private raiseCap(run: WorkflowRun, provider: string, hit: { key: string; name: string }, text = '') {
+    const n = Number(text.match(/\d+(?:\.\d+)?/)?.[0]);
+    if (n > 0 && n <= 100) {
+      this.d.registry.setQuotaCap(provider, hit.key, n);
+      this.log(run, L(`${this.providerName(provider)} 的${hit.name}上限改為 ${n}%`, `${this.providerName(provider)}'s ${hit.name} cap is now ${n}%`), 'info', true);
+      // Others that wait for this account's reset may not have to any more.
+      this.checkResets();
+    } else this.log(run, L('沒有讀到 1 到 100 之間的數字，上限沒有改', 'No number from 1 to 100 was given; the cap is unchanged'), 'warn', true);
+  }
+
+  /** An agent stopped at a usage cap goes on with another provider (its default model, or what `role` says); its role keeps that provider. */
+  private moveAgent(run: WorkflowRun, info: AgentRunInfo, provider: string, role?: RoleConfig) {
     const def = this.d.registry.defaults(provider);
+    this.moveRole(run, info, provider);
     info.provider = provider;
-    info.model = def.model;
-    info.modelDefault = true;
-    info.effort = def.effort;
+    info.model = role?.model || def.model;
+    info.modelDefault = !role?.model || undefined;
+    info.effort = role?.effort || def.effort;
     info.sessionId = undefined;
     this.requestedModel.set(info.id, info.model);
+  }
+
+  /** The role of this agent, whose account cannot go on, is another provider's from now on. */
+  private moveRole(run: WorkflowRun, info: AgentRunInfo, provider: string) {
+    const old = info.provider;
     for (const key of ['plan', 'implement'] as StageKey[]) {
       if (info.stage !== key) continue;
       const cfg = run.config[key];
@@ -1402,13 +1488,210 @@ export class Orchestrator {
         cfg.author = { provider };
         stage.authorSessionId = undefined;
       }
-      if ((info.role === 'plan_reviewer' || info.role === 'code_reviewer') && cfg.reviewer?.provider === old) {
+      if ((info.role === 'plan_reviewer' || info.role === 'code_reviewer') && (cfg.reviewer ?? (run.config.review && cfg.author))?.provider === old) {
         cfg.reviewer = { provider };
         stage.reviewerSessionId = undefined;
       }
     }
     this.log(run, L(`${roleLabel(info.role)}改由 ${this.providerName(provider)} 繼續（${this.providerName(old)} 已達用量上限）`, `${this.providerName(provider)} goes on as the ${roleLabel(info.role)} (${this.providerName(old)} is at its usage cap)`), 'info', true);
     this.touch(run);
+  }
+
+  // ---------- waiting for a quota reset ----------
+
+  private resetTimer?: NodeJS.Timeout;
+  /** Agents that wait for a quota reset, by their id. */
+  private waits = new Map<string, ResetWait>();
+  /** The workflow that last went on with an account after its reset, and when. */
+  private wentOnWith = new Map<string, { run: string; at: number }>();
+  /** Agents whose turn ended because the sub-agent they wait for waits for a quota reset: that sub-agent's id. */
+  private heldForChild = new Map<string, string>();
+
+  /**
+   * Wait for an account's quota to reset at `at`, as the user chose: a card with the question's other options stays open,
+   * and once the time has come checkResets picks "retry" by itself. Saved with the run (`resets`), for a restart.
+   */
+  private untilReset(run: WorkflowRun, info: AgentRunInfo, at: number, options: HumanDecision['options'], moot: () => boolean, account = info.provider): Promise<Chosen> {
+    const wf = this.aborts.get(run.id);
+    return new Promise((resolve, reject) => {
+      if (!wf || wf.signal.aborted) return reject(new Cancelled());
+      const name = this.providerName(account);
+      const who = info.provider === account ? `${name} · ${roleLabel(info.role)}` : name;
+      const card: HumanDecision = {
+        id: randomUUID().slice(0, 8),
+        stage: info.stage ?? 'run',
+        message: L(`${who} 在等額度重置，${resetTime(at)} 之後自己繼續。這段時間 Aivenue 要開著，電腦不能睡眠。`, `${who} waits for its quota to reset and goes on by itself after ${resetTime(at)}. Until then Aivenue must stay open and the computer must not sleep.`),
+        options: this.withPause(whileWaiting(options)),
+        allowText: false,
+        auto: { at, optionId: 'retry' },
+      };
+      const over = () => {
+        wf.signal.removeEventListener('abort', onAbort);
+        this.waits.delete(info.id);
+        this.standStill(info, undefined);
+        const others = [...this.waits.values()].filter((w) => w.run === run && w.account === account);
+        if (!others.length) delete run.resets?.[account];
+        else if (run.resets?.[account]?.agentId === info.id) run.resets[account].agentId = others.find((w) => !w.info.parentId)?.info.id;
+        if (run.resets && !Object.keys(run.resets).length) run.resets = undefined;
+        if (run.pending === card) run.pending = undefined;
+        // The time waited is not time without progress.
+        run.lastProgressAt = now();
+        this.showReset(run);
+        this.touch(run);
+      };
+      const onAbort = () => (over(), reject(new Cancelled()));
+      wf.signal.addEventListener('abort', onAbort, { once: true });
+      this.waits.set(info.id, { run, info, account, card, moot, end: (d) => (over(), resolve(d)) });
+      const saved = (run.resets ??= {})[account];
+      run.resets[account] = { at, agentId: saved?.agentId ?? (info.parentId ? undefined : info.id) };
+      this.standStill(info, at);
+      this.showReset(run);
+      this.touch(run);
+      // Its time may have come already (Aivenue was closed meanwhile).
+      this.checkResets();
+    });
+  }
+
+  /** An agent waits for a quota reset from now on (`at`), or does not any more; what its turn stands still is not time it worked. */
+  private standStill(info: AgentRunInfo, at: number | undefined) {
+    info.resetsAt = at;
+    const ms = (info.idle?.ms ?? 0) + (info.idle?.since ? now() - info.idle.since : 0);
+    if (at && info.startedAt && !info.endedAt) info.idle = { ms, since: now() };
+    else if (info.idle) info.idle = { ms };
+  }
+
+  /** The card of the wait that ends first, while the user is asked nothing else (it comes back after that) and the workflow is not paused. */
+  private showReset(run: WorkflowRun) {
+    if (run.pending || run.status !== 'running') return;
+    const [next] = [...this.waits.values()].filter((w) => w.run === run).sort((a, b) => a.card.auto!.at - b.card.auto!.at);
+    if (!next) return;
+    // (The workflow still runs: other agents may be at work meanwhile.)
+    run.pending = next.card;
+    this.touch(run);
+  }
+
+  /**
+   * Every half minute, by the clock (a computer that slept is noticed as it wakes): who waited for a quota reset goes on, a
+   * minute after it. Of several workflows on one account one at a time, so that each reads what the one before it left.
+   */
+  private checkResets(at = now()) {
+    for (const w of [...this.waits.values()]) {
+      const moot = w.moot();
+      if (w.run.status === 'paused' || (!moot && at < w.card.auto!.at + RESET_LATE_MS)) continue;
+      const last = this.wentOnWith.get(w.account);
+      if (last && last.run !== w.run.id && at - last.at < RESET_CHECK_MS / 2) continue;
+      this.wentOnWith.set(w.account, { run: w.run.id, at });
+      const name = this.providerName(w.account);
+      this.log(w.run, moot ? L(`不用再等 ${name} 的額度重置，現在繼續`, `No need to wait for ${name}'s quota to reset any more: going on`) : L(`${name} 的額度重置時間到了，重新查詢額度後繼續`, `${name}'s quota should have reset by now: reading it again and going on`), 'info', true);
+      w.end({ optionId: w.card.auto!.optionId, auto: true });
+    }
+  }
+
+  /** Stop an agent that waits for a quota reset: it does not go on. */
+  private stopWaiting(info: AgentRunInfo) {
+    if (!info.resetsAt) return;
+    this.stoppedByUser.add(info.id);
+    this.waits.get(info.id)?.end({ optionId: 'stop' });
+  }
+
+  /**
+   * The settings now give the role of this main agent to another account than the one it waits for (null: to nobody, there
+   * is no reviewer any more). Undefined: they do not.
+   */
+  private roleElsewhere(run: WorkflowRun, info: AgentRunInfo): RoleConfig | null | undefined {
+    if (info.parentId || (info.stage !== 'plan' && info.stage !== 'implement')) return undefined;
+    const cfg = run.config[info.stage];
+    const reviewer = run.config.review ? (cfg.reviewer ?? cfg.author) : cfg.reviewer;
+    const role = info.role === 'planner' || info.role === 'executor' ? cfg.author : info.role === 'plan_reviewer' || info.role === 'code_reviewer' ? reviewer : undefined;
+    return role?.provider === info.provider ? undefined : role;
+  }
+
+  /**
+   * An agent whose turn waitSubagent ended, because its sub-agent's account has no quota until later: it goes on once that
+   * sub-agent does (or is stopped), and earlier for a message.
+   */
+  private async untilChildGoesOn(run: WorkflowRun, info: AgentRunInfo) {
+    const child = run.agents[this.heldForChild.get(info.id) ?? ''];
+    this.heldForChild.delete(info.id);
+    if (!child?.resetsAt) return;
+    const account = child.provider;
+    const saved = () => run.resets?.[account];
+    if (saved() && !info.parentId) saved()!.agentId ??= info.id;
+    this.standStill(info, child.resetsAt);
+    this.touch(run);
+    while (child.resetsAt && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.mail.get(info.id)?.length && !this.agentNotes.has(info.id)) await sleep(500);
+    this.standStill(info, undefined);
+    if (saved()?.agentId === info.id) saved()!.agentId = undefined;
+    this.touch(run);
+  }
+
+  /** When the account that stopped this agent has quota again, read anew: once every window that is used up has reset. Undefined: none is, or the time is not known. */
+  private async quotaBack(info: AgentRunInfo): Promise<number | undefined> {
+    const spec = this.d.registry.get(info.provider);
+    if (!spec?.quota || this.d.registry.authMode?.(info.provider) === 'api') return undefined;
+    const [u] = await this.d.usage.summary([spec], { refresh: true }).catch(() => []);
+    return lastReset(usedUp(u?.official?.windows ?? [], info.model));
+  }
+
+  /**
+   * What next after a role's turn without a result, with the caller's options. When its account is out of quota and the time
+   * of the reset is known, one more: to wait for that. Then the quota is read again before the next try, and when it is
+   * still not back the question comes again. `at`: the user chose to wait before Aivenue restarted.
+   */
+  private async askNext(run: WorkflowRun, info: AgentRunInfo, stage: HumanDecision['stage'], message: string, options: HumanDecision['options'], at?: number): Promise<Chosen> {
+    const said: (string | undefined)[] = [];
+    let back = !at && info.failure?.kind === 'quota' ? await this.quotaBack(info) : undefined;
+    for (;;) {
+      let dec!: Chosen;
+      if (!at) {
+        dec = await this.ask(run, stage, message, back ? withWait(options, back) : options);
+        said.push(dec.text);
+        at = dec.optionId === 'wait' ? back : undefined;
+      }
+      if (at) {
+        const moved = () => this.roleElsewhere(run, info) !== undefined;
+        dec = await this.untilReset(run, info, at, options, moved);
+        at = undefined;
+        if (dec.auto && !moved() && (back = await this.quotaBack(info))) continue;
+      }
+      return { ...dec, text: said.filter(Boolean).join('\n') || undefined };
+    }
+  }
+
+  /** The account whose reset a main agent of an interrupted workflow waits for: nothing of the workflow starts before then. */
+  private heldFor(run: WorkflowRun): { account: string; at: number; info: AgentRunInfo } | undefined {
+    if (run.status !== 'interrupted') return undefined;
+    for (const [account, { at, agentId }] of Object.entries(run.resets ?? {})) if (agentId && run.agents[agentId]) return { account, at, info: run.agents[agentId] };
+    return undefined;
+  }
+
+  /**
+   * Resumed while a main agent waited for a quota reset: the rest of that comes first, with the card as before, as far as
+   * the settings can do what it offers. Only then is the round that was cut off taken up: Aivenue may close again meanwhile.
+   */
+  private async heldUntilReset(run: WorkflowRun, { account, at, info }: { account: string; at: number; info: AgentRunInfo }): Promise<ResumeFrom> {
+    const own = info.provider === account && (info.stage === 'plan' || info.stage === 'implement') && info.role !== 'adjudicator';
+    const abort = { id: 'abort', label: L('停止工作流', 'Stop the workflow') };
+    let dec: Chosen;
+    if (info.failure?.kind === 'quota') {
+      const who = `${roleLabel(info.role)}（${this.providerName(account)}）`;
+      dec = await this.askNext(run, info, info.stage ?? 'run', L(`${who}沒有產出結果：${info.failure.message}`, `${roleLabel(info.role)} (${this.providerName(account)}) produced no result: ${info.failure.message}`), [{ id: 'retry', label: L('重試', 'Retry') }, ...(own ? this.switchOptions(account) : []), abort], at);
+    } else {
+      // (The cap can only be named once the quota was read.)
+      const spec = own ? this.d.registry.get(account) : undefined;
+      const hit = spec && this.capOver(account, this.d.usage.cachedSummary([spec])[0]);
+      dec = await this.untilReset(run, info, at, hit ? this.capOptions(account, hit) : [...(own ? this.switchOptions(account) : []), abort], () => (hit && !hit.still()) || (own && this.roleElsewhere(run, info) !== undefined), account);
+      if (hit && dec.optionId === 'raise') this.raiseCap(run, account, hit, dec.text);
+    }
+    if (dec.optionId === 'abort') throw new Cancelled();
+    if (dec.optionId.startsWith('switch:')) this.moveRole(run, info, dec.optionId.slice(7));
+    const from = this.resumePoint(run);
+    if (!from) throw new Error(L('這個工作流沒有可以接續的階段，請送出新訊息接著做', 'There is no stage to resume; send a new message to go on'));
+    const stage = run.stages[from.stage];
+    if (stage) stage.status = 'running';
+    // The folder may have changed since.
+    this.gitStamps.set(run.id, gitStamp(run.config.cwd));
+    return from;
   }
 
   /** Show an agent's question as a decision (its options, plus a box for any other answer) and wait for the answer. */
@@ -1646,6 +1929,8 @@ export class Orchestrator {
         : L('你調整了這段對話的設定（套用到接下來開始的 agent）', 'You changed this conversation\'s settings (applies to agents started from now on)'),
     );
     this.touch(run);
+    // A role that waited for a quota reset and has another account now goes on there.
+    this.checkResets();
     return run;
   }
 
@@ -1668,6 +1953,12 @@ export class Orchestrator {
     if (!run?.pending || run.pending.id !== decisionId) throw new Error(L('這個決定已經失效', 'This decision is no longer pending'));
     if (!run.pending.options.some((o) => o.id === optionId)) throw new Error(L('無效的選項', 'Invalid option'));
     if (run.pending.question && optionId === 'answer' && !text?.trim()) throw new Error(L('請先寫下你的回答', 'Write your answer first'));
+    const wait = [...this.waits.values()].find((w) => w.card === run.pending);
+    if (wait && optionId === 'pause') return this.pause(id);
+    if (wait) {
+      this.log(run, `${L('你的決定', 'Your decision')}: ${wait.card.options.find((o) => o.id === optionId)!.label}${text?.trim() ? ` — ${text.trim()}` : ''}`, 'info', true);
+      return wait.end({ optionId, text: text?.trim() || undefined });
+    }
     this.decisionWaiters.get(id)?.({ optionId, text: text?.trim() || undefined });
   }
 
@@ -1736,6 +2027,7 @@ export class Orchestrator {
     this.pausedAgents.delete(a.id);
     this.agentAborts.get(a.id)?.abort();
     this.log(run, L(`你停止了 ${this.label(a)}`, `You stopped ${this.label(a)}`), 'warn', true);
+    this.stopWaiting(a);
     this.touch(run);
   }
 
@@ -1975,7 +2267,7 @@ export class Orchestrator {
     for (const r of this.othersInFolder(config, run)) {
       // Named as in the chat list: after the first message of its conversation.
       const title = [...this.runs.values()].filter((x) => (x.config.threadId ?? x.id) === (r.config.threadId ?? r.id)).sort((a, b) => a.createdAt - b.createdAt)[0].config.title;
-      const state = r.status === 'running' ? L('執行中', 'running') : r.status === 'paused' ? L('已暫停', 'paused') : L('等你處理', 'waiting for you');
+      const state = r.pending?.auto ? L('等額度重置', 'waiting for a quota reset') : r.status === 'running' ? L('執行中', 'running') : r.status === 'paused' ? L('已暫停', 'paused') : L('等你處理', 'waiting for you');
       out.push({ level: 'warn', area: 'path', ask: true, workflowId: r.id, message: L(`另一段對話「${title}」的工作流也在這個資料夾，${state}。兩邊會改到同一批檔案，各自的檔案清單也會列出對方的改動`, `The workflow of another chat, "${title}", is in this folder too (${state}). Both would change the same files, and each one's file list would show the other's changes`) });
     }
     // providers, models, efforts
@@ -2810,6 +3102,7 @@ export class Orchestrator {
   /** Close every CLI kept running for later turns, and delete the files with keys (app shutdown). */
   shutdown() {
     clearInterval(this.capTimer);
+    clearInterval(this.resetTimer);
     this.pool.closeAll();
     emptyTmp(this.tmpDir);
   }
@@ -2989,7 +3282,8 @@ export class Orchestrator {
     return note;
   }
 
-  private async execute(run: WorkflowRun, from?: ResumeFrom) {
+  /** `held`: resumed while it waited for a quota reset, so where it goes on (`from`) is found after that. */
+  private async execute(run: WorkflowRun, from?: ResumeFrom, held?: ReturnType<Orchestrator['heldFor']>) {
     // Git config as it was before any agent ran; describeChanges only runs git while it is unchanged.
     this.gitStamps.set(run.id, gitStamp(run.config.cwd));
     if (run.config.isolation === 'worktree' && !run.worktree) {
@@ -3010,8 +3304,9 @@ export class Orchestrator {
         return;
       }
     }
-    this.baselines.set(run.id, this.startFiles(run, !!from));
+    this.baselines.set(run.id, this.startFiles(run, !!(from ?? held)));
     try {
+      if (held) from = await this.heldUntilReset(run, held);
       if (run.config.attachments?.length && !from) {
         const { attachments, warnings } = await this.d.attachments.prepare(run.config.attachments);
         run.config.attachments = attachments;
@@ -3065,7 +3360,7 @@ export class Orchestrator {
       );
       for (const st of Object.values(run.stages)) if (st && (st.status === 'running' || st.status === 'pending')) st.status = cancelled || why ? 'cancelled' : 'failed';
       for (const a of Object.values(run.agents)) {
-        if (a.status === 'running' || a.status === 'queued') {
+        if (a.status === 'running' || a.status === 'queued' || a.status === 'paused') {
           this.agentAborts.get(a.id)?.abort();
           a.status = 'cancelled';
           a.endedAt ??= now();
@@ -3080,6 +3375,9 @@ export class Orchestrator {
       this.graphifyEnd(run);
       this.baselines.delete(run.id);
       this.closeApprovals(run);
+      // (A sub-agent handed off may still wait for a quota reset: it ends with the workflow.)
+      for (const w of [...this.waits.values()]) if (w.run === run) this.stopWaiting(w.info);
+      run.resets = undefined;
       run.pending = undefined;
       run.endedAt = now();
       this.aborts.delete(run.id);
@@ -3283,7 +3581,7 @@ export class Orchestrator {
         continue;
       }
       // There is no "accept as met": an unverified goal is not a met goal.
-      const dec = await this.ask(run, 'verify', L(`驗收者（${this.providerName(r.info.provider)}）沒有交出驗收結果：${r.res.error ?? '未呼叫 submit_verification'}`, `The verifier (${this.providerName(r.info.provider)}) submitted no verification: ${r.res.error ?? 'submit_verification was not called'}`), [
+      const dec = await this.askNext(run, r.info, 'verify', L(`驗收者（${this.providerName(r.info.provider)}）沒有交出驗收結果：${r.res.error ?? '未呼叫 submit_verification'}`, `The verifier (${this.providerName(r.info.provider)}) submitted no verification: ${r.res.error ?? 'submit_verification was not called'}`), [
         { id: 'retry', label: L('重新驗收', 'Verify again') },
         ...this.switchOptions(who.provider),
         { id: 'incomplete', label: L('停止並標為未完成', 'Stop, mark incomplete') },
@@ -3371,8 +3669,9 @@ export class Orchestrator {
         provider = next;
         continue;
       }
-      const dec = await this.ask(
+      const dec = await this.askNext(
         run,
+        r.info,
         key,
         L(
           `裁定者無法執行（${tried.map((p) => this.providerName(p)).join('、')}：${failure.message.slice(0, 200)}）。審查者與作者對 ${disputed.map((i) => i.id).join('、')} 的爭議要怎麼處理？`,
@@ -3542,7 +3841,7 @@ export class Orchestrator {
           stage.authorSessionId = undefined;
           continue;
         }
-        const dec = await this.ask(run, key, L(`${roleLabel(a.info.role)}（${this.providerName(a.info.provider)}）沒有產出結果：${a.res.error ?? '未知原因'}`, `${roleLabel(a.info.role)} (${this.providerName(a.info.provider)}) produced no result: ${a.res.error ?? 'unknown reason'}`), [
+        const dec = await this.askNext(run, a.info, key, L(`${roleLabel(a.info.role)}（${this.providerName(a.info.provider)}）沒有產出結果：${a.res.error ?? '未知原因'}`, `${roleLabel(a.info.role)} (${this.providerName(a.info.provider)}) produced no result: ${a.res.error ?? 'unknown reason'}`), [
           { id: 'retry', label: L('重試', 'Retry') },
           ...this.switchOptions(cfg.author.provider),
           { id: 'abort', label: L('停止工作流', 'Stop the workflow') },
@@ -3595,6 +3894,11 @@ export class Orchestrator {
       let accepted = false;
       const reviewerTried = new Set<string>();
       for (;;) {
+        // (Taken out of the settings while this one could not go on.)
+        if (!cfg.reviewer) {
+          accepted = true;
+          break;
+        }
         const reviewerSpec = this.d.registry.get(cfg.reviewer.provider);
         const reviewerResume = !!(this.keepsSessions(run) && stage.reviewerSessionId && reviewerSpec?.run.resume && reviewerSpec.capabilities?.resume !== false);
         const changes = isPlan ? '' : await this.describeChanges(run);
@@ -3621,7 +3925,7 @@ export class Orchestrator {
           review.evidence = evidence;
           break;
         }
-        if (this.redispatch.delete(r.info.id)) continue;
+        if (this.redispatch.delete(r.info.id) || !cfg.reviewer) continue;
         reviewerTried.add(cfg.reviewer.provider);
         // Prefer a reviewer from another vendor than the author, if any is left.
         const fallback = this.stoppedByUser.has(r.info.id) ? undefined : (this.failoverTarget(run, 'review', new Set([...reviewerTried, cfg.author.provider])) ?? this.failoverTarget(run, 'review', reviewerTried));
@@ -3631,7 +3935,7 @@ export class Orchestrator {
           stage.reviewerSessionId = undefined;
           continue;
         }
-        const dec = await this.ask(run, key, L(`審查者（${this.providerName(r.info.provider)}）沒有提交審查結果：${r.res.error ?? '未呼叫 submit_review'}`, `The reviewer (${this.providerName(r.info.provider)}) submitted no verdict: ${r.res.error ?? 'submit_review was not called'}`), [
+        const dec = await this.askNext(run, r.info, key, L(`審查者（${this.providerName(r.info.provider)}）沒有提交審查結果：${r.res.error ?? '未呼叫 submit_review'}`, `The reviewer (${this.providerName(r.info.provider)}) submitted no verdict: ${r.res.error ?? 'submit_review was not called'}`), [
           { id: 'retry', label: L('重新審查', 'Review again') },
           ...this.switchOptions(cfg.reviewer.provider),
           { id: 'accept', label: L('視為通過', 'Accept as approved') },
@@ -3760,6 +4064,7 @@ export class Orchestrator {
     const tried = new Set<string>();
     for (;;) {
       this.checkCancelled(run);
+      reviewer = cfg.reviewer ?? cfg.author;
       const spec = this.d.registry.get(reviewer.provider);
       const resume = !!(this.keepsSessions(run) && stage.reviewerSessionId && spec?.run.resume && spec.capabilities?.resume !== false);
       // The whole prompt every time, also into a continued conversation: the role and the target never depend on what
@@ -3803,7 +4108,7 @@ export class Orchestrator {
         stage.reviewerSessionId = undefined;
         continue;
       }
-      const dec = await this.ask(run, 'implement', L(`審查者（${this.providerName(r.info.provider)}）沒有提交審查報告：${r.res.error ?? '未呼叫 submit_review'}`, `The reviewer (${this.providerName(r.info.provider)}) submitted no report: ${r.res.error ?? 'submit_review was not called'}`), [
+      const dec = await this.askNext(run, r.info, 'implement', L(`審查者（${this.providerName(r.info.provider)}）沒有提交審查報告：${r.res.error ?? '未呼叫 submit_review'}`, `The reviewer (${this.providerName(r.info.provider)}) submitted no report: ${r.res.error ?? 'submit_review was not called'}`), [
         { id: 'retry', label: L('重新審查', 'Review again') },
         ...this.switchOptions(reviewer.provider),
         { id: 'abort', label: L('停止工作流', 'Stop the workflow') },
@@ -4777,13 +5082,22 @@ export class Orchestrator {
     // Also used to collect advice that took longer than ask_advisor waits.
     if (!child || (child.role !== 'subagent' && child.role !== 'advisor')) throw new Error(`Unknown subagent_id ${id}`);
     const timeout = Math.min(Math.max(Number(args.timeout_sec) * 1000 || this.waitMs(info), 1000), this.waitMs(info, 5));
-    if (child.status === 'running' || child.status === 'queued') await this.waitOrMail(run, info, timeout, call, { done: this.agentDone.get(id) });
-    const finished = child.status !== 'running' && child.status !== 'queued';
+    if (child.status === 'running' || child.status === 'queued' || child.resetsAt) await this.waitOrMail(run, info, timeout, call, { done: this.agentDone.get(id) });
+    // It waits for a quota reset: this agent's turn ends too, instead of asking again every few minutes until then.
+    const noQuota = child.resetsAt && `It waits for a quota reset at ${new Date(child.resetsAt).toISOString()}.`;
+    if (noQuota && !this.mail.get(info.id)?.length && !call.gone.aborted && this.resumes(info.provider)) {
+      this.heldForChild.set(info.id, id);
+      this.pausedAgents.add(info.id);
+      const turn = this.agentAborts.get(info.id);
+      setTimeout(() => turn?.abort(), 400);
+      return JSON.stringify({ subagent_id: id, status: 'waiting', hint: `${noQuota} Stop here and end your turn now: Aivenue continues you when it goes on.` });
+    }
+    const finished = child.status !== 'running' && child.status !== 'queued' && !noQuota;
     return JSON.stringify({
       subagent_id: id,
       provider: child.provider,
       status: child.status,
-      ...(finished ? { ...this.subagentResult(run, child, Number(args.page) || 1), error: child.error } : { activity: child.activity, hint: 'Still running; call wait_subagent again.' }),
+      ...(finished ? { ...this.subagentResult(run, child, Number(args.page) || 1), error: child.error } : { activity: child.activity, hint: noQuota ? `${noQuota} Call wait_subagent again later.` : 'Still running; call wait_subagent again.' }),
       ...(child.status === 'failed' ? { failure: child.failure?.kind, next: 'Decide: retry it (spawn_subagent again), adjust the task, or replace it with another provider (list_providers).' } : {}),
       files_changed: child.stats.filesChanged,
       // Every edit of these failed: they may or may not have changed.
@@ -5736,7 +6050,7 @@ export class Orchestrator {
     this.agentDone.set(child.id, done);
     // Most advice arrives within a tool call's time limit; otherwise hand back an id to wait on.
     await this.waitOrMail(run, asker, this.waitMs(asker, 5), call, { done });
-    if (child.status === 'running' || child.status === 'queued') {
+    if (child.status === 'running' || child.status === 'queued' || child.resetsAt) {
       return JSON.stringify({ advisor_id: child.id, status: 'running', hint: `The advisor is still thinking. Call wait_subagent {"subagent_id": "${child.id}"} to get the advice.` });
     }
     if (child.status !== 'completed') throw new Error(`The advisor failed: ${child.error ?? child.status}`);
@@ -5746,9 +6060,10 @@ export class Orchestrator {
   private cancelChildren(run: WorkflowRun, parentId: string) {
     for (const a of Object.values(run.agents)) {
       // A handed-off sub-agent keeps running; it ends with the workflow.
-      if (a.parentId === parentId && !a.handoff && (a.status === 'running' || a.status === 'queued')) {
+      if (a.parentId === parentId && !a.handoff && (a.status === 'running' || a.status === 'queued' || a.resetsAt)) {
         this.log(run, L(`${this.label(a)} 的上層 agent 已結束，停止此子 agent`, `${this.label(a)}: its parent finished, stopping this sub-agent`), 'warn');
         this.agentAborts.get(a.id)?.abort();
+        this.stopWaiting(a);
       }
     }
   }
@@ -5781,17 +6096,21 @@ export class Orchestrator {
    * resumes; then a question about a turn without a result retries it (e.g. after a quota reset), any other is asked again.
    */
   private async ask(run: WorkflowRun, stage: HumanDecision['stage'], message: string, options: HumanDecision['options'], allowText = true, question = false): Promise<{ optionId: string; text?: string }> {
-    const pause = { id: 'pause', label: L('暫停工作流', 'Pause the workflow') };
-    const at = options.findIndex((o) => o.id === 'abort');
-    const withPause = at < 0 ? [...options, pause] : [...options.slice(0, at), pause, ...options.slice(at)];
+    const all = this.withPause(options);
     for (;;) {
-      const dec = await this.askOnce(run, stage, message, withPause, allowText, question);
+      const dec = await this.askOnce(run, stage, message, all, allowText, question);
       if (dec.optionId !== 'pause') return dec;
       this.pause(run.id);
       const note = await this.waitIfPaused(run);
       const text = [dec.text, note].filter(Boolean).join('\n') || undefined;
       if (options.some((o) => o.id === 'retry')) return { optionId: 'retry', text };
     }
+  }
+
+  private withPause(options: HumanDecision['options']): HumanDecision['options'] {
+    const pause = { id: 'pause', label: L('暫停工作流', 'Pause the workflow') };
+    const at = options.findIndex((o) => o.id === 'abort');
+    return at < 0 ? [...options, pause] : [...options.slice(0, at), pause, ...options.slice(at)];
   }
 
   private askOnce(run: WorkflowRun, stage: HumanDecision['stage'], message: string, options: HumanDecision['options'], allowText = true, question = false): Promise<{ optionId: string; text?: string }> {
@@ -5814,8 +6133,11 @@ export class Orchestrator {
         const answered = !!run.pending?.question && (dec.optionId === 'answer' || dec.optionId.startsWith('answer:'));
         run.pending = undefined;
         run.status = 'running';
+        // The time until the user answered is not time without progress.
+        run.lastProgressAt = now();
         if (answered) this.log(run, `${L('你的回答', 'Your answer')}: ${[dec.optionId === 'answer' ? '' : label, dec.text ?? ''].filter(Boolean).join(' — ')}`, 'info', true);
         else this.log(run, `${L('你的決定', 'Your decision')}: ${label}${dec.text ? ` — ${dec.text}` : ''}`, 'info', true);
+        this.showReset(run);
         this.touch(run);
         resolve(dec);
       });
@@ -6001,7 +6323,8 @@ export class Orchestrator {
       this.cancel(run.id);
       return;
     }
-    if (lim?.enabled && lim.noProgressMinutes && run.status === 'running' && !run.pending) {
+    // (Not while every agent waits for a quota reset.)
+    if (lim?.enabled && lim.noProgressMinutes && run.status === 'running' && (!run.pending || (run.pending.auto && !resetsAt(run)))) {
       const quiet = now() - Math.max(run.lastProgressAt ?? run.createdAt, this.noProgressAskedAt.get(run.id) ?? 0);
       if (quiet > lim.noProgressMinutes * 60000) {
         this.noProgressAskedAt.set(run.id, now());

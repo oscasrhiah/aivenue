@@ -1280,6 +1280,10 @@ export interface AgentRunInfo {
   skillUses?: SkillUse[];
   /** Why it is waiting (a condition, a GPU, an approval), shown as the blocking reason. */
   waiting?: string;
+  /** Its account's quota resets then, and Aivenue goes on with it by itself, as the user chose (the agent that only waits for it has it too). */
+  resetsAt?: number;
+  /** How long its turn stood still for that, which is not time it worked; `since`: it stands still now. */
+  idle?: { ms: number; since?: number };
   /** The CLI ended without the result its role must submit: the process finished, the task did not. */
   endedWithoutResult?: boolean;
   /** The last failure, classified (rate limit, quota, network…) and how it is being handled. */
@@ -1573,8 +1577,8 @@ export interface WorkflowRun {
   id: string;
   /** The hub that started it (absent: saved before hosts were told apart, so the app's). Only that hub lists it. */
   host?: RunHost;
-  /** Time spent waiting on the user (decisions, approvals, pauses), for the cost breakdown (A2); idleMs: time it lay interrupted or stopped before it was resumed, which counts as neither working nor waiting. */
-  timing?: { waitingMs: number; waitingSince?: number; idleMs?: number };
+  /** Time spent waiting on the user (decisions, approvals, pauses), for the cost breakdown (A2); idleMs: time it lay interrupted or stopped before it was resumed, or waited for a quota reset (now: since idleSince), which counts as neither working nor waiting. */
+  timing?: { waitingMs: number; waitingSince?: number; idleMs?: number; idleSince?: number };
   /** The project memory this workflow uses (docs/memory-phase1.md). */
   projectMemory?: RunMemory;
   config: WorkflowConfig;
@@ -1621,6 +1625,11 @@ export interface WorkflowRun {
   steps: PlanStep[];
   agents: Record<string, AgentRunInfo>;
   pending?: HumanDecision;
+  /**
+   * The accounts whose quota reset the user chose to wait for, and when that is: saved, so that a restart goes on with it.
+   * `agentId`: the main agent that waits, nothing else of the workflow starts before then; without it, a sub-agent waits.
+   */
+  resets?: Record<string, { at: number; agentId?: string }>;
   error?: string;
   /** Result of automatic assignment (auto mode only). */
   assignment?: AssignmentResult;

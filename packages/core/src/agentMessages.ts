@@ -1,5 +1,6 @@
 import type { AgentMessage, AgentRole, AgentRunInfo, RoleConfig, WorkflowRun } from './types';
 import { agentLabel, agentResult, oneLine } from './context';
+import { workedFrom } from './quotaWait';
 
 /**
  * What agents may know of and say to each other while they work: the list of agents (`list_agents`) and who may
@@ -80,11 +81,13 @@ const span = (ms: number) => {
 
 /** What a working agent is doing now, from what Aivenue sees of it (not its own word). */
 function doingNow(run: WorkflowRun, a: AgentRunInfo, at: number): string {
+  if (a.resetsAt) return `waiting for a quota reset at ${new Date(a.resetsAt).toISOString()}`;
   if (a.status === 'paused') return 'paused';
-  if (a.status === 'queued' || !a.startedAt) return 'about to start';
+  const from = workedFrom(a, at);
+  if (a.status === 'queued' || !from) return 'about to start';
   const step = a.role === 'executor' ? run.steps.find((s) => s.status === 'in_progress') : undefined;
   return [
-    `working for ${span(at - a.startedAt)}`,
+    `working for ${span(at - from)}`,
     step ? `on plan step ${step.id} of ${run.steps.length} (${oneLine(step.title, 80)})` : '',
     a.waiting ? oneLine(a.waiting, 160) : a.activity ? `now: ${oneLine(a.activity, 160)}` : a.lastEventAt ? `last action ${span(at - a.lastEventAt)} ago` : '',
   ]

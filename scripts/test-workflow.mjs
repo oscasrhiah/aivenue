@@ -36,6 +36,7 @@ const bundled = await build({
       export { draftInit, forNewConversations, forNextMessage, onceOnly, runPatch, withKept } from './packages/ui/src/draftInit';
       export { followUpGoal } from './packages/ui/src/followUp';
       export { reviewMarkdown } from './packages/ui/src/reviewText';
+      export { lastReset, resetTime, usedUp, whileWaiting, withWait } from './packages/core/src/quotaWait';
       export { msgTime, duration, waitKind, waitWord, askerOf, attention, attentionLabel, wfStatus, summaryWait, recentFolders, folderName, RECENT_FAILURE_MS } from './packages/ui/src/util';
       export { lowQuotas, quotaLeft, quotaText, quotaUsers } from './packages/ui/src/quota';
       export { UsageTracker } from './packages/core/src/usage';
@@ -679,6 +680,29 @@ test('訊息時間：今天只顯示時分；今年較早的加上月日；更�
   assert.match(W.msgTime(new Date(2025, 11, 31, 18, 45).getTime(), now), /^2025\/12\/31 18:45$/);
 });
 
+test('等哪一個重置：用完的那幾項裡最晚的，任何一項不知道時間就算不知道；已經重置過的、別的模型自己的不算；選項放在重試和換供應商後面', () => {
+  const now = new Date(2026, 11, 22, 22, 0).getTime();
+  const at = (h) => now + h * 3600000;
+  const w = (usedPercent, resetsAt, label) => ({ minutes: 300, usedPercent, resetsAt, label });
+  const counts = (model, ...windows) => W.usedUp(windows, model, now).length;
+  assert.equal(counts(undefined, w(100, at(1)), w(99.6, at(2)), w(99.4, at(3)), w(100), w(100, now)), 3);
+  assert.equal(counts('claude-sonnet-5-5', w(100, at(1), '每週額度（Opus）'), w(100, at(1), 'Weekly limit (Sonnet)')), 1);
+  assert.equal(counts('claude-opus-5-5', w(100, at(1), '每週額度（Opus）')), 1);
+  assert.equal(counts(undefined, w(100, at(1), '每週額度（Opus）')), 1, 'the model is not known: it may be that one');
+  assert.equal(counts('gemini-3.1-pro-high', w(100, at(1), 'Gemini Pro 共用額度（2 個模型）'), w(100, at(9), 'Claude / GPT-OSS 共用額度（4 個模型）'), w(100, at(9), 'Gemini 3 Flash')), 1);
+  assert.equal(counts('gpt-6-luna', w(100, at(1), '進階請求（每月）')), 1, 'its name says nothing about models');
+  assert.equal(W.lastReset([w(100, at(1)), w(100, at(70))]), at(70));
+  assert.equal(W.lastReset([w(100, at(1)), w(100)]), undefined);
+  assert.equal(W.lastReset([]), undefined);
+  assert.equal(W.resetTime(at(1.5), now), '23:30');
+  assert.equal(W.resetTime(at(11), now), '12/23 09:00');
+  assert.equal(W.resetTime(new Date(2027, 0, 2, 9, 5).getTime(), now), '2027/1/2 09:05');
+  const ids = (list) => W.withWait(list.map((id) => ({ id, label: id })), at(1)).map((o) => o.id).join();
+  assert.equal(ids(['retry', 'switch:a', 'switch:b', 'accept', 'abort']), 'retry,switch:a,switch:b,wait,accept,abort');
+  assert.equal(ids(['switch:a', 'raise', 'retry', 'abort']), 'switch:a,raise,retry,wait,abort');
+  assert.deepEqual(W.whileWaiting([{ id: 'switch:a', label: 'a' }, { id: 'retry', label: '重試' }]).map((o) => o.label), ['現在就試一次', 'a']);
+});
+
 // ---------- 剩餘額度：送出前的一行與供應商清單（packages/ui/src/quota.ts） ----------
 
 const quotaNow = new Date(2026, 11, 22, 22, 16).getTime();
@@ -1108,6 +1132,9 @@ test('list_agents：正在做事的排前面，寫出誰派的、現在在做什
   );
   // The implementer's view: its own sub-agents are said to be its own, with what one waits for.
   assert.match(W.agentsList(run, 'impl1', at), /sub1 — sub-agent \(opencode\) "Write expense tests", started by you: working for 3 min; Waiting for: port 3000/);
+  // One whose account has no quota until later is not "about to start".
+  const reset = { ...run, agents: { ...run.agents, sub1: { ...run.agents.sub1, status: 'queued', resetsAt: at } } };
+  assert.match(W.agentsList(reset, 'impl1', at), /started by you: waiting for a quota reset at 1970-01-12T13:46:40\.000Z/);
   // Whom the implementer may ask although they are not working now: the planner and the code reviewer (no plan reviewer here).
   assert.match(W.agentsList(run, 'impl1', at), /\n\nYOU CAN ALSO ASK "planner", "code_reviewer" \(send_message, kind "question"\): a short turn in that role's place answers\.$/);
   run.agents.ans1.status = 'running';
