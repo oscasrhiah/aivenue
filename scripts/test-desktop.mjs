@@ -34,7 +34,14 @@ async function start(o = {}) {
     whenReady: async () => undefined,
     getVersion: () => '0.4.3',
     getName: () => 'Aivenue',
-    quit: () => d.did.push('quit'),
+    // As Electron does it: the windows close (without window-all-closed), then will-quit may still hold it up.
+    quit: () => {
+      app.emit('before-quit');
+      if (d.win && !d.win.gone && !d.win.close(true)) return;
+      let kept = false;
+      app.emit('will-quit', { preventDefault: () => (kept = true) });
+      if (!kept) d.did.push('quit');
+    },
   });
   class BrowserWindow extends EventEmitter {
     focused = true;
@@ -63,13 +70,14 @@ async function start(o = {}) {
       this.alive();
       d.did.push(`flash ${on}`);
     }
-    close() {
+    close(quitting) {
       let kept = false;
       this.emit('close', { preventDefault: () => (kept = true) });
-      if (kept) return;
+      if (kept) return false;
       this.gone = true;
       this.emit('closed');
-      app.emit('window-all-closed');
+      if (!quitting) app.emit('window-all-closed');
+      return true;
     }
   }
   class Notification extends EventEmitter {
@@ -97,7 +105,7 @@ async function start(o = {}) {
       shell: {},
     },
     '@aivenue/core': {
-      startHub: async ({ hooks }) => ((d.hooks = hooks), { url: 'http://x', uiUrl: 'http://x/', closeQuestion: () => d.question, close: async () => void d.did.push('hub closed') }),
+      startHub: async ({ hooks }) => ((d.hooks = hooks), { url: 'http://x', uiUrl: 'http://x/', closeQuestion: () => d.question, close: async () => (d.did.push('hub closed'), d.closing) }),
     },
   };
   new Function('require', 'module', 'exports', '__dirname', bundled.outputFiles[0].text)(createRequire(import.meta.url), { exports: {} }, {}, 'dist');
@@ -180,6 +188,23 @@ test('桌面版：有工作流在執行時，關閉視窗先問一次；取消�
     d.win.close();
     assert.deepEqual([d.win.gone, d.asked.length], [true, 0], what);
   }
+  // Ctrl+C, a kill or a logout: Electron closes the window itself, without window-all-closed. The hub closes first all the
+  // same (its agents end, the files with keys go); asked once more meanwhile, the app goes at once.
+  d = await start();
+  d.question = question;
+  let over;
+  d.closing = new Promise((r) => (over = r));
+  d.app.quit();
+  await tick();
+  assert.deepEqual([d.win.gone, d.asked.length, d.did.slice(-1)], [true, 0, ['hub closed']]);
+  over();
+  await tick();
+  assert.deepEqual(d.did.slice(-2), ['hub closed', 'quit']);
+  d = await start();
+  d.closing = new Promise(() => undefined);
+  d.app.quit();
+  d.app.quit();
+  assert.deepEqual(d.did.slice(-2), ['hub closed', 'quit']);
   d = await start();
   d.question = question;
   d.win.close();

@@ -62,8 +62,8 @@ async function open() {
   if (!page) throw new Error('the app shows no page (attention-app.log)');
   const at = new URL(page.url);
   const c = await connect(at.port, at.searchParams.get('token'));
-  // The main process: the one of this folder without --type=.
-  const pid = await until(() => spawnSync('pgrep', ['-af', `^${APP}/aivenue`], { encoding: 'utf8' }).stdout.split('\n').filter((l) => l && !l.includes(' --type=')).map((l) => Number(l.split(' ')[0]))[0]);
+  // The main process: the one of this folder without --type=. (Not with pgrep -f: that reads the folder's name as a pattern.)
+  const pid = await until(() => Number(spawnSync('ps', ['-ww', '-eo', 'pid=,args='], { encoding: 'utf8' }).stdout.split('\n').map((l) => l.trim()).find((l) => `${l} `.replace(/^\d+ +/, '').startsWith(`${APP}/aivenue `) && !l.includes(' --type='))?.split(' ')[0]));
   const win = await until(() => windowsOf(pid)[0], 20_000);
   if (!win) throw new Error('the app has no window');
   app = { ...c, pid, win };

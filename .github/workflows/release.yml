@@ -2,12 +2,12 @@
 # variable RELEASE_LINUX is 'true', and publishes them as a GitHub Release. Runs on a pushed v* tag, or by hand
 # (workflow_dispatch) for a given tag. Linux stays off until a release has been accepted on Linux (memory lock and
 # the main flow); the release then has no Linux package.
-# The type check and the tests run on Windows beside it (windows-checks.yml). The repository variable RELEASE_CHECKS
-# decides what they mean for the release:
-#   not set (now)  the release does not wait for them, and a failure stops nothing: these tests have not passed on
-#                  GitHub's Windows yet. It shows as a red "checks" job in this run.
-#   'true'         the release is made only after they passed. Set it (Settings → Secrets and variables → Actions →
-#                  Variables) once "Windows checks", started by hand from the Actions page, has passed.
+# The type check and the tests on Windows (windows-checks.yml) run for a pushed tag too. The repository variable
+# RELEASE_CHECKS decides what they mean for the release:
+#   not set (now)  they are a run of their own ("Windows checks" on the Actions page): the release does not wait for them
+#                  and a failure stops nothing, for these tests have not passed on GitHub's Windows yet.
+#   'true'         they run here, and the release is made only after they passed. Set it (Settings → Secrets and
+#                  variables → Actions → Variables) once a run of "Windows checks" has passed.
 name: Release
 
 on:
@@ -120,15 +120,8 @@ jobs:
           path: release/aivenue-vscode.vsix
           if-no-files-found: error
 
-  # The same checks under two names, one of which is skipped: a job the release `needs` is always waited for, whatever
-  # its condition says of the result, so the checks that must not hold it up are a job it does not name.
-  checks:
-    needs: version
-    if: ${{ vars.RELEASE_CHECKS != 'true' }}
-    uses: ./.github/workflows/windows-checks.yml
-    with:
-      ref: ${{ needs.version.outputs.sha }}
-
+  # (Not here when the release does not wait for them: a run is over, and a second release of the same tag begins, only
+  # when all of its jobs are.)
   required_checks:
     needs: version
     if: ${{ vars.RELEASE_CHECKS == 'true' }}

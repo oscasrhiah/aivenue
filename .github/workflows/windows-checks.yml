@@ -1,9 +1,13 @@
-# The type check and the whole test suite on Windows. Nothing is built, tagged or published here. Started by hand
-# (Actions → Windows checks → Run workflow, on any branch or tag; GitHub shows the button once this file is on the
-# default branch), or called by release.yml for the commit it releases.
+# The type check and the whole test suite on Windows. Nothing is built, tagged or published here. Runs for every pushed
+# v* tag, or by hand (Actions → Windows checks → Run workflow, on any branch or tag; GitHub shows the button once this
+# file is on the default branch). With the repository variable RELEASE_CHECKS set to 'true' release.yml calls it instead
+# and waits for it.
 name: Windows checks
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -17,6 +21,8 @@ permissions:
 
 jobs:
   windows:
+    # A tag pushed while the release waits for the checks: only the call from release.yml (it gives a ref) runs them.
+    if: ${{ inputs.ref || github.event_name != 'push' || vars.RELEASE_CHECKS != 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:

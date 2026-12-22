@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess, type ExecFileSyncOptionsWithStringEncoding, type SpawnOptions } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -54,7 +54,10 @@ function readLoginShellPath(): string[] {
   shellPathCache = [];
   try {
     const shell = process.env.SHELL || '/bin/bash';
-    const out = execFileSync(shell, ['-ilc', 'printf "__AIVENUE__%s__AIVENUE__" "$PATH"'], { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] });
+    // In a session of its own: an interactive shell takes the terminal Aivenue was started from, and a second one at that
+    // moment stops all that runs in it. And it does not listen to SIGTERM.
+    const own: ExecFileSyncOptionsWithStringEncoding & { detached: boolean } = { encoding: 'utf8', timeout: 3000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'ignore'], detached: true };
+    const out = execFileSync(shell, ['-ilc', 'printf "__AIVENUE__%s__AIVENUE__" "$PATH"'], own);
     const m = /__AIVENUE__(.*)__AIVENUE__/.exec(out);
     if (m) shellPathCache = m[1].split(':').filter(Boolean);
   } catch {

@@ -40,6 +40,11 @@ function processes() {
   const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, $_.Name }"], { encoding: 'utf8', windowsHide: true });
   return out.trim().split(/\r?\n/).map((l) => l.match(/^(\d+) (\d+) (.*)$/)).filter(Boolean).map((m) => [Number(m[1]), Number(m[2]), m[3]]);
 }
+/** Which of these (from below()) still run: by PID and command, so no other program that got the PID meanwhile. */
+function still(list) {
+  const now = new Map(processes().map(([pid, , cmd]) => [pid, cmd.slice(0, 100)]));
+  return list.filter((p) => now.get(p.pid) === p.cmd);
+}
 /** What still runs below a process. */
 function below(root) {
   const all = processes();
@@ -56,7 +61,8 @@ function below(root) {
 function prepare(dir) {
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
-  const beat = (name) => `const beat = () => require('fs').writeFileSync(__dirname + '/beat-${name}.txt', process.pid + ' ' + Date.now()); beat(); setInterval(beat, 500); setTimeout(() => process.exit(0), 1200000);`;
+  // (Put in place whole: it is read while it is written. Windows refuses that at times; the next one is half a second away.)
+  const beat = (name) => `const beat = () => { const fs = require('fs'), f = __dirname + '/beat-${name}.txt'; try { fs.writeFileSync(f + '.tmp', process.pid + ' ' + Date.now()); fs.renameSync(f + '.tmp', f); } catch {} }; beat(); setInterval(beat, 500); setTimeout(() => process.exit(0), 1200000);`;
   fs.writeFileSync(path.join(dir, 'keep.js'), beat('keep') + '\n');
   fs.writeFileSync(path.join(dir, 'shared.js'), beat('shared') + '\n');
   fs.writeFileSync(path.join(dir, 'stubborn.js'), `process.on('SIGTERM', () => {}); process.on('SIGHUP', () => {}); ${beat('stubborn')}\n`);
@@ -65,7 +71,7 @@ function prepare(dir) {
 const beatOf = (dir, name) => {
   try {
     const [pid, at] = fs.readFileSync(path.join(dir, `beat-${name}.txt`), 'utf8').split(' ').map(Number);
-    return { pid, at };
+    return pid > 1 && at ? { pid, at } : undefined; // (ending PID 0 would end this check and all around it)
   } catch {
     return undefined;
   }
@@ -122,6 +128,7 @@ const call = (method, params) => new Promise((resolve, reject) => (pending.set(+
 const info = await call('host.info').catch(() => ({}));
 log('hub', port, 'version', info.version, 'build', info.build, CONTROL ? '(control)' : '');
 const started = new Set();
+let leftOver = [];
 let judged = false;
 for (let n = 1; n <= TRIES && !judged; n++) {
   const dir = path.join(OUT, `stop-work-${n}`);
@@ -136,10 +143,12 @@ for (let n = 1; n <= TRIES && !judged; n++) {
     run = await call('workflows.get', { id });
     for (const b of ['keep', 'hold', 'shared', 'stubborn']) if (beatOf(dir, b)) started.add(beatOf(dir, b).pid);
     ready = ['hold', 'shared', 'stubborn'].every((b) => beatOf(dir, b)) && (run.processes ?? []).some((p) => p.cleanup === 'keep' && p.pid === beatOf(dir, 'keep')?.pid);
-    if (ready || !['running', 'paused', 'waiting_human'].includes(run.status)) break;
+    // (Nothing here asks the user anything: a question means that OpenCode is missing or cannot answer.)
+    if (ready || run.status !== 'running') break;
   }
   if (!ready) {
-    log(`attempt ${n}: the agent did not follow the steps (${run.status}); stopping it`);
+    const why = [...(run.log ?? [])].reverse().find((l) => l.level === 'error' || l.level === 'warn')?.text ?? '';
+    log(`attempt ${n}: the agent did not follow the steps (${run.status}${why && `: ${why.slice(0, 200)}`}); stopping it`);
     await call('workflows.cancel', { id }).catch(() => undefined);
     await sleep(6000);
     for (const pid of started) if (alive(pid)) process.kill(pid, 'SIGKILL');
@@ -167,7 +176,9 @@ for (let n = 1; n <= TRIES && !judged; n++) {
   const goesOn = (b) => beatOf(dir, b).at > first[b].at || alive(beatOf(dir, b).pid);
   const left = ['hold', 'shared', 'stubborn'].filter(goesOn);
   const keep = beatOf(dir, 'keep').pid;
-  const rest = below(hub.pid).filter((p) => p.pid !== keep && !/conhost/i.test(p.cmd));
+  // Also what is no longer below Aivenue: a CLI whose launcher has ended belongs to the system on Linux.
+  const rest = [...below(hub.pid), ...still(before)].filter((p, i, all) => p.pid !== keep && !/conhost/i.test(p.cmd) && all.findIndex((x) => x.pid === p.pid) === i);
+  leftOver = rest;
   fs.writeFileSync(path.join(OUT, `stop-attempt-${n}.json`), JSON.stringify({ workflow: id, control: CONTROL, statusMs, left, rest, before, keepAlive: goesOn('keep'), version: info }, null, 1));
   fs.writeFileSync(path.join(OUT, `stop-run-${n}.json`), JSON.stringify(run, null, 1));
   if (CONTROL) {
@@ -185,7 +196,7 @@ for (let n = 1; n <= TRIES && !judged; n++) {
   }
 }
 if (!judged) say(false, `the agent followed the steps within ${TRIES} attempts (nothing about Aivenue was tested)`);
-for (const pid of started) if (alive(pid)) process.kill(pid, 'SIGKILL');
+for (const pid of [...still(leftOver).map((p) => p.pid), ...started]) if (alive(pid)) process.kill(pid, 'SIGKILL');
 ws.close();
 hub.kill('SIGTERM');
 await sleep(1500);

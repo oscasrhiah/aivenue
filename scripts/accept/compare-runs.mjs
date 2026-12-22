@@ -9,9 +9,10 @@ import * as fs from 'node:fs';
 const [a, b] = process.argv.slice(2).map((f) => fs.readFileSync(f, 'utf8'));
 const totals = (s) => Object.fromEntries(['tests', 'pass', 'fail', 'skipped', 'todo'].map((k) => [k, Number([...s.matchAll(new RegExp(`^ℹ ${k} (\\d+)`, 'gm'))].at(-1)?.[1] ?? -1)]));
 // Test lines at every level (the depth is part of the key), without the duration. The recap of failing tests at the
-// end of a report repeats each failure, so it is left out.
+// end of a report repeats each failure, so it is left out: npm test has one report for each of its processes, and
+// repeats the failed ones at its end.
 const lines = (s) => {
-  const body = s.split(/^✖ failing tests:$/m)[0];
+  const body = s.split(/^(?==== )/m).filter((p) => !p.startsWith('=== FAILED')).map((p) => p.split(/^✖ failing tests:$/m)[0]).join('');
   const m = new Map();
   for (const x of body.matchAll(/^((?:  )*)([✔✖﹣]) (.+?) \([\d.]+ms\)( # (.*))?\s*$/gm)) {
     const status = x[2] === '﹣' ? 'skip' : x[5] && /^TODO\b/.test(x[5]) ? 'todo' : x[2] === '✔' ? 'pass' : 'fail';

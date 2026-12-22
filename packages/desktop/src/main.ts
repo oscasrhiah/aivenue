@@ -176,8 +176,14 @@ if (!app.requestSingleInstanceLock()) {
     await win.loadURL(hub.uiUrl);
   });
 
-  app.on('window-all-closed', async () => {
-    await hub?.close();
-    app.quit();
+  app.on('window-all-closed', () => app.quit());
+  // Whichever way the app ends, the hub closes first. (Ctrl+C in its terminal, a kill or a logout close the windows without
+  // window-all-closed.) Asked to end again meanwhile, it goes at once.
+  app.on('will-quit', (e) => {
+    if (!hub) return;
+    e.preventDefault();
+    const closing = hub.close();
+    hub = undefined;
+    void closing.catch(() => undefined).then(() => app.quit());
   });
 }

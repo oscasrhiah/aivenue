@@ -40,10 +40,11 @@ if [ "$V" = "$WANTV" ]; then say "PASS  version is the expected $V"; else say "F
 
 step npm-ci npm ci
 step typecheck npm run typecheck
-# Both test entry points, one after the other on the same checkout (each uses the whole machine).
-step test-npm env AIVENUE_TEST_VERBOSE=1 npm test
+# Both test entry points, one after the other on the same checkout (each uses the whole machine). In a session of their
+# own: an interactive shell that a test starts can otherwise stop everything in this terminal.
+step test-npm setsid -w env AIVENUE_TEST_VERBOSE=1 npm test
 say "      npm test: $(grep -E '^ℹ (tests|pass|fail|skipped|todo) ' "$R/test-npm.log" | tail -n 5 | tr '\n' ' ')"
-step test-direct sh -c 'node --test --test-reporter=spec scripts/test-*.mjs'
+step test-direct setsid -w sh -c 'node --test --test-reporter=spec scripts/test-*.mjs'
 say "      direct:   $(grep -E '^ℹ (tests|pass|fail|skipped|todo) ' "$R/test-direct.log" | tail -n 5 | tr '\n' ' ')"
 step test-compare node "$HERE/compare-runs.mjs" "$R/test-direct.log" "$R/test-npm.log"
 say "      $(grep -E '^test lines' "$R/test-compare.log")"
@@ -61,12 +62,15 @@ if [ ! -f "$PKG" ]; then say "FAIL  no package at $PKG"; else
   (AIVENUE_HOME="$OUT/home" setsid "$D/aivenue.sh" --remote-debugging-port="$PORT" > "$R/app.log" 2>&1 &)
   step capabilities env WANT_DATA_DIR="$OUT/home" WANT_VERSION="$WANTV" node "$HERE/capabilities-check.mjs" "$PORT" "$WANT" "$R" linux
   grep -E '^  (PASS|FAIL)' "$R/capabilities.log" | sed 's/^/      /' | tee -a "$SUM" > /dev/null
+  # Its processes, as "pid command". (Not with pgrep -f: that reads the folder's name as a pattern, and "(1)" is one.)
+  app() { ps -ww -eo pid=,args= | while read -r pid cmd; do case "$cmd" in "$D/aivenue"|"$D/aivenue "*) echo "$pid $cmd";; esac; done; }
   # Close the main process only (the one without --type=); it ends its own helper processes. Killing the helpers at the
   # same time makes the main process log "GPU process isn't usable" and abort.
-  MAIN=$(pgrep -af "^$D/aivenue" | grep -v -- ' --type=' | cut -d' ' -f1)
-  [ -n "$MAIN" ] && kill -TERM $MAIN 2>/dev/null; for _ in $(seq 1 15); do pgrep -f "^$D/aivenue" > /dev/null || break; sleep 1; done
-  pkill -KILL -f "^$D/aivenue" 2>/dev/null; sleep 1
-  if [ "$(pgrep -fc "^$D/aivenue")" = 0 ]; then say "PASS  app closed"; else say "FAIL  app processes left"; fi
+  MAIN=$(app | grep -v -- ' --type=' | cut -d' ' -f1)
+  if [ -n "$MAIN" ]; then
+    kill -TERM $MAIN 2>/dev/null; for _ in $(seq 1 15); do [ -z "$(app)" ] && break; sleep 1; done
+    if [ -z "$(app)" ]; then say "PASS  app closed"; else say "FAIL  app processes left"; app | cut -d' ' -f1 | xargs -r kill -KILL 2>/dev/null; fi
+  else say "FAIL  the app is not running any more"; fi
   if grep -q FATAL "$R/app.log"; then say "FAIL  app.log has a FATAL line"; else say "PASS  app.log has no FATAL line"; fi
 fi
 # 6. A real CLI (OpenCode only, a free model) waits for a small background job by ending its turn: Aivenue must wake it

@@ -17,7 +17,9 @@ const MUST = [
 /** Files in which every test runs on Linux, and what they need there. */
 const WHOLE = [['test-page.mjs', 6, 'a Chromium browser: set AIVENUE_BROWSER to its path'], ['test-linux-install.mjs', 1, ''], ['test-linux-install-faults.mjs', 1, '']];
 
-const log = fs.readFileSync(process.argv[2], 'utf8').split(/^✖ failing tests:$/m)[0];
+// Process by process ("=== scripts/test-page.mjs {…} (exit 0)" before each one's output): a failed one repeats its
+// failures under a line of its own, and the runner repeats its whole output at the end.
+const log = fs.readFileSync(process.argv[2], 'utf8').split(/^(?==== )/m).filter((p) => !p.startsWith('=== FAILED')).map((p) => p.split(/^✖ failing tests:$/m)[0]).join('');
 const lines = [...log.matchAll(/^\s*([✔✖﹣]) (.+?) \([\d.]+ms\)(?: # (.*))?\s*$/gm)].map((m) => ({ mark: m[1], name: m[2], why: m[3] ?? '' }));
 let fails = 0;
 const say = (ok, what) => (ok || fails++, console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${what}`));
@@ -26,7 +28,6 @@ const skipped = lines.filter((l) => l.mark === '﹣');
 for (const l of skipped.filter((x) => !FINE.some((f) => f.test(x.why)))) say(false, `skipped here: ${l.name} (${l.why || 'no reason given'})`);
 console.log(`  ${skipped.length} skipped in all`);
 for (const [what, name] of MUST) say(lines.some((l) => l.mark === '✔' && name.test(l.name)), `ran and passed: ${what}`);
-// The runner's log names each process' file: "=== scripts/test-page.mjs {…} (exit 0)".
 for (const [file, least, needs] of WHOLE) {
   const parts = log.split(/^=== /m).filter((p) => p.replace(/\\/g, '/').startsWith(`scripts/${file} `));
   const passed = parts.reduce((n, p) => n + [...p.matchAll(/^✔ /gm)].length, 0);
