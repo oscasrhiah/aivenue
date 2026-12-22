@@ -644,6 +644,45 @@ test('CLI 取消等核准的呼叫（自己的時限到了），或它的 bridge
   }
 });
 
+test('經由 bridge 使用的共用 MCP 工具：一次最多跑 10 分鐘，不是 SDK 預設的 60 秒；CLI 取消這次呼叫時，那個 MCP 伺服器也會收到', { timeout: 60_000 }, async () => {
+  const dir = tmp('proxy');
+  // A shared MCP server (stdio): "slow" answers after a second, "stuck" never does. It notes what it is asked and told.
+  const notes = path.join(dir, 'notes.txt');
+  const serverFile = path.join(dir, 'server.cjs');
+  fs.writeFileSync(serverFile, `const fs = require('fs');
+const say = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n');
+const note = (s) => fs.appendFileSync(${JSON.stringify(notes)}, s + '\\n');
+require('readline').createInterface({ input: process.stdin }).on('line', (l) => {
+  const { id, method, params } = JSON.parse(l);
+  if (method === 'initialize') say({ id, result: { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 's', version: '1' } } });
+  if (method === 'tools/list') say({ id, result: { tools: ['slow', 'stuck'].map((name) => ({ name, inputSchema: { type: 'object' } })) } });
+  if (method === 'tools/call') note('asked ' + params.name + ' ' + id);
+  if (method === 'tools/call' && params.name === 'slow') setTimeout(() => say({ id, result: { content: [{ type: 'text', text: 'done after a while' }] } }), 1000);
+  if (method === 'notifications/cancelled') note('cancelled ' + params.requestId);
+});`);
+  // In the bridge a minute passes in 0.3 seconds, so ten take 3: a limit of 60 seconds would end "slow" first.
+  const quick = path.join(dir, 'quick.cjs');
+  fs.writeFileSync(quick, "const real = globalThis.setTimeout; globalThis.setTimeout = (f, ms, ...a) => real(f, ms >= 60000 ? ms / 200 : ms, ...a);");
+  const { createServer } = await import('node:http');
+  const server = { name: 'shared', transport: 'stdio', command: process.execPath, args: [serverFile], env: {}, secretEnv: [], headers: {}, secretHeaders: [] };
+  const hub = createServer((req, res) => res.end(JSON.stringify(req.url === '/bridge/servers' ? { servers: [server] } : { tools: [] })));
+  await new Promise((r) => hub.listen(0, '127.0.0.1', r));
+  const cli = await bridgeOf(dir, { AIVENUE_URL: `http://127.0.0.1:${hub.address().port}`, AIVENUE_SESSION: 's', AIVENUE_PROXY: '1', NODE_OPTIONS: `--require ${JSON.stringify(quick.replace(/\\/g, '/'))}` });
+  try {
+    assert.deepEqual((await cli.listTools()).tools.map((x) => x.name), ['shared__slow', 'shared__stuck']);
+    const slow = await cli.callTool({ name: 'shared__slow', arguments: {} }).then((r) => r.content[0].text, (e) => `failed: ${e.message}`);
+    assert.equal(slow, 'done after a while');
+    // As the MCP SDK does it when a CLI's own limit passes, or its user stops the turn.
+    await assert.rejects(cli.callTool({ name: 'shared__stuck', arguments: {} }, undefined, { timeout: 400 }), /timed out/i);
+    const said = await until(() => /cancelled \d+/.test(fs.readFileSync(notes, 'utf8')) && fs.readFileSync(notes, 'utf8'), 'the shared server to be told', 2000);
+    assert.equal(/cancelled (\d+)/.exec(said)[1], /asked stuck (\d+)/.exec(said)[1]);
+  } finally {
+    await cli.close();
+    hub.closeAllConnections();
+    hub.close();
+  }
+});
+
 test('操作只執行一次，hub 重新啟動之後也一樣（操作紀錄存在資料資料夾）', async () => {
   const dir = tmp('oplog');
   let { hub, ep } = await sharedHub(dir);

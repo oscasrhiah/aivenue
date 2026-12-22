@@ -84,7 +84,8 @@ async function main() {
     const sep = name.indexOf('__');
     if (sep > 0) {
       const target = (await proxiedServers()).find((p) => p.name === name.slice(0, sep));
-      if (target) return target.client.callTool({ name: name.slice(sep + 2), arguments: req.params.arguments ?? {} });
+      // Ten minutes, as the CLIs that let a tool run long do (the SDK's own limit is one), and no longer than the CLI waits for it.
+      if (target) return target.client.callTool({ name: name.slice(sep + 2), arguments: req.params.arguments ?? {} }, undefined, { timeout: 600_000, signal: extra.signal });
     }
     try {
       // The CLI cancelled this call (its own time limit passed), or the bridge ends.
