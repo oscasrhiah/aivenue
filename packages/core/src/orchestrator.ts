@@ -3100,6 +3100,8 @@ export class Orchestrator {
         const notify = args.notify_when_done === true || undefined;
         list.push({ pid, purpose: String(args.purpose ?? '').slice(0, 200), cleanup, agentId: info.id, startedAt: now(), alive: pidAlive(pid), checkedAt: now(), log: str('log'), watchFile: str('watch_file'), expectedBytes: expected, notify });
         run.processes = list;
+        // (Aivenue had found it too, and asked for this.)
+        this.notices.set(info.id, (this.notices.get(info.id) ?? []).filter((n) => !n.includes(`track_process {pid: ${pid},`)));
         void this.markStart(run, list[list.length - 1]);
         const launchNote = await this.matchLaunch(run, info, pid, str('launch'));
         this.touch(run);

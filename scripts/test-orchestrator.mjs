@@ -1190,6 +1190,32 @@ test('agent 自己在背景開的程序：沒有 track_process 也會被找到�
   }
 });
 
+test('agent 登記背景程序時，Aivenue 已經先找到它了：回覆不會再要它登記一次；另一個還沒登記的照樣要它登記', { exclusive: true }, async () => {
+  const { orch, cwd } = setup();
+  const got = {};
+  const pids = [];
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => {
+        for (const log of ['one.log', 'two.log']) {
+          pids.push(shortJob(cwd, log, 'done', 60000));
+          a.onEvent({ seq: pids.length, ts: Date.now(), kind: 'tool', tool: { id: `bg${pids.length}`, name: 'bash', category: 'command', title: `nohup node build.js > ${log} 2>&1 & echo $!`, output: String(pids.at(-1)), status: 'ok' } }, false);
+          await until(() => o.runs.get(id).processes?.some((p) => p.pid === pids.at(-1)));
+        }
+        for (const [i, pid] of pids.entries()) got[i] = await o.callTool(secret, 'track_process', { pid, purpose: 'build', cleanup: 'aivenue', log: ['one.log', 'two.log'][i] });
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const { id } = orch.start(config(cwd, noPlan));
+  const r = await settle(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.match(got[0], new RegExp(`^Tracking process ${pids[0]}\\.`));
+  assert.ok(!got[0].includes(`track_process {pid: ${pids[0]},`), got[0]);
+  assert.ok(got[0].includes(`track_process {pid: ${pids[1]},`), got[0]);
+  assert.doesNotMatch(got[1], /must register/);
+});
+
 test('背景啟動找不到 PID：登記無關或已結束的程序不能抵銷它；印出的 PID 才算；前景誤判用 dismiss_launch 申報並留下未確認紀錄', { exclusive: true }, async () => {
   const { orch, cwd } = setup();
   // A job that already ended, whose PID its launch line printed.
