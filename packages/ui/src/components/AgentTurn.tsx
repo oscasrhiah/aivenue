@@ -1,10 +1,10 @@
 import { useMemo, useState, type ReactNode } from 'react';
-import { BookOpen, ChevronDown, ChevronRight, CircleCheck, CircleDashed, CircleHelp, CircleStop, CircleX, CornerDownRight, Hand, Handshake, Hourglass, LoaderCircle, MessageCircleQuestionMark, Network, Pause, Pin, RefreshCw, RotateCw, Ribbon, Square, TriangleAlert, Undo2, Wrench, X, type LucideIcon, Braces } from 'lucide-react';
+import { BookOpen, ChevronDown, ChevronRight, CircleCheck, CircleDashed, CircleHelp, CircleStop, CircleX, CornerDownRight, Hand, Handshake, Hourglass, LoaderCircle, MessageCircleQuestionMark, Network, Pause, Pin, RefreshCw, RotateCw, Ribbon, Square, TimerReset, TriangleAlert, Undo2, Wrench, X, type LucideIcon, Braces } from 'lucide-react';
 import { Ico } from '../icons';
 import type { AgentRunInfo, FailureKind, Handoff, IssueResponse, ObservedCheck, ProviderInfo, ReviewIssue, Round, WorkflowRun } from '../../../core/src/types';
 import { fileUrl, hub, useAgentEvents } from '../api';
 import { useT } from '../i18n';
-import { agentRole, cx, duration, firstLine, fullTime, saidOwner, modelLabel, providerName, similar, subTitle, turnEnd, waitWord } from '../util';
+import { agentRole, cx, duration, firstLine, fullTime, saidOwner, modelLabel, providerName, resetWord, similar, subTitle, turnEnd, waitWord, workedFrom } from '../util';
 import { Clamp } from './Clamp';
 import { SwitchProvider } from './RunTools';
 import { LiveFeed, Transcript, visible } from './Transcript';
@@ -446,7 +446,7 @@ function CopyRow({ text, label, children }: { text: string | (() => string); lab
 function TurnFacts({ run, agent }: { run: WorkflowRun; agent: AgentRunInfo }) {
   const t = useT();
   const snap = agent.snapshot;
-  const took = duration(t, agent.startedAt, turnEnd(run, agent), 1);
+  const took = duration(t, workedFrom(agent), turnEnd(run, agent), 1);
   const facts = [
     agent.startedAt ? t(`開始 ${fullTime(agent.startedAt)}`, `Started ${fullTime(agent.startedAt)}`) : '',
     agent.endedAt ? t(`結束 ${fullTime(agent.endedAt)}`, `ended ${fullTime(agent.endedAt)}`) : '',
@@ -766,8 +766,9 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
   // How long it took, from ten seconds up (the clock times are its tooltip and in its activity log); a turn that is over
   // counts to its end, never on to now.
   const end = turnEnd(run, agent) ?? Date.now();
-  const took = duration(t, agent.startedAt, end);
-  const tookS = agent.startedAt ? Math.max(0, Math.round((end - agent.startedAt) / 1000)) : undefined;
+  const from = workedFrom(agent);
+  const took = duration(t, from, end);
+  const tookS = from ? Math.max(0, Math.round((end - from) / 1000)) : undefined;
   const tookIso = tookS !== undefined ? `PT${tookS}S` : undefined;
   const when = agent.startedAt ? (agent.endedAt ? t(`開始 ${fullTime(agent.startedAt)}，結束 ${fullTime(agent.endedAt)}`, `Started ${fullTime(agent.startedAt)}, ended ${fullTime(agent.endedAt)}`) : t(`開始 ${fullTime(agent.startedAt)}`, `Started ${fullTime(agent.startedAt)}`)) : undefined;
   // Asked you a question (ask_user) and waits for the answer: Aivenue holds its turn (paused) until you answer below.
@@ -775,8 +776,12 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
   // Its state, coloured, only while it is not plainly done: running, waiting (an approval, your answer, a condition),
   // failed, stopped; paused and queued (not started yet) in grey, as the header says paused. A finished turn's first
   // line says how it ended.
+  // (Waiting for its account's quota to reset, also after its CLI failed on that: until when, in grey, since it goes on by itself.)
+  const resets = run.status === 'paused' ? undefined : agent.resetsAt;
   const state: TurnState | undefined =
-    agent.status === 'failed'
+    resets
+      ? { cls: 'muted', icon: TimerReset, label: resetWord(t, resets) }
+      : agent.status === 'failed'
       ? { cls: 'err', icon: CircleX, label: [t('失敗', 'Failed'), agent.failure && failureLabel(t, agent.failure.kind)].filter(Boolean).join(' · ') }
       : agent.status === 'cancelled'
         ? { cls: 'warn', icon: CircleStop, label: t('已停止', 'Stopped') }
@@ -848,7 +853,7 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
             </span>
           )}
           {state && (
-            <span className={cx('state-word', state.cls)} title={agent.failure && agent.status === 'failed' ? `${agent.failure.message}\n${agent.failure.action}` : undefined}>
+            <span className={cx('state-word', state.cls)} title={agent.failure && agent.status === 'failed' ? [agent.failure.message, !resets && agent.failure.action].filter(Boolean).join('\n') : undefined}>
               <Ico i={state.icon} size={14} className={state.spin ? 'spin' : undefined} /> {state.label}
             </span>
           )}
@@ -864,7 +869,7 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
                   <Ico i={Square} size={13} />
                 </button>
               )}
-              {((agent.role === 'subagent' && parentLive) || (agent.role !== 'subagent' && agent.role !== 'advisor' && running)) && (
+              {((agent.role === 'subagent' && parentLive) || (agent.role !== 'subagent' && agent.role !== 'advisor' && agent.status === 'running')) && (
                 <button className="icon-btn tiny" title={agent.role === 'subagent' ? t('用同樣的任務重跑，上層 agent 會收到通知', 'Run the same task again; its parent is told') : t('停下並重新派發這個角色', 'Stop and re-dispatch this role')} onClick={() => act('agents.rerun')} aria-label={agent.role === 'subagent' ? t('重跑', 'Run again') : t('重新派發', 'Re-dispatch')}>
                   <Ico i={RotateCw} size={13} />
                 </button>
@@ -986,7 +991,7 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
         {mine.length > 0 && <Approvals run={run} providers={providers} from={(id) => id === agent.id} />}
         {agent.role !== 'compactor' && <Outcome run={run} agent={agent} />}
         {agent.status === 'failed' && agent.error && <div className="tx-err"><Ico i={CircleX} size={14} /> {agent.error}</div>}
-        {agent.failure && agent.status === 'failed' && agent.failure.action && <div className="turn-note muted"><Ico i={CornerDownRight} size={14} /> {agent.failure.action}</div>}
+        {agent.failure && agent.status === 'failed' && agent.failure.action && !resets && <div className="turn-note muted"><Ico i={CornerDownRight} size={14} /> {agent.failure.action}</div>}
         {/* The details: always here, in the same place, for every card — named (what the checks and files point to) and
             said as what it did. */}
         <div className="turn-foot">
@@ -1097,7 +1102,9 @@ function BatchRow({ run, b, providers, open, onToggle, parentLive }: { run: Work
   const t = useT();
   const a = b.latest;
   const who = `${providerName(providers, a.provider)}${a.model ? ` · ${modelLabel(a.model)}` : ''}`;
-  const icon = { blocked: CircleX, running: LoaderCircle, stopped: CircleStop, done: CircleCheck }[b.state];
+  // (One that waits for a quota reset does not turn: it goes on by itself then.)
+  const works = b.state === 'running' && !a.resetsAt;
+  const icon = b.state === 'running' && !works ? TimerReset : { blocked: CircleX, running: LoaderCircle, stopped: CircleStop, done: CircleCheck }[b.state];
   // Only the latest attempt's trouble is a blocker; earlier failures are in the attempts behind the row.
   const why =
     b.state === 'blocked'
@@ -1113,7 +1120,7 @@ function BatchRow({ run, b, providers, open, onToggle, parentLive }: { run: Work
     <div className={cx('batch', b.state)} data-batch={b.attempts.map((x) => x.id).join(' ')}>
       <div className="batch-row">
         <button className="batch-main" onClick={onToggle} aria-expanded={open}>
-          <Ico i={icon} size={14} className={cx('batch-icon', b.state, b.state === 'running' && 'spin')} />
+          <Ico i={icon} size={14} className={cx('batch-icon', !a.resetsAt && b.state, works && 'spin')} />
           <span className="batch-title">{b.title}</span>
           <span className="batch-who muted">{who}</span>
           {b.attempts.length > 1 && <span className="batch-who muted">{t(`第 ${b.attempts.length} 次嘗試`, `attempt ${b.attempts.length}`)}</span>}

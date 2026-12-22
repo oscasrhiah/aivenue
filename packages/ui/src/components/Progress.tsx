@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Circle, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleMinus, CircleX, Hand, Lock, MessageCircleQuestionMark, Pause, RefreshCw, Signpost, Target, type LucideIcon } from 'lucide-react';
+import { ChevronDown, ChevronRight, Circle, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleMinus, CircleX, Hand, Lock, MessageCircleQuestionMark, Pause, RefreshCw, Signpost, Target, TimerReset, type LucideIcon } from 'lucide-react';
 import { Ico } from '../icons';
 import type { AgentRole, AgentRunInfo, ProviderInfo, StageKey, Verification, WorkflowRun } from '../../../core/src/types';
 import { saveSettings, useAppSettings, useT } from '../i18n';
-import { askerOf, cx, modelLabel, providerName, subTitle, waitWord } from '../util';
+import { askerOf, cx, modelLabel, providerName, resetWord, subTitle, waitWord } from '../util';
 import { batchCounts, runBatches, runOverview, stepState, verdictWords } from '../timeline';
 import { AgentWindow, GpuWindow, ProcessWindow, Window } from './DetailWindows';
 
@@ -313,6 +313,9 @@ export function blockers(run: WorkflowRun, providers: ProviderInfo[], t: ReturnT
     const who = askerOf(t, run, providers);
     const word = waitWord(t, 'question');
     out.push({ text: who ? t(`${word} ${who} 的問題`, `${word} to ${who}'s question`) : word, icon: MessageCircleQuestionMark, word });
+  } else if (run.pending?.auto) {
+    const word = resetWord(t, run.pending.auto.at);
+    out.push({ text: word, icon: TimerReset, word });
   } else if (run.pending) out.push({ text: `${waitWord(t, 'decision')} · ${run.pending.message}`, icon: Signpost, word: waitWord(t, 'decision'), rest: run.pending.message });
   // (Not those the agent no longer waits for: it went on.)
   const approvals = (run.approvals ?? []).filter((a) => !a.abandoned).length;

@@ -37,7 +37,7 @@ const bundled = await build({
       export { followUpGoal } from './packages/ui/src/followUp';
       export { reviewMarkdown } from './packages/ui/src/reviewText';
       export { lastReset, resetTime, usedUp, whileWaiting, withWait } from './packages/core/src/quotaWait';
-      export { msgTime, duration, waitKind, waitWord, askerOf, attention, attentionLabel, wfStatus, summaryWait, recentFolders, folderName, RECENT_FAILURE_MS } from './packages/ui/src/util';
+      export { msgTime, duration, resetAt, resetWord, waitKind, waitWord, askerOf, attention, attentionLabel, wfStatus, summaryWait, recentFolders, folderName, RECENT_FAILURE_MS } from './packages/ui/src/util';
       export { lowQuotas, quotaLeft, quotaText, quotaUsers } from './packages/ui/src/quota';
       export { UsageTracker } from './packages/core/src/usage';
       export { parseMarkdown, plain as mdPlain } from './packages/ui/src/markdown';
@@ -4171,6 +4171,7 @@ test('時間線的即時狀態：工具執行中只在原位顯示；結束後�
   assert.deepEqual(W.liveLine(run1, [tev(1, 'command', 'npm test', 'ok'), msg(2, 'done with tests')]), { kind: 'working' });
   assert.deepEqual(W.liveLine({ status: 'running', waiting: 'Waiting for your approval' }, [tev(1, 'command', 'rm -rf build', 'running')]), { kind: 'waiting', text: 'Waiting for your approval' });
   assert.equal(W.liveLine({ status: 'completed' }, [tev(1, 'command', 'npm test', 'running')]), undefined);
+  assert.deepEqual(W.liveLine({ status: 'queued', resetsAt: 1 }, []), { kind: 'paused' }, 'not "starting" while it waits for a quota reset');
   // Two calls at once: both are what runs now.
   assert.equal(W.liveLine(run1, [tev(1, 'command', 'npm run build', 'running'), tev(2, 'read', 'a.js', 'running')]).calls.length, 2);
   // Held up by the user: an approval it waits for, or the workflow paused — said as such, not as work going on.
@@ -4296,6 +4297,16 @@ test('等你處理的說法：問題、核准、其他決定各一個詞，頁�
   assert.equal(W.waitKind({ status: 'paused', approvals: [{ id: 'a' }] }), undefined);
   assert.equal(W.waitKind({ status: 'running', approvals: [] }), undefined);
   assert.equal(W.waitKind({ status: 'completed' }), undefined);
+  // Waiting for a quota reset: nothing for you to do. Said while no agent works; a question or an approval of yours goes first.
+  const at = new Date(2026, 11, 28, 9, 0).getTime();
+  const reset = { status: 'running', pending: { id: 'd', auto: { at, optionId: 'retry' } }, agents: { a: { status: 'paused' } } };
+  assert.equal(W.waitKind(reset), undefined);
+  assert.equal(W.resetAt(reset), at);
+  assert.equal(W.resetAt({ ...reset, agents: { a: { status: 'paused' }, b: { status: 'running' } } }), undefined);
+  assert.equal(W.resetAt({ ...reset, status: 'interrupted' }), undefined);
+  assert.deepEqual([W.waitKind({ ...reset, approvals: [{ id: 'a' }] }), W.resetAt({ ...reset, approvals: [{ id: 'a' }] })], ['approval', undefined]);
+  assert.equal(W.resetWord(zh, at), `等額度重置 ${W.msgTime(at)}`);
+  assert.equal(W.resetWord(tr, at), `Quota resets ${W.msgTime(at)}`);
   assert.deepEqual(['question', 'approval', 'decision'].map((k) => W.waitWord(zh, k)), ['等你回答', '等你核准', '等你決定']);
   assert.deepEqual(['question', 'approval', 'decision'].map((k) => W.waitWord(tr, k)), ['Waiting for your answer', 'Waiting for your approval', 'Waiting for your decision']);
   const providers = [{ spec: { id: 'opencode', name: 'OpenCode' } }];
@@ -4317,6 +4328,8 @@ test('☰ 的數字：等你處理（含等你核准）和一天內失敗的對�
     // Waiting for an approval: the workflow still runs.
     at('running', 0, 'approval'),
     at('running'),
+    // Waiting for a quota reset: it goes on by itself.
+    { ...at('running'), resumesAt: now + 1 },
     at('paused'),
     at('completed'),
     at('incomplete'),
@@ -4590,6 +4603,8 @@ test('長工作流的總覽：本輪狀態、子代理批次與背景程序分�
   assert.equal(W.runOverview(tr, { ...run, status: 'waiting_human', pending: { id: 'q', question: true } }, (a) => a.title)[0], 'Waiting for your answer');
   assert.equal(W.runOverview(tr, { ...run, status: 'running', approvals: [{ id: 'a' }] }, (a) => a.title)[0], 'Waiting for your approval');
   assert.deepEqual(W.runOverview(tr, { status: 'running', agents: {}, stages: {} }, (a) => a.title), ['This round is running']);
+  const reset = Date.now() + 1000;
+  assert.deepEqual(W.runOverview(tr, { status: 'running', agents: {}, stages: {}, pending: { auto: { at: reset } } }, (a) => a.title), [W.resetWord(tr, reset)]);
 });
 
 test('工作資料夾外的改動依資料夾收合：最多的資料夾先列；長指令在主線只顯示短名稱', () => {
@@ -5714,4 +5729,7 @@ test('工作面板的 agent：卡在你這邊時說明在等什麼，不寫正�
   assert.equal(W.doingNow(tr, { status: 'waiting_human', pending: { question: true } }, { ...a, status: 'paused' }), '等你回答');
   assert.equal(W.doingNow(tr, { status: 'waiting_human', pending: {} }, { ...a, status: 'paused' }), '已暫停');
   assert.equal(W.doingNow(tr, { status: 'paused' }, a), '已暫停');
+  const waits = { ...a, status: 'paused', resetsAt: Date.now() + 1000 };
+  assert.equal(W.doingNow(tr, { status: 'running' }, waits), W.resetWord(tr, waits.resetsAt));
+  assert.equal(W.doingNow(tr, { status: 'paused' }, waits), '已暫停');
 });

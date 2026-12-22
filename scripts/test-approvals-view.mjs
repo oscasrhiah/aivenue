@@ -76,6 +76,43 @@ test('agent 已經沒有在等的核准卡：寫明允許之後會怎樣，agent
   assert.doesNotMatch(html(inBatch), /推送：origin main/);
 });
 
+test('等額度重置的 agent：卡片寫等到幾點，不寫失敗、已暫停或啟動中，也不寫「改用其他供應商」；子 agent 那一列不轉圈；進度寫等到幾點，不算卡在你這裡；工作流暫停時照樣寫已暫停', () => {
+  const at = new Date();
+  at.setHours(23, 20, 0, 0);
+  const auto = { id: 'd', message: 'm', options: [], auto: { at: at.getTime(), optionId: 'retry' } };
+  const failure = { kind: 'quota', message: 'limit', action: '額度用完：不重試，改用其他供應商' };
+  const r = run([sub('a', { status: 'queued', resetsAt: at.getTime(), startedAt: undefined })], undefined);
+  Object.assign(r, { pending: auto });
+  Object.assign(r.agents.main, { status: 'failed', error: "You've hit your 5-hour limit", failure, resetsAt: at.getTime(), endedAt: 2 });
+  const h = html(r);
+  assert.match(h, /state-word muted[^>]*>[\s\S]*?lucide-timer-reset[\s\S]*?等額度重置 23:20/);
+  assert.match(h, /You&#x27;ve hit your 5-hour limit/, 'why it waits');
+  assert.doesNotMatch(h, /失敗|改用其他供應商|啟動中|排隊中/);
+  assert.match(h, /batch-title">Task a<[\s\S]*?batch-why">等額度重置 23:20/);
+  assert.doesNotMatch(h, /batch-icon[^"]*spin/);
+  assert.deepEqual(mod.exports.blockers(r, [], zh).map((b) => b.text), ['等額度重置 23:20']);
+  r.status = 'paused';
+  r.pending = undefined;
+  r.agents.main.status = 'paused';
+  assert.match(html(r), /已暫停/);
+  // The wait is over: as it was.
+  Object.assign(r, { status: 'running' });
+  Object.assign(r.agents.main, { status: 'failed', resetsAt: undefined });
+  assert.match(html(r), /失敗[\s\S]*改用其他供應商/);
+  // Before its turn it can be stopped, not re-dispatched (the hub refuses that).
+  Object.assign(r.agents.main, { status: 'queued', resetsAt: at.getTime(), failure: undefined, error: undefined, endedAt: undefined });
+  assert.match(html(r), /停止這個 agent/);
+  assert.doesNotMatch(html(r), /重新派發/);
+  // In the middle of it the time stands still, and is not part of how long it took.
+  const hours = 3 * 3600000;
+  Object.assign(r.agents.main, { status: 'paused', startedAt: Date.now() - hours - 65000, idle: { ms: 0, since: Date.now() - hours } });
+  assert.match(html(r), />1 分 5 秒</);
+  Object.assign(r.agents.main, { status: 'running', resetsAt: undefined, idle: { ms: hours } });
+  assert.match(html(r), /重新派發/);
+  Object.assign(r.agents.main, { status: 'completed', startedAt: 1, endedAt: 1 + hours + 65000 });
+  assert.match(html(r), />1 分 5 秒</);
+});
+
 test('沒有執行的對外動作：只有你拒絕的，標題照舊；有沒等到你回覆、或你太晚才允許的，換標題並逐項寫明原因，都能「改成允許並繼續」', () => {
   const list = (status, ...deniedActions) => renderToStaticMarkup(React.createElement(mod.exports.DeniedActions, { run: { ...run([]), status, deniedActions }, providers: [] }));
   const item = (id, o) => ({ id, agentId: 'main', kind: 'push', target: `t-${id}`, details: 'd', ts: 1, ...o });

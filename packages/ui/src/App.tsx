@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
-import { CircleX, Hand, LoaderCircle, Menu, MessageCircleQuestionMark, PanelLeftClose, Pause, Pencil, Plus, Search, Settings as SettingsIcon, Signpost, Trash2, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { CircleX, Hand, LoaderCircle, Menu, MessageCircleQuestionMark, PanelLeftClose, Pause, Pencil, Plus, Search, Settings as SettingsIcon, Signpost, TimerReset, Trash2, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useConnection, useHostInfo, useSettings, useThreads, type ThreadSummary } from './api';
 import logoLight from './assets/logo.svg';
 import logoDark from './assets/logo-dark.svg';
@@ -10,7 +10,7 @@ import { deleteConversation, MoreMenu } from './components/RunTools';
 import { saveSettings, SettingsProvider, useDarkTheme, useT } from './i18n';
 import { Chat } from './pages/Chat';
 import { Settings } from './pages/Settings';
-import { attention, attentionLabel, cx, matchesFilter, relativeDay, summaryWait, waitWord, wfStatus, type WaitKind } from './util';
+import { attention, attentionLabel, cx, matchesFilter, relativeDay, resetWord, summaryWait, waitWord, wfStatus, type WaitKind } from './util';
 import { Ico } from './icons';
 
 /** The app's logo: blue on a light page, the orange one on a dark page (the window icon matches, see i18n.tsx). */
@@ -117,7 +117,7 @@ const WAIT_ICON: Record<WaitKind, LucideIcon> = { question: MessageCircleQuestio
 
 /**
  * A conversation's state in its row, each its own shape: waiting for you (an answer, an approval, a decision: the same
- * word as its header) and failed with a word, running and paused by icon.
+ * word as its header), waiting for a quota reset (until when) and failed with a word, running and paused by icon.
  */
 function RowState({ w }: { w: ThreadSummary }) {
   const t = useT();
@@ -127,6 +127,12 @@ function RowState({ w }: { w: ThreadSummary }) {
     return (
       <span className="side-state warn">
         <Ico i={WAIT_ICON[wait]} size={14} /> {waitWord(t, wait)}
+      </span>
+    );
+  if (w.resumesAt)
+    return (
+      <span className="side-state reset">
+        <Ico i={TimerReset} size={14} /> {resetWord(t, w.resumesAt)}
       </span>
     );
   if (w.status === 'failed')
@@ -155,7 +161,7 @@ function SideRow({ w, active, onRename }: { w: ThreadSummary; active: boolean; o
   const st = wfStatus(t, w.status);
   const wait = summaryWait(w);
   const day = new Date(w.createdAt);
-  const about = [w.title, wait ? waitWord(t, wait) : st.label, w.messages > 1 && t(`${w.messages} 則訊息`, `${w.messages} messages`), w.cwd, `${day.getFullYear()}/${day.getMonth() + 1}/${day.getDate()}`].filter(Boolean).join('\n');
+  const about = [w.title, wait ? waitWord(t, wait) : w.resumesAt ? resetWord(t, w.resumesAt) : st.label, w.messages > 1 && t(`${w.messages} 則訊息`, `${w.messages} messages`), w.cwd, `${day.getFullYear()}/${day.getMonth() + 1}/${day.getDate()}`].filter(Boolean).join('\n');
   const [menu, setMenu] = useState(0);
   const live = w.status === 'running' || w.status === 'paused' || w.status === 'waiting_human';
   const remove = async () => {

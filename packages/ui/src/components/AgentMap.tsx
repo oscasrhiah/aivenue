@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { graphLookupsByTool, graphUsage } from '../../../core/src/graphUsage';
-import { ArrowLeft, CircleCheck, CircleDashed, CircleStop, CircleX, CornerDownRight, Hourglass, LoaderCircle, Pause, RotateCw, Square, X, type LucideIcon } from 'lucide-react';
+import { ArrowLeft, CircleCheck, CircleDashed, CircleStop, CircleX, CornerDownRight, Hourglass, LoaderCircle, Pause, RotateCw, Square, TimerReset, X, type LucideIcon } from 'lucide-react';
 import { Ico } from '../icons';
 import { Dialog } from './Kit';
 import type { AgentRunInfo, ProviderInfo, WorkflowRun } from '../../../core/src/types';
 import { hub, useAgentEvents } from '../api';
 import { failureLabel } from './AgentTurn';
 import { useT } from '../i18n';
-import { agentRole, agentStatus, cx, elapsed, firstLine, fmtTokens, modelLabel, providerColor, providerName, roleLabel, roleTone, subTitle } from '../util';
+import { agentRole, agentStatus, cx, elapsed, firstLine, fmtTokens, modelLabel, providerColor, providerName, resetWord, roleLabel, roleTone, subTitle, workedFrom } from '../util';
 import { Clamp } from './Clamp';
 import { isLive } from '../timeline';
 import { SwitchProvider } from './RunTools';
@@ -179,10 +179,10 @@ export const STATUS_ICON: Record<AgentRunInfo['status'], LucideIcon> = { queued:
 
 /** An agent's state as an icon and a word (not a coloured dot alone); also the detail windows' (DetailWindows.tsx). */
 export function Status({ t, agent, small }: { t: T; agent: AgentRunInfo; small?: boolean }) {
-  const st = agentStatus(t, agent.status);
+  const st = agent.resetsAt ? { label: resetWord(t, agent.resetsAt), cls: 'muted' } : agentStatus(t, agent.status);
   return (
     <span className={cx('state-word', st.cls, small && 'small')}>
-      <Ico i={STATUS_ICON[agent.status]} size={small ? 14 : 16} className={agent.status === 'running' ? 'spin' : undefined} />
+      <Ico i={agent.resetsAt ? TimerReset : STATUS_ICON[agent.status]} size={small ? 14 : 16} className={agent.status === 'running' ? 'spin' : undefined} />
       {st.label}
     </span>
   );
@@ -211,7 +211,7 @@ function Node({ t, agent, providers, onOpen }: { t: T; agent: AgentRunInfo; prov
       </div>
       <div className="am-node-meta muted num" title={[tokens > 0 ? `${fmtTokens(tokens)} tokens` : '', agent.stats.tools > 0 ? t(`${agent.stats.tools} 個動作`, `${agent.stats.tools} actions`) : '', files > 0 ? t(`改了 ${files} 個檔案`, `${files} file(s) changed`) : ''].filter(Boolean).join(t('，', ', ')) || undefined}>
         <Status t={t} agent={agent} small />
-        {agent.startedAt ? ` · ${elapsed(agent.startedAt, agent.endedAt)}` : ''}
+        {agent.startedAt ? ` · ${elapsed(workedFrom(agent), agent.endedAt)}` : ''}
       </div>
       {!main && (
         <div className="am-node-tags">
@@ -296,7 +296,7 @@ function Detail({ t, run, agent, providers, onOpen }: { t: T; run: WorkflowRun; 
           </div>
           <div>
             <dt>{t('耗時', 'Time')}</dt>
-            <dd className="num">{agent.startedAt ? elapsed(agent.startedAt, agent.endedAt) : '—'}</dd>
+            <dd className="num">{agent.startedAt ? elapsed(workedFrom(agent), agent.endedAt) : '—'}</dd>
           </div>
           {/* One figure per cell (they used to share one, wrapping): the total, then its parts, cache reads apart. */}
           {tokens && (
@@ -469,7 +469,7 @@ function AgentActions({ t, run, agent }: { t: T; run: WorkflowRun; agent: AgentR
           <Ico i={Hourglass} size={14} /> {agent.waiting}
         </div>
       )}
-      {agent.failure && agent.status !== 'completed' && (
+      {agent.failure && agent.status !== 'completed' && !agent.resetsAt && (
         <div className="small warn-text">
           {failureLabel(t, agent.failure.kind)}{t('：', ': ')}{agent.failure.action}
         </div>

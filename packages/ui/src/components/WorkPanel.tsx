@@ -1,11 +1,11 @@
 import { useRef, useState, type ReactNode } from 'react';
-import { CircleCheck, CircleX, FileMinus, FilePen, FilePlus, Folder, Hourglass, LoaderCircle, X, type LucideIcon } from 'lucide-react';
+import { CircleCheck, CircleX, FileMinus, FilePen, FilePlus, Folder, Hourglass, LoaderCircle, TimerReset, X, type LucideIcon } from 'lucide-react';
 import { Ico } from '../icons';
 import type { AgentRunInfo, ProviderInfo, TrackedProcess, WorkflowRun } from '../../../core/src/types';
 import { fileUrl, hub } from '../api';
 import { useT } from '../i18n';
 import { doingNow, isLive, procAlive, type WorkFile, type workItems } from '../timeline';
-import { agentRole, agentStatus, cx, elapsed, folderName, modelLabel, providerName, subTitle, turnEnd } from '../util';
+import { agentRole, agentStatus, cx, elapsed, folderName, modelLabel, providerName, resetWord, subTitle, turnEnd, workedFrom } from '../util';
 import { cameBack, STATUS_ICON } from './AgentMap';
 import { AgentWindow, ProcessWindow } from './DetailWindows';
 import { useOverlayKeys } from './Kit';
@@ -106,12 +106,12 @@ export function WorkPanel({ run, items, providers, onImage, onOpen, onClose, ove
   const agent = (a: AgentRunInfo) => (
     <Row
       key={a.id}
-      icon={STATUS_ICON[a.status]}
-      state={agentStatus(t, a.status).label}
+      icon={a.resetsAt ? TimerReset : STATUS_ICON[a.status]}
+      state={a.resetsAt ? resetWord(t, a.resetsAt) : agentStatus(t, a.status).label}
       spin={a.status === 'running'}
       name={a.role === 'subagent' ? subTitle(a) : agentRole(t, a)}
       sub={isLive(a) ? doingNow(t, run, a) : cameBack(a, 100)}
-      side={elapsed(a.startedAt, turnEnd(run, a))}
+      side={elapsed(workedFrom(a), turnEnd(run, a))}
       title={[`${providerName(providers, a.provider)}${a.model ? ` · ${modelLabel(a.model)}` : ''}`, a.brief ?? a.task].join('\n')}
       muted={!isLive(a)}
       onClick={() => onOpen({ agent: a.id })}

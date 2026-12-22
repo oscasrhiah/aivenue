@@ -67,6 +67,16 @@ test('回到問題或決定時，選的答案、寫的文字與輸入到一半�
   assert.doesNotMatch(decide('d1'), /autofocus/i, 'coming back does not take the focus');
 });
 
+test('等額度重置的卡片：灰色、寫何時自己繼續，沒有一定要按的按鈕，也沒有意見欄；其他選項都在，工作流的狀態照執行中，輸入框可以送訊息', () => {
+  const options = [{ id: 'retry', label: '現在就試一次' }, { id: 'switch:codex', label: '改用 Codex' }, { id: 'raise', label: '調整上限', input: { min: 1, max: 100 } }, { id: 'abort', label: '停止工作流' }];
+  const card = (over) => draw(Decision, { run: run('r2', 'r1'), d: { id: 'a1', stage: 'run', message: 'Claude Code · 實作 在等額度重置，23:20 之後自己繼續。', options, allowText: false, ...over } });
+  const waits = card({ auto: { at: 1, optionId: 'retry' } });
+  assert.match(waits, /class="decision auto"[\s\S]*lucide-timer-reset[\s\S]*23:20 之後自己繼續/);
+  assert.match(waits, /現在就試一次[\s\S]*改用 codex[\s\S]*調整上限[\s\S]*停止工作流/);
+  assert.doesNotMatch(waits, /primary|textarea/);
+  assert.match(card({}), /class="decision"[\s\S]*class="btn primary"[^>]*>現在就試一次/, 'an ordinary question');
+});
+
 test('流程選單：標出目前用的；換過流程後第一項才叫「原本的設定」，寫的是換回去誰在裡面工作；會改到權限的寫出改成什麼；執行中說明獨立審查從下一則訊息起', () => {
   const providers = [{ spec: { id: 'claude', name: 'Claude Code' } }, { spec: { id: 'codex', name: 'Codex' } }];
   const own = { ...setup, permission: 'auto', verify: { enabled: true, by: 'planner' } };

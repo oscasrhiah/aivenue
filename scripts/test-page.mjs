@@ -18,13 +18,14 @@ const { Cdp, findBrowser, readPort } = mod.exports;
 const browser = findBrowser();
 const onPage = { skip: !browser && 'no Chromium-based browser' };
 
-/** The hub in the page (this function's text runs there). `window.saved`: every settings change asked for. */
+/** The hub in the page (this function's text runs there). `window.saved`: every settings change asked for; `window.asked`: every call. */
 function standInHub(data) {
   let socket;
   window.hub = data;
   window.saved = [];
+  window.asked = [];
   window.push = (topic, d) => setTimeout(() => socket.onmessage({ data: JSON.stringify({ push: { topic, data: d } }) }));
-  const lists = () => data.runs.map((r) => ({ id: r.id, threadId: r.id, title: r.config.title, status: r.status, waiting: r.waiting, createdAt: r.createdAt, updatedAt: r.updatedAt, cwd: r.config.cwd }));
+  const lists = () => data.runs.map((r) => ({ id: r.id, threadId: r.id, title: r.config.title, status: r.status, waiting: r.waiting, resumesAt: r.resumesAt, createdAt: r.createdAt, updatedAt: r.updatedAt, cwd: r.config.cwd }));
   const methods = {
     'host.info': () => ({ host: data.vscode ? 'vscode' : 'desktop', defaultCwd: '/work/app' }),
     'settings.get': () => data.settings,
@@ -59,6 +60,7 @@ function standInHub(data) {
     }
     send(text) {
       const { id, method, params } = JSON.parse(text);
+      window.asked.push([method, params]);
       let answer;
       try {
         answer = { id, result: methods[method]?.(params) ?? null };
@@ -193,6 +195,48 @@ test('對話多於 8 段時清單上方有篩選欄：比對標題與資料夾�
   assert.equal(await p.at(`${LIST}.split('|').length`), 11);
   await p.type('匯出');
   assert.equal(await p.until(`${LIST}.split('|').length < 11 && ${LIST}`), '今天|PDF 匯出');
+});
+
+test('等額度重置的對話：標題列和清單的那一列寫等到幾點，不是警告色，☰ 不算它；標題照樣看得到；輸入框可以送訊息、可以暫停；卡片用鍵盤就能按「現在就試一次」', onPage, async () => {
+  const at = new Date(NOW + 5 * DAY).setHours(9, 0, 0, 0);
+  const word = `等額度重置 ${new Date(at).getFullYear() === new Date().getFullYear() ? '' : `${new Date(at).getFullYear()}/`}${new Date(at).getMonth() + 1}/${new Date(at).getDate()} 09:00`;
+  const agent = { id: 'a', role: 'executor', provider: 'codex', depth: 0, status: 'failed', task: '', startedAt: NOW - 9000, endedAt: NOW - 1000, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] }, resetsAt: at };
+  const waits = chat('w', '把匯出改成 CSV', {
+    run: {
+      status: 'running', endedAt: undefined, createdAt: NOW - 3600000, resumesAt: at, agents: { a: agent }, timing: { waitingMs: 0, idleMs: 0, idleSince: NOW - 3600000 + 125000 },
+      stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'running', rounds: [{ n: 1, authorAgentId: 'a' }] } },
+      pending: { id: 'd1', stage: 'implement', message: 'Codex · 實作 在等額度重置', allowText: false, auto: { at, optionId: 'retry' }, options: [{ id: 'retry', label: '現在就試一次' }, { id: 'abort', label: '停止工作流' }] },
+    },
+  });
+  const data = () => ({ runs: structuredClone([waits, chat('x', '等你核准的那段', { run: { status: 'running', endedAt: undefined, waiting: 'approval' } })]) });
+  let p = await open(data(), { hash: '#/run/w' });
+  await p.until("!!document.querySelector('.decision.auto')");
+  const color = (sel) => p.at(`getComputedStyle(document.querySelector('${sel}')).color`);
+  assert.equal((await p.at("document.querySelector('.topbar .status').textContent")).trim(), word);
+  assert.equal((await p.at("document.querySelector('[href=\"#/run/w\"] .side-state').textContent")).trim(), word);
+  assert.match(await p.at("document.querySelector('[href=\"#/run/w\"]').title"), new RegExp(`^把匯出改成 CSV\n${word}\n`));
+  assert.equal(await color('.topbar .status'), await color('[href="#/run/x"] + .side-more .more-btn'), 'grey, like the other quiet words');
+  assert.notEqual(await color('[href="#/run/w"] .side-state'), await color('[href="#/run/x"] .side-state'));
+  assert.ok(await p.at("(([t]) => t.scrollWidth <= t.clientWidth)(document.querySelectorAll('[href=\"#/run/w\"] .side-item-title'))"), 'its title keeps its room');
+  // An hour ago it started, two minutes in it began to wait: the time stands still.
+  assert.equal(await p.at("document.querySelector('.run-time').textContent"), '2 分 5 秒');
+  // A message goes through; without one the button pauses.
+  assert.equal(await p.at("document.querySelector('.composer .send').getAttribute('aria-label')"), '暫停');
+  await p.click('.composer textarea');
+  await p.type('也要更新 README');
+  await p.press('Enter');
+  const asked = (method) => p.until(`window.asked.find(([m]) => m === '${method}')?.[1]`);
+  assert.deepEqual(await asked('workflows.say'), { id: 'w', text: '也要更新 README', attachments: [] });
+  await p.at("document.querySelector('.decision.auto button').focus()");
+  await p.press('Enter');
+  assert.deepEqual(await asked('workflows.decide'), { id: 'w', decisionId: 'd1', optionId: 'retry', text: '' });
+  // A side bar 290 px wide: nothing lies over anything else, and ☰ counts only the one that waits for the user.
+  p = await open(data(), { width: 290, hash: '#/run/w' });
+  await p.until("!!document.querySelector('.decision.auto')");
+  assert.equal(await p.at("document.querySelector('.menu-badge').textContent"), '1');
+  const [status, actions] = await p.at("['.topbar .status', '.topbar-actions'].map((s) => { const r = document.querySelector(s).getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; })");
+  assert.ok(status[2] <= actions[0] || status[1] >= actions[3] || status[3] <= actions[1], JSON.stringify({ status, actions }));
+  assert.ok(await p.at('document.documentElement.scrollWidth <= 290'));
 });
 
 test('進度面板記得上次的開合（桌面版和 VS Code 各自一份）：沒選過時寬視窗展開、窄視窗收合；工作流結束時自己收合不算選擇，看結束的工作流也不算；沒存成會恢復並說明', onPage, async () => {
