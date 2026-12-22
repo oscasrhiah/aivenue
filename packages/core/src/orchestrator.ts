@@ -1880,7 +1880,8 @@ export class Orchestrator {
       p.alive = d.alive;
       p.checkedAt = now();
       if (!d.alive) this.processEnded(run, p);
-      this.touch(run);
+      // Looked at, not changed: an old conversation must not look like a recent one.
+      this.touch(run, run.updatedAt);
     }
     return d;
   }
@@ -2325,6 +2326,24 @@ export class Orchestrator {
     return true;
   }
 
+  /**
+   * An external action was allowed and is recorded as done. The same one, denied or not answered before, leaves the list of
+   * those that were not done: "allow and continue" there would do it a second time. In an earlier message of the
+   * conversation its entry leads to this one instead.
+   */
+  private settleDenied(run: WorkflowRun, x: { kind: string; target: string; details: string }) {
+    const same = sameAsk('external_action', externalInput(x));
+    const thread = (r: WorkflowRun) => r.config.threadId ?? r.id;
+    for (const r of this.runs.values()) {
+      if (thread(r) !== thread(run)) continue;
+      const list = (r.deniedActions ?? []).filter((d) => !d.continuedIn && sameAsk('external_action', externalInput({ ...d, kind: normalizeKind(d.kind) })) === same);
+      if (!list.length) continue;
+      if (r === run) r.deniedActions = r.deniedActions!.filter((d) => !list.includes(d));
+      else for (const d of list) d.continuedIn = run.id;
+      this.touch(r, r === run ? now() : r.updatedAt);
+    }
+  }
+
   /** A stopped workflow goes on: what closeApprovals listed is open again, the card or the user's late "allow". */
   private reopenApprovals(run: WorkflowRun) {
     const list = (run.deniedActions ?? []).filter((d) => d.missed && !d.continuedIn);
@@ -2712,7 +2731,8 @@ export class Orchestrator {
           (run.sideEffects ??= []).push({ kind, target, details, agentId: info.id, ts: now(), ...(this.maybeUnread(info, call) ? { unsure: true } : {}) });
           this.touch(run);
         }
-        if (!d.allow) {
+        if (d.allow) this.settleDenied(run, { kind, target, details });
+        else {
           (run.deniedActions ??= []).push({ id: randomUUID().slice(0, 8), agentId: info.id, kind: input.command, target: input.target, details: input.details, note: d.message, ts: now() });
           this.touch(run);
         }

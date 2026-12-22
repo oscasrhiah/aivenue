@@ -5668,6 +5668,41 @@ test('工作流結束時沒等到回覆、或太晚才允許的對外動作：�
   assert.deepEqual(other.sideEffects.map((e) => [e.kind, e.target, e.details]), [['comment', 'o/r#1', 'Fixed in v2']]);
 });
 
+test('你先拒絕、agent 再問一次時又允許的對外動作：做完就離開被你拒絕的清單，不會讓你再做一次；別的動作照樣列著；上一則訊息拒絕、這一則才允許的，那裡改成連到這一則', async () => {
+  const { orch, cwd } = setup();
+  const COMMENT = { kind: 'comment', target: 'o/r#1', details: 'Fixed in the last push' };
+  /** Each request with your answer to it. */
+  const asks = (list) => async (o, secret) => {
+    const run = [...o.runs.values()].at(-1);
+    for (const [args, answer] of list) {
+      const said = o.callTool(secret, 'confirm_external_action', args);
+      if (answer) o.approve(run.id, (await until(() => run.approvals?.[0])).id, answer);
+      await said;
+    }
+    await o.callTool(secret, 'submit_work', { summary: 'done' });
+  };
+  // The details in other words the second time: for a push that is the same request (a comment is what it says).
+  fakeAgents(orch, { executor: [asks([[PUSH, 'deny'], [COMMENT, 'deny'], [{ ...COMMENT, details: 'Thanks' }, 'deny'], [{ ...PUSH, details: 'Push the 2 commits' }, 'allow'], [COMMENT, 'allow']])] });
+  const first = await finished(orch, orch.start(withSubs(cwd)).id);
+  assert.equal(first.status, 'completed', first.error);
+  assert.deepEqual(first.sideEffects.map((e) => e.details), ['Push the 2 commits', COMMENT.details]);
+  assert.deepEqual(first.deniedActions.map((d) => [d.kind, d.details]), [['comment', 'Thanks']]);
+  // It is still said that you had denied them.
+  assert.equal(first.log.filter((l) => /^(你拒絕了|You denied)/.test(l.text)).length, 3);
+
+  // A later message of the conversation: you tell the agent to do it after all, and allow it there.
+  const thanks = { ...COMMENT, details: 'Thanks' };
+  fakeAgents(orch, { executor: [asks([[thanks, 'allow'], [{ ...COMMENT, details: 'Bye' }, 'deny']])] });
+  const next = await finished(orch, orch.start(withSubs(cwd, { continueFrom: first.id, goal: 'post the thanks after all' })).id);
+  assert.equal(next.status, 'completed', next.error);
+  assert.deepEqual(first.deniedActions.map((d) => [d.details, d.continuedIn]), [['Thanks', next.id]], 'its button leads there instead of doing it again');
+  assert.equal(orch.continueDenied(first.id, first.deniedActions[0].id), next.id);
+  assert.deepEqual(next.deniedActions.map((d) => [d.details, d.continuedIn]), [['Bye', undefined]]);
+  // Another conversation is not touched, whatever is done in this one.
+  const other = await finished(orch, orch.start(withSubs(cwd)).id);
+  assert.deepEqual([other.deniedActions.length, first.deniedActions.length], [1, 1]);
+});
+
 test('停止時還沒回覆或太晚才允許的對外動作也列出；接續後回到卡片與「允許一次」，agent 再要求就接上，不再留在清單', async () => {
   const { orch, cwd } = setup();
   const got = {};
@@ -6304,6 +6339,21 @@ test('你停止一個背景程序：它和它開的程式結束，那一列立�
   } finally {
     endJobs([...(got.train ?? []), ...(got.server ?? [])]);
   }
+});
+
+test('打開已結束的背景程序的視窗：那一列改成已結束，但對話的最後更新時間不變，舊對話不會變成最近的', async () => {
+  const { orch, cwd } = setup();
+  fakeAgents(orch, {});
+  const r = await finished(orch, orch.start(implOnly(cwd)).id);
+  const [pid, worker] = await longJob(cwd, 'server');
+  r.processes = [{ pid, purpose: 'dev server', cleanup: 'keep', agentId: Object.keys(r.agents)[0], startedAt: Date.now(), alive: true }];
+  r.updatedAt = 1234;
+  endJobs([pid, worker]);
+  await until(() => !isRunning(pid));
+  assert.equal(orch.inspectProcess(r.id, pid).alive, false);
+  assert.deepEqual([r.processes[0].alive, !!r.processes[0].endedAt, r.updatedAt], [false, true, 1234]);
+  orch.d.store.flush();
+  assert.deepEqual([orch.summaries()[0].updatedAt, JSON.parse(fs.readFileSync(path.join(orch.d.store.dirOf(r.id), 'run.json'), 'utf8')).updatedAt], [1234, 1234]);
 });
 
 test('停止前先確認 PID 還是登記的那個程式：已經換成別的就不停、寫明原因，那一列改成已結束；舊版登記的看啟動時間是不是比登記晚；讀不到就不停', async () => {
