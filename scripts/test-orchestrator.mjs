@@ -3400,6 +3400,48 @@ test('開啟的階段都做完、只剩關掉的驗收：重新啟動後、按�
   }
 });
 
+test('驗收退回後，要接著做的 agent 還在等它帳號的額度時重新啟動，或停止後接續：由它接著做，不會把沒有改過的東西再驗收一次', async () => {
+  for (const outcome of ['defect', 'not_met']) {
+    const next = outcome === 'defect' ? 'executor' : 'planner';
+    for (const how of ['asked', 'waits', 'stopped']) {
+      const { q, windows } = quota(5);
+      const ids = ['fake', 'fake2'];
+      const caps = { fake: { '300:': 80 } };
+      const s = setup({ windows, caps, ids });
+      const ran = [];
+      // Sent back once; the account of the one who goes on is at its cap by then.
+      const script = (first) => ({
+        planner: [async (o, secret) => (ran.push('planner'), void (await o.callTool(secret, 'submit_plan', defaults.planner.args)))],
+        executor: [async (o, secret, a) => (ran.push('executor'), first || (ran.told = a.prompt), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))],
+        verifier: [async (o, secret) => (ran.push('verifier'), first && (q.used = 85), void (await o.callTool(secret, 'submit_verification', first ? verdict(outcome, false, outcome === 'defect' ? [{ id: 'V1', severity: 'major', title: 'the header is missing' }] : []) : verdict('met', true))))],
+      });
+      fakeAgents(s.orch, script(true));
+      const other = { provider: 'fake2' };
+      const id = s.orch.start(config(s.cwd, { plan: { enabled: outcome === 'not_met', author: { provider: 'fake' }, reviewer: null, maxRounds: 3, humanGate: false }, implement: { enabled: true, author: outcome === 'defect' ? { provider: 'fake' } : other, reviewer: null, maxRounds: 5, humanGate: false }, verify: { enabled: true, by: 'independent', verifier: other } })).id;
+      const r = await waitPending(s.orch, id);
+      const before = ran.length;
+      if (how === 'waits') {
+        s.orch.decide(id, r.pending.id, 'wait');
+        await until(() => r.pending?.auto);
+      }
+      let n = { ...s, id, r };
+      if (how === 'stopped') {
+        s.orch.cancel(id);
+        await finished(s.orch, id);
+      } else n = reopen({ ...s, id, r, q, windows }, { ids });
+      q.used = 5;
+      fakeAgents(n.orch, script(false));
+      if (how === 'stopped') n.orch.resumeInterrupted(id);
+      else assert.deepEqual(n.orch.autoResume(), [id]);
+      clockAt(n.orch, q.at + 60000);
+      assert.equal((await settle(n.orch, id)).status, 'completed', `${outcome}, ${how}: ${n.r.error ?? n.r.pending?.message}`);
+      assert.deepEqual(ran.slice(before), next === 'planner' ? ['planner', 'executor', 'verifier'] : ['executor', 'verifier'], `${outcome}, ${how}`);
+      assert.equal(n.r.stages.verify.rounds.length, 2);
+      if (outcome === 'defect') assert.match(ran.told, /the header is missing/, 'and it knows what to fix');
+    }
+  }
+});
+
 test('重新啟動時在等的是審查者的帳號：先等完，作者不會先開始；兩次重新啟動後，作者照樣知道自己交過什麼；卡片上能換審查者、調整上限；暫停過的等你按繼續', async () => {
   const roles = { implement: { enabled: true, author: { provider: 'fake2' }, reviewer: { provider: 'fake' }, maxRounds: 3, humanGate: false } };
   const waiting = () => outOfQuota({ config: structuredClone(roles) }, { executor: [{ tool: 'submit_work', args: { summary: 'slugs are lower case now' } }], code_reviewer: [{ error: LIMIT }] });

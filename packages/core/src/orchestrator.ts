@@ -766,7 +766,9 @@ export class Orchestrator {
       const st = run.stages[k];
       if (st && !order.includes(k) && (st.status === 'running' || st.status === 'pending')) st.status = k === 'plan' && run.plan ? 'approved' : 'skipped';
     }
-    const running = order.filter((k) => run.stages[k]?.status === 'running');
+    // (A verification that sent the work back is over: who has to go on may still wait for its account, not started yet.)
+    const sentBack = (run.stages.verify?.rounds.at(-1)?.route?.to ?? 'done') !== 'done';
+    const running = order.filter((k) => run.stages[k]?.status === 'running' && !(k === 'verify' && sentBack));
     // Several "running" (a re-plan after an earlier implementation): the one whose newest round started last.
     let stage = running.sort((a, b) => this.lastStart(run, b) - this.lastStart(run, a))[0] ?? order.find((k) => run.stages[k]?.status === 'pending');
     // Its work went with the isolated copy the user discarded: it is done again, whatever was found about it.
