@@ -98,8 +98,6 @@ test('額度重置的時間由畫面自己寫：問題、「等到…」的按�
   assert.match(draw(Decision, { run: run('r2', 'r1'), d: { ...d, timed: undefined, message: 'error {429}, 15:20 重置' } }), /error \{429\}, 15:20 重置/);
 });
 
-});
-
 test('套用過的隔離副本，檔案全部還原後寫「已套用，之後全部還原了」；有一個還沒還原、拿不回原樣，或取消還原後，照原本的說明', () => {
   const note = '已套用到你的專案（尚未 commit，可在 git 中檢視差異）';
   const card = (outputs, state = 'applied') => draw(WorktreeCard, { run: { ...run('r1'), status: 'completed', worktree: { state, note }, outputs } });
