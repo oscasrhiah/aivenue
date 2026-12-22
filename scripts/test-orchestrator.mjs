@@ -1798,6 +1798,57 @@ test('試跑只讀回自己那一份紀錄：其他正在跑的工作流在硬�
   other.orch.cancel(other.id);
 });
 
+test('交給 CLI 的 MCP 設定（裡面有金鑰）：App 與 VS Code 各放自己的資料夾；啟動時清空自己那一邊，關閉時當場刪除；舊版共用的資料夾只清一天以前的', async () => {
+  /** A hub whose agent works on, with its MCP configuration written where the runner is told to. */
+  const open = async (o) => {
+    const s = setup(o);
+    let file;
+    const going = new Promise((r) => {
+      fakeAgents(s.orch, {
+        executor: [
+          async (_orch, _secret, a) => {
+            fs.mkdirSync(a.tmpDir, { recursive: true });
+            fs.writeFileSync((file = path.join(a.tmpDir, 'mcp-1.json')), '{"env":{"KEY":"sk-secret"}}');
+            r();
+            await new Promise((res) => a.signal?.addEventListener('abort', res));
+            return { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: 'Cancelled' };
+          },
+        ],
+      });
+    });
+    s.orch.start(config(s.cwd, { verify: undefined, plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } }));
+    await going;
+    return { ...s, file };
+  };
+  const app = await open();
+  const vscode = await open({ dir: app.dir, host: 'vscode' });
+  assert.notEqual(path.dirname(app.file), path.dirname(vscode.file));
+  assert.ok(fs.existsSync(app.file), "VS Code starting leaves the app's alone: its CLI may be reading it");
+  // Closed as the hub closes: the VS Code service ends right after, so it is gone by then, not a moment later.
+  vscode.orch.suspendAll();
+  vscode.orch.shutdown();
+  assert.equal(fs.existsSync(vscode.file), false);
+  assert.ok(fs.existsSync(app.file));
+  // What versions before this one left in the folder both sides used: only what nobody uses any more, and only theirs.
+  const old = path.join(app.dir, 'home', 'tmp');
+  const daysAgo = new Date(Date.now() - 2 * 86400000);
+  for (const [name, at] of [['mcp-old.json', daysAgo], ['mcp-new.json', new Date()], ['playwright', daysAgo]]) {
+    if (name === 'playwright') fs.mkdirSync(path.join(old, name), { recursive: true });
+    else fs.mkdirSync(old, { recursive: true }), fs.writeFileSync(path.join(old, name), 'sk-secret');
+    fs.utimesSync(path.join(old, name), at, at);
+  }
+  // The app crashed (never closed) and starts again.
+  const again = setup({ dir: app.dir });
+  assert.equal(fs.existsSync(app.file), false);
+  assert.deepEqual(fs.readdirSync(old).sort(), ['mcp-new.json', 'playwright']);
+  // The connectivity test of a provider keeps its files there too.
+  const tested = new Promise((r) => (globalThis.__fakeAgent = async (a) => (r(a), { lastSeq: 1, exitCode: 0, resumed: false, finalText: 'AIVENUE_OK' })));
+  again.orch.testProvider('fake');
+  const a = await tested;
+  assert.equal(a.tmpDir, path.dirname(app.file));
+  assert.equal(path.dirname(a.cwd), a.tmpDir);
+});
+
 test('出問題時的詢問可以暫停工作流；按繼續就重試', async () => {
   const { orch, cwd } = setup();
   fakeAgents(orch, { executor: [{ error: "You've hit your 5-hour limit · resets 7:30pm (UTC) (exit code 1)" }, { error: 'still limited (exit code 1)' }, defaults.executor] });

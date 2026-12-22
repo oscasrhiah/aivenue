@@ -62,6 +62,7 @@ import { applyCarried, carriedState, earlierPlanBlock, earlierPlanTopic } from '
 import { batchCounts, runBatches } from './batches';
 import type { ProviderRegistry } from './providers/registry';
 import { RunStore } from './store';
+import { emptyTmp, openTmp } from './tmpFiles';
 import { differsFromCommit, normalizeReview, resolveReviewTarget, workspaceChanges, workspaceState, workspaceUnknown } from './reviewTarget';
 import { extractJson, parsePlan, parseReview, parseRulings, parseSkillUse, parseVerification, parseWork, planFromText, GRAPH_TOOLS, TOOL_DEFS, toolsForRole, unclassifiedNotice, OPTIONAL_CORRECTION, type ToolDef } from './hubTools';
 import { disputedIssues, limitHit, nextPhase, repeatedIssues, routeVerification } from './router';
@@ -445,7 +446,11 @@ export class Orchestrator {
   /** Runs stopped by a limit: they end as "incomplete". */
   private incompleteWhy = new Map<string, string>();
 
+  /** This hub's folder of temporary files (they may hold keys): emptied as it starts and as it closes. */
+  private tmpDir: string;
+
   constructor(private d: OrchestratorDeps) {
+    this.tmpDir = openTmp(d.dataDir, d.store.host);
     for (const r of d.store.loadAll()) this.runs.set(r.id, r);
     this.resources = new ResourceManager(d.dataDir, d.gpuQuery, d.gpuSmi);
     this.capTimer = setInterval(() => {
@@ -2395,7 +2400,7 @@ export class Orchestrator {
     const spec = this.d.registry.get(providerId);
     if (!spec) throw new Error(L(`未知的供應商：${providerId}`, `Unknown provider: ${providerId}`));
     const testId = 'test-' + randomUUID().slice(0, 8);
-    const dir = path.join(this.d.dataDir, 'tmp', testId);
+    const dir = path.join(this.tmpDir, testId);
     fs.mkdirSync(dir, { recursive: true });
     let mcpCalled = false;
     const secret = randomUUID();
@@ -2418,7 +2423,7 @@ export class Orchestrator {
           cwd: dir,
           mode: 'readonly',
           bridge: this.bridgeLaunch(secret),
-          tmpDir: path.join(this.d.dataDir, 'tmp'),
+          tmpDir: this.tmpDir,
           signal: AbortSignal.timeout(240000),
           auth,
           onEvent: (event, isUpdate) => {
@@ -2475,10 +2480,11 @@ export class Orchestrator {
     for (const r of live) this.cancel(r.id);
   }
 
-  /** Close every CLI kept running for later turns (app shutdown). */
+  /** Close every CLI kept running for later turns, and delete the files with keys (app shutdown). */
   shutdown() {
     clearInterval(this.capTimer);
     this.pool.closeAll();
+    emptyTmp(this.tmpDir);
   }
 
   private startList = (run: WorkflowRun) => path.join(this.d.store.dirOf(run.id), 'start-files.json');
@@ -3805,7 +3811,7 @@ export class Orchestrator {
         // The compactor works from its prompt alone: no Aivenue tools, no built-in tools where the CLI can turn them off.
         bridge: plain ? undefined : this.bridgeLaunch(secret),
         noTools: plain,
-        tmpDir: path.join(this.d.dataDir, 'tmp'),
+        tmpDir: this.tmpDir,
         signal: ac.signal,
         seqStart,
         auth,

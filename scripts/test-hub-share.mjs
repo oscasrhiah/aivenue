@@ -588,6 +588,8 @@ async function daemonScript(dir) {
       js: `globalThis.__fakeAgent = async (o) => {
   const fs = require('fs'), path = require('path');
   fs.appendFileSync(process.env.FAKE_LOG, 'turn\\n');
+  fs.mkdirSync(o.tmpDir, { recursive: true });
+  fs.writeFileSync(path.join(o.tmpDir, 'mcp-' + Date.now() + '.json'), 'sk-secret');
   const release = path.join(path.dirname(process.env.FAKE_LOG), 'release');
   while (!fs.existsSync(release) && !o.signal?.aborted) await new Promise((r) => setTimeout(r, 50));
   const done = { lastSeq: (o.seqStart ?? 0) + 1, exitCode: 0, resumed: false, finalText: 'done' };
@@ -632,6 +634,8 @@ test(
       child.unref();
     };
     const turns = () => fs.readFileSync(fakeLog, 'utf8').split('\n').filter(Boolean).length;
+    // The files with keys that turns were given.
+    const keys = () => fs.readdirSync(home, { recursive: true }).filter((f) => /mcp-\d+\.json$/.test(f)).length;
     const pids = [];
     try {
       // Two windows start at the same moment; each may start a hub. One serves both.
@@ -669,6 +673,7 @@ test(
       assert.notEqual(na.endpoint.pid, cha.endpoint.pid);
       // The interrupted workflow resumes once (one more turn), not once per window.
       await until(() => turns() === 2, 'the resumed turn', 20_000);
+      await until(() => keys() === 1, "only the running turn's file with keys (the one the crash left is gone)");
       fs.writeFileSync(path.join(dir, 'release'), '');
       const vb = new View(na.endpoint, 'win-b');
       await until(async () => (await status(vb, id)) === 'completed', 'completion', 20_000);
@@ -681,6 +686,7 @@ test(
       await until(() => !alive(na.endpoint.pid), 'the hub to stop after the last window', 15_000);
       assert.equal(fs.existsSync(endpointFile(home)), false);
       assert.equal(readEndpoint(home), undefined);
+      assert.equal(keys(), 0, 'it ended right after closing, and left no keys on the disk');
     } finally {
       for (const pid of pids) if (alive(pid)) process.kill(pid);
     }

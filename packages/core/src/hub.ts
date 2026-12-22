@@ -718,11 +718,15 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     close: () =>
       new Promise((resolve) => {
         // Stop agent processes so no CLI keeps running after the app exits; the workflows stay resumable.
-        orchestrator.suspendAll();
+        try {
+          orchestrator.suspendAll();
+        } finally {
+          // Also when saving failed (a full disk): the files with keys go.
+          orchestrator.shutdown();
+        }
         usage.flush();
         clearInterval(usageTimer);
         clearInterval(followTimer);
-        orchestrator.shutdown();
         extensions.shutdown();
         graphify.shutdown();
         codegraph.shutdown();
