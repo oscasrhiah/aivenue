@@ -941,6 +941,56 @@ test('等待中的背景程序：agent 不交結果結束這一輪，程序結�
   assert.equal(p.announced, true);
 });
 
+test('停止 agent 時它的 wait_for 正在跑檢查：檢查跟著結束；鎖到的 GPU 在確認時被停下就放開；CLI 只是不等這一次的，下一次呼叫重新檢查', async () => {
+  const { orch, cwd } = setup({ gpuQuery: () => gpuCsv(10) });
+  const signals = [];
+  let hold = true;
+  // Stands in for the check: runs until it is given up, or answers at once.
+  orch.resources.check = (_w, _cwd, gone) =>
+    new Promise((res) => {
+      signals.push(gone);
+      if (!hold) return res({ ok: true, output: 'ready' });
+      // (With a GPU asked for: it holds, then is looked at again under the lock.)
+      if (signals.length === 3) return res({ ok: true, output: 'ready' });
+      gone.addEventListener('abort', () => res(undefined));
+    });
+  const got = {};
+  let id;
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => {
+        const run = o.runs.get(id);
+        const cli = new AbortController();
+        const call = o.callTool(secret, 'wait_for', { check: 'test -f ready', interval_sec: 5 }, cli.signal);
+        await until(() => signals.length === 1);
+        cli.abort();
+        got.first = JSON.parse(await orSoon(call));
+        got.kept = [run.waits[0].state, run.waits[0].lastCheck];
+        hold = false;
+        got.second = JSON.parse((await o.callTool(secret, 'wait_for', { wait_id: got.first.wait_id })).split('\n')[0]);
+        hold = true;
+        const locks = o.callTool(secret, 'wait_for', { check: 'gpu free', gpus: 1 });
+        await until(() => signals.length === 4);
+        got.locked = o.resources.gpus()[0].lockedBy?.agentId;
+        got.running = signals[3].aborted;
+        o.stopAgent(id, Object.keys(run.agents)[0]);
+        got.stopped = [a.signal.aborted, signals[3].aborted];
+        await orSoon(locks);
+        got.after = o.resources.gpus()[0].lockedBy;
+        return { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: '已停止' };
+      },
+    ],
+  });
+  id = orch.start(implOnly(cwd)).id;
+  await until(() => orch.runs.get(id).pending);
+  assert.deepEqual([got.first.status, got.kept], ['waiting', ['waiting', undefined]]);
+  assert.equal(got.second.status, 'met');
+  assert.deepEqual([got.running, got.stopped], [false, [true, true]]);
+  assert.deepEqual([got.locked, got.after], [Object.keys(orch.runs.get(id).agents)[0], undefined]);
+  orch.cancel(id);
+  await finished(orch, id);
+});
+
 test('等待背景程序時使用者停止工作流：不再等待，工作流結束', async () => {
   const { orch, cwd } = setup({ resumable: true });
   let pid;

@@ -561,6 +561,54 @@ test('停止時 CLI 還在準備啟動（正在讀它的 --help）：之後也�
   assert.equal(fs.existsSync(path.join(s.dir, 'started')), false);
 });
 
+test('wait_for 正在跑的檢查：agent 不再等時立刻結束，超過時限也一樣，連同它開出來的程式都不留下；時限到之前印出來的內容仍回報', async () => {
+  const dir = programDir();
+  const rm = new W.ResourceManager(dir);
+  // The check runs a program that starts another one, both far longer than the check may take.
+  const slow = path.join(dir, 'slow.js');
+  fs.writeFileSync(slow, `const c = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' });
+console.log('still 40%');
+require('fs').writeFileSync(process.argv[2], process.pid + ' ' + c.pid);
+setInterval(() => {}, 1000);`);
+  const node = JSON.stringify(process.execPath.replace(/\\/g, '/'));
+  const start = (name, gone, limitMs) => {
+    const file = path.join(dir, name).replace(/\\/g, '/');
+    const pids = async () => {
+      for (let i = 0; i < 200 && !(fs.existsSync(file) && fs.readFileSync(file, 'utf8')); i++) await sleepMs(50);
+      return fs.readFileSync(file, 'utf8').split(' ').map(Number);
+    };
+    // (A step after it: the shell stays, so what it started is two levels below.)
+    return { pids, result: rm.check(rm.newWait('a', { check: `${node} "${slow.replace(/\\/g, '/')}" "${file}"; echo after` }), dir, gone, limitMs) };
+  };
+  const all = [];
+  const ended = async (pids) => {
+    for (let i = 0; i < 140 && pids.some(runs); i++) await sleepMs(50);
+    return pids.map(runs);
+  };
+  try {
+    const ac = new AbortController();
+    const given = start('given-up', ac.signal);
+    const first = await given.pids();
+    all.push(...first);
+    assert.deepEqual(first.map(runs), [true, true]);
+    const t = Date.now();
+    ac.abort();
+    assert.equal(await given.result, undefined, 'no answer is not a check that did not hold');
+    assert.ok(Date.now() - t < 1000, `${Date.now() - t} ms`);
+    assert.deepEqual(await ended(first), [false, false]);
+    assert.equal(await rm.check(rm.newWait('a', { check: 'echo x' }), dir, ac.signal), undefined);
+
+    const late = start('too-long', undefined, 2500);
+    const second = await late.pids();
+    all.push(...second);
+    const r = await late.result;
+    assert.deepEqual([r.ok, r.output, !!r.broken], [false, 'still 40%', false]);
+    assert.deepEqual(await ended(second), [false, false]);
+  } finally {
+    endAll(all.filter(runs));
+  }
+});
+
 test('停止之後，有程式留著並一直開著 CLI 的輸出，這一輪仍會在幾秒內結束，不會一直寫「執行中」', async () => {
   // It started a program that belongs to nobody any more (its parent has ended, a session of its own) and shares its output.
   const s = standIn(`const on = 'setInterval(() => {}, 1000)';

@@ -5941,7 +5941,9 @@ export class Orchestrator {
           break;
         }
         if (now() >= (w.lastCheck ?? 0) + w.intervalSec * 1000) {
-          const c = await this.resources.check(w, run.config.cwd);
+          const c = await this.resources.check(w, run.config.cwd, call.gone);
+          // (Given up on: the next call for this wait checks anew.)
+          if (!c) break;
           w.lastCheck = now();
           w.lastOutput = c.output.slice(-500);
           // The check itself is wrong: waiting longer would never help.
@@ -5955,8 +5957,8 @@ export class Orchestrator {
             const got = this.resources.acquire({ workflowId: run.id, agentId: info.id }, w.gpus!);
             if (got) {
               // Still true under the lock? Otherwise let the cards go and keep waiting.
-              const again = await this.resources.check(w, run.config.cwd);
-              if (again.ok) {
+              const again = await this.resources.check(w, run.config.cwd, call.gone);
+              if (again?.ok) {
                 gpus = got;
                 w.state = 'met';
                 this.noteGpus(run, info, got);
