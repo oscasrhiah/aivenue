@@ -1628,9 +1628,9 @@ test('Aivenue 重新啟動（更新）後：工作流從中斷的輪次接續，
   assert.match(prompts[0], /NOW: implementation stage[\s\S]*Resumed 1 time/);
 });
 
-test('返工到一半 Aivenue 重新啟動：接手的人一開頭就看得到要修什麼，不管是你退回時寫的意見、驗收找到的缺陷，還是舊版存下的紀錄；連續重啟兩次也一樣', async () => {
+test('返工到一半 Aivenue 重新啟動：接著做的是同一個角色，一開頭就看得到要做什麼，不管是你退回時寫的意見、驗收找到的缺陷、重新規劃，還是舊版存下的紀錄；連續重啟兩次也一樣', async () => {
   const issue = { tool: 'submit_review', args: { verdict: 'revise', summary: 'fix it', issues: [{ id: 'R1', severity: 'major', title: 'missing null check' }] } };
-  /** Runs until the step that never ends, restarts there (`times` times), and gives the top of what the implementer is told then. */
+  /** Runs until the step that never ends, restarts there (`times` times), and gives the top of what the first agent is told then. */
   const cutOff = async (over, script, { times = 1, old = false } = {}) => {
     const s = setup();
     let hang;
@@ -1638,7 +1638,7 @@ test('返工到一半 Aivenue 重新啟動：接手的人一開頭就看得到�
     let at = hung();
     const never = async () => (hang(), new Promise(() => {}));
     fakeAgents(s.orch, script(never));
-    const id = s.orch.start(config(s.cwd, over)).id;
+    const id = s.orch.start(config(s.cwd, { memory: { mode: 'off' }, ...over })).id;
     if (over.implement?.humanGate) {
       const p = await waitPending(s.orch, id);
       s.orch.decide(id, p.pending.id, 'revise', 'use tabs, not spaces');
@@ -1652,7 +1652,7 @@ test('返工到一半 Aivenue 重新啟動：接手的人一開頭就看得到�
       orch.d.store.saveNow(run);
       orch = setup({ dir: s.dir }).orch;
       at = hung();
-      fakeAgents(orch, { executor: [async (_o, _s, a) => ((top = topOf(a.prompt)), never())] });
+      globalThis.__fakeAgent = async (a) => ((top = topOf(a.prompt)), never());
       assert.deepEqual(orch.autoResume(), [id]);
       await at;
     }
@@ -1660,10 +1660,17 @@ test('返工到一半 Aivenue 重新啟動：接手的人一開頭就看得到�
   };
   const fixing = (never) => ({ code_reviewer: [issue], executor: [defaults.executor, never] });
   const gate = await cutOff({ ...noPlan, implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 5, humanGate: true } }, fixing);
-  assert.match(gate, /already implemented this[\s\S]*The user requested changes[\s\S]*use tabs, not spaces[\s\S]*AIVENUE WAS RESTARTED/);
-  // The fix after a goal verification had been handed in, its review was cut off.
-  const defect = await cutOff({}, (never) => ({ verifier: verify(verdict('defect', false, [{ id: 'V1', severity: 'major', title: 'crash on empty input' }])), code_reviewer: [defaults.code_reviewer, never] }));
-  assert.match(defect, /GOAL VERIFICATION found defects[\s\S]*V1 \[major\] crash on empty input[\s\S]*AIVENUE WAS RESTARTED[\s\S]*had already been submitted: "done"/);
+  assert.match(gate, /^You are the IMPLEMENTER[\s\S]*already implemented this[\s\S]*The user requested changes[\s\S]*use tabs, not spaces[\s\S]*AIVENUE WAS RESTARTED/);
+  // The fix after a goal verification: cut off in the middle (it goes on, the unfinished work is not measured again), and
+  // after it was handed in.
+  const verifier = verify(verdict('defect', false, [{ id: 'V1', severity: 'major', title: 'crash on empty input' }]));
+  const defect = await cutOff({}, (never) => ({ verifier, executor: [defaults.executor, never] }));
+  assert.match(defect, /^You are the IMPLEMENTER[\s\S]*GOAL VERIFICATION found defects[\s\S]*V1 \[major\] crash on empty input[\s\S]*AIVENUE WAS RESTARTED/);
+  assert.match(await cutOff({}, (never) => ({ verifier, code_reviewer: [defaults.code_reviewer, never] })), /V1 \[major\] crash on empty input[\s\S]*had already been submitted: "done"/);
+  // The planner, in the middle of a new plan: the goal was missed, or the same issue came back three times.
+  const planning = (never) => [defaults.planner, never];
+  assert.match(await cutOff({}, (never) => ({ planner: planning(never), verifier: verify(verdict('not_met', false)) })), /^You are the PLANNER[\s\S]*already wrote a plan[\s\S]*GOAL MISSED[\s\S]*AIVENUE WAS RESTARTED/);
+  assert.match(await cutOff({}, (never) => ({ planner: planning(never), code_reviewer: [issue] })), /^You are the PLANNER[\s\S]*RE-DIAGNOSE[\s\S]*missing null check[\s\S]*AIVENUE WAS RESTARTED/);
   const twice = await cutOff(noPlan, fixing, { times: 2 });
   assert.deepEqual([hits(twice, 'missing null check'), hits(twice, 'AIVENUE WAS RESTARTED')], [1, 1]);
   assert.match(await cutOff(noPlan, fixing, { old: true }), /R1 \[major\] missing null check/);
@@ -1673,7 +1680,7 @@ test('重新規劃的計畫剛通過就重新啟動：實作者知道這是改�
   const first = setup();
   fakeAgents(first.orch, { verifier: verify(verdict('not_met', false)) });
   const cfg = config(first.cwd);
-  const id = first.orch.start({ ...cfg, plan: { ...cfg.plan, humanGate: true } }).id;
+  const id = first.orch.start({ ...cfg, memory: { mode: 'off' }, plan: { ...cfg.plan, humanGate: true } }).id;
   const p = await waitPending(first.orch, id);
   first.orch.decide(id, p.pending.id, 'continue');
   const run = await settle(first.orch, id);

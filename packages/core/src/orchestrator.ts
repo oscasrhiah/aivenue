@@ -678,8 +678,7 @@ export class Orchestrator {
     const order = (['plan', 'implement', 'verify'] as const).filter((k) => (k === 'verify' ? run.config.verify?.enabled : run.config[k].enabled));
     const running = order.filter((k) => run.stages[k]?.status === 'running');
     // Several "running" (a re-plan after an earlier implementation): the one whose newest round started last.
-    const lastStart = (k: StageKey | 'verify') => Math.max(0, ...(run.stages[k]?.rounds ?? []).map((r) => run.agents[r.authorAgentId ?? r.reviewerAgentId ?? '']?.startedAt ?? 0));
-    let stage = running.sort((a, b) => lastStart(b) - lastStart(a))[0] ?? order.find((k) => run.stages[k]?.status === 'pending');
+    let stage = running.sort((a, b) => this.lastStart(run, b) - this.lastStart(run, a))[0] ?? order.find((k) => run.stages[k]?.status === 'pending');
     if (!stage) return order.includes('verify') ? { stage: 'verify' } : undefined;
     if (stage === 'verify') {
       const st = run.stages.verify!;
@@ -718,8 +717,12 @@ export class Orchestrator {
     const thread = run.config.threadId ?? run.id;
     if ([...this.runs.values()].some((r) => (r.config.threadId ?? r.id) === thread && r.createdAt > run.createdAt)) return undefined;
     const cut = (['plan', 'implement', 'verify'] as const).filter((k) => run.stages[k]?.status === 'cancelled');
-    const lastStart = (k: StageKey | 'verify') => Math.max(0, ...(run.stages[k]?.rounds ?? []).map((r) => run.agents[r.authorAgentId ?? r.reviewerAgentId ?? '']?.startedAt ?? 0));
-    return [...cut].sort((a, b) => lastStart(b) - lastStart(a))[0];
+    return [...cut].sort((a, b) => this.lastStart(run, b) - this.lastStart(run, a))[0];
+  }
+
+  /** When an agent of this stage last started. (A round names its agent only once that turn is over: not the one cut off.) */
+  private lastStart(run: WorkflowRun, stage: PhaseKey): number {
+    return Math.max(0, ...Object.values(run.agents).map((a) => (a.stage === stage ? (a.startedAt ?? 0) : 0)));
   }
 
   /**
