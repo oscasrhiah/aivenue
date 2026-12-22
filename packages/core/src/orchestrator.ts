@@ -314,6 +314,9 @@ const folderKey = (p: string) => (process.platform === 'win32' ? path.resolve(p)
 /** Two folders that share files: the same one, or one inside the other. */
 const foldersMeet = (a: string, b: string) => isInside(a, b) || isInside(b, a);
 
+/** What was written at a choice that takes a number: the page sends the number on the first line and the words below it. */
+const besides = (text: string | undefined) => text?.split('\n').slice(1).join('\n').trim() || undefined;
+
 /** A name inside a Chinese sentence: what begins or ends with a number or in Latin letters stands apart (「的 5 小時額度」, 「的每週額度」). */
 const apart = (name: string) => name.replace(/^(?=[!-~])|(?<=[!-~])$/g, ' ');
 
@@ -923,10 +926,12 @@ export class Orchestrator {
 
   // ---------- pause / resume ----------
 
-  /** Paused workflows: agents wait on `gate` before starting; `note` is what the user typed when resuming. */
-  /** pending: messages sent while paused, handed over on resume; heard: how many wait for them (an agent the pause stopped, a question). */
-  private pauses = new Map<string, { gate: Promise<void>; release: () => void; note?: string; pending?: string; heard?: number }>();
-  /** Messages the user sent to a working agent, handed over when it continues. */
+  /**
+   * Paused workflows: agents wait on `gate` before starting. `pending`: messages sent while paused; `note`: with what the
+   * user typed when resuming, for the sub-agents the pause stopped (a main agent's words are kept with the run: tellNext).
+   */
+  private pauses = new Map<string, { gate: Promise<void>; release: () => void; note?: string; pending?: string }>();
+  /** What the user said to a sub-agent, handed over when it continues. */
   private agentNotes = new Map<string, string>();
   /** Agents stopped by a pause (not a cancel), to be continued on resume. */
   private pausedAgents = new Set<string>();
@@ -958,10 +963,13 @@ export class Orchestrator {
     if (!run || !p) throw new Error(L('這個工作流沒有暫停', 'This workflow is not paused'));
     this.pauses.delete(id);
     run.status = 'running';
-    this.log(run, note?.trim() ? L(`繼續執行，並告訴 agent：${note.trim()}`, `Resumed, telling the agents: ${note.trim()}`) : L('繼續執行', 'Resumed'), 'info', true);
+    const said = note?.trim();
+    this.log(run, said ? L(`繼續執行，並告訴 agent：${said}`, `Resumed, telling the agents: ${said}`) : L('繼續執行', 'Resumed'), 'info', true);
     this.touch(run);
-    p.note = [p.pending, note?.trim()].filter(Boolean).join('\n') || undefined;
-    if (p.note && !this.tellWaiting(run, p.note, true) && !p.heard) this.tellNext(run, p.note);
+    this.keepWords(run, said);
+    this.tellNext(run, said);
+    p.note = [p.pending, said].filter(Boolean).join('\n') || undefined;
+    if (p.note) this.tellWaiting(run, p.note, true);
     p.release();
     this.showReset(run);
     this.checkResets();
@@ -989,76 +997,81 @@ export class Orchestrator {
     const sentAt = now();
     (run.userMessages ??= []).push({ ts: sentAt, text: text.trim().slice(0, 8000), attachments: added.length ? added : undefined });
     this.memoryCapture(run, fromUserMessage(run.id, { ts: sentAt, text: text.trim() }));
-    (run.notes ??= []).push({ id: randomUUID().slice(0, 8), agentId: 'user', by: 'USER (sent while you were working — follow it)', text: msg, ts: now() });
+    this.keepWords(run, msg, sentAt);
+    this.tellNext(run, msg);
     const p = this.pauses.get(id);
-    let told = false;
     if (run.status === 'paused' && p) {
       // Paused: handed over together with whatever the user adds on resume.
       p.pending = [p.pending, msg].filter(Boolean).join('\n');
-      told = true;
     } else if (run.status === 'running') {
-      told = this.tellWaiting(run, msg);
+      this.tellWaiting(run, msg);
       // Stop each working agent; invokePausable continues its own conversation with the message.
       for (const a of Object.values(run.agents)) {
         // (One that answers a question goes on: the agent that asked gets the message.)
         if (a.status !== 'running' || a.role === 'compactor' || a.answersAs) continue;
-        this.agentNotes.set(a.id, [this.agentNotes.get(a.id), msg].filter(Boolean).join('\n'));
-        told ||= !a.parentId;
+        if (a.parentId) this.tellNext(run, msg, a);
         this.pausedAgents.add(a.id);
         this.agentAborts.get(a.id)?.abort();
       }
     }
-    // (Agents that share only summaries do not see the shared note.)
-    if (!told && sharingOf(run) === 'summary') this.tellNext(run, msg);
     this.touch(run);
   }
 
-  /** Words of the user for the main agent that works next. Kept with the run: that may be days from now, and Aivenue be started again before. */
-  private tellNext(run: WorkflowRun, text: string | undefined) {
-    if (text) run.untold = [run.untold, text].filter(Boolean).join('\n');
+  /**
+   * Words of the user for the next turn of the main agent, at work, waiting or still to come; or of a sub-agent (`to`). A
+   * main agent's are kept with the run: that turn may be days from now, and Aivenue be started again before.
+   */
+  private tellNext(run: WorkflowRun, text: string | undefined, to?: AgentRunInfo) {
+    if (!text) return;
+    if (to?.parentId) this.agentNotes.set(to.id, [this.agentNotes.get(to.id), text].filter(Boolean).join('\n'));
+    else run.untold = [run.untold, text].filter(Boolean).join('\n');
   }
 
-  /** What the user told this agent and it has not read yet. */
+  /** The user's words, kept for the agents that start later: a message (`at`: when it was sent), or what they gave with 「繼續」 or at a question. */
+  private keepWords(run: WorkflowRun, text: string | undefined, at = now()) {
+    if (text) (run.notes ??= []).push({ id: randomUUID().slice(0, 8), agentId: 'user', by: 'USER (sent while you were working — follow it)', text, ts: at });
+  }
+
+  private hearsUser = (info: AgentRunInfo) => !info.parentId && !info.answersAs && info.role !== 'compactor';
+
+  /** Whether the user told this agent something it has not read yet. (While the workflow is paused, that comes with 「繼續」.) */
+  private toldMore(run: WorkflowRun, info: AgentRunInfo): boolean {
+    return this.agentNotes.has(info.id) || (!!run.untold && run.status !== 'paused' && this.hearsUser(info));
+  }
+
+  /** That, for the turn that begins now. */
   private takeSaid(run: WorkflowRun, info: AgentRunInfo): string | undefined {
-    const main = !info.parentId && !info.answersAs && info.role !== 'compactor';
-    const said = [main && run.untold, this.agentNotes.get(info.id)].filter(Boolean).join('\n');
-    if (main) run.untold = undefined;
+    const said = [this.hearsUser(info) && run.untold, this.agentNotes.get(info.id)].filter(Boolean).join('\n');
+    if (this.hearsUser(info)) run.untold = undefined;
     this.agentNotes.delete(info.id);
     return said || undefined;
   }
 
-  /** The user's words for the agents that wait for a quota reset (`jobs`: or for a job, between two turns): each reads them as it goes on. Whether a main agent is among them. */
-  private tellWaiting(run: WorkflowRun, text: string, jobs = false): boolean {
-    const waiting = Object.values(run.agents).filter((a) => (a.resetsAt && (a.status === 'paused' || a.status === 'queued')) || (jobs && this.jobWaits.has(a.id)));
-    for (const a of waiting) {
-      // (A main agent that waits for its own account. Others are woken by it: a job's end or their sub-agent can wait.)
-      if (!a.parentId && this.waits.has(a.id)) this.tellNext(run, text);
-      else this.agentNotes.set(a.id, [this.agentNotes.get(a.id), text].filter(Boolean).join('\n'));
-    }
-    return waiting.some((a) => !a.parentId);
+  /** The user's words for the sub-agents that wait for a quota reset (`jobs`: or for a job, between two turns): each reads them as it goes on. */
+  private tellWaiting(run: WorkflowRun, text: string, jobs = false) {
+    for (const a of Object.values(run.agents)) if (a.parentId && ((a.resetsAt && (a.status === 'paused' || a.status === 'queued')) || (jobs && this.jobWaits.has(a.id)))) this.tellNext(run, text, a);
   }
 
   /** Agents asked to answer words of the user that are no message of their own: given with Continue, or typed at a question. */
   private owesReply = new Set<string>();
+  /** The user's words in the prompt that is being made for an agent, and those a CLI conversation was told: they do not come with its shared context, too. */
+  private telling = new Map<string, string[]>();
+  private toldIn = new Map<string, string[]>();
 
   /** The user's words as an agent reads them in its next turn. */
   private userSays(run: WorkflowRun, info: AgentRunInfo, text: string): string {
+    this.telling.set(info.id, [...(this.telling.get(info.id) ?? []), text]);
     if (!run.userMessages?.some((m) => m.text && text.includes(m.text.slice(0, 200)))) this.owesReply.add(info.id);
     return `\n\n${P.userMessagePrompt(text, { planner: info.role === 'executor' && run.config.plan.enabled && !!run.plan })}`;
   }
 
-  /** Wait while the workflow is paused (and `info` is not stopped); returns what the user typed on resume (`takes`: for the caller to hand over). */
-  private async waitIfPaused(run: WorkflowRun, takes = true, info?: AgentRunInfo): Promise<string | undefined> {
+  /** Wait while the workflow is paused (and `info` is not stopped); returns what the user said meanwhile, for a sub-agent. */
+  private async waitIfPaused(run: WorkflowRun, info?: AgentRunInfo): Promise<string | undefined> {
     const p = this.pauses.get(run.id);
     if (!p) return undefined;
-    if (takes) p.heard = (p.heard ?? 0) + 1;
     await (info ? this.unlessStopped(info, p.gate) : p.gate);
     this.checkCancelled(run);
-    if (info && this.stoppedByUser.has(info.id)) {
-      if (takes) p.heard!--;
-      return undefined;
-    }
-    return p.note;
+    return info?.parentId && !this.stoppedByUser.has(info.id) ? p.note : undefined;
   }
 
   /** Stop an agent for good. */
@@ -1098,7 +1111,7 @@ export class Orchestrator {
    * session (or starts the same turn again when the CLI cannot resume).
    */
   private async invokePausable(run: WorkflowRun, info: AgentRunInfo, prompt: string, mode: 'write' | 'readonly', resume?: string, seqStart?: number, o: { fresh?: string; goesOn?: boolean } = {}): Promise<RunAgentResult> {
-    await this.waitIfPaused(run, false, info);
+    await this.waitIfPaused(run, info);
     // Its account is at a usage cap the user set: the user decides first (it may move to another provider).
     if (await this.capGate(run, info)) resume = undefined;
     // Stopped while it waited there: it does not start.
@@ -1125,7 +1138,7 @@ export class Orchestrator {
       const question = this.questions.get(info.id);
       this.questions.delete(info.id);
       const answer = question ? await this.askUserFor(run, info, question) : undefined;
-      const paused = await this.waitIfPaused(run, true, info);
+      const paused = await this.waitIfPaused(run, info);
       // Stopped while it waited for any of these: what it said in the turn that was cut off is not its result.
       if (this.stoppedByUser.has(info.id)) return { ...res, error: L('已停止', 'Stopped') };
       const said = this.takeSaid(run, info);
@@ -1623,10 +1636,7 @@ export class Orchestrator {
       if (!got) continue;
       const { hit } = got;
       let dec: Chosen = got.dec;
-      // (A new cap stands on the first line: what is for the agent stands below it.)
-      const words = dec.optionId === 'raise' ? dec.text?.split('\n').slice(1).join('\n') : dec.text;
-      if (words && info.parentId) this.agentNotes.set(info.id, [this.agentNotes.get(info.id), words].filter(Boolean).join('\n'));
-      else this.tellNext(run, words);
+      this.tellNext(run, dec.optionId === 'raise' ? besides(dec.text) : dec.text, info);
       if (dec.optionId === 'wait') {
         dec = await this.untilReset(run, info, got.at!, got.options, () => !hit.holds(got.at!) || this.roleElsewhere(run, info) !== undefined);
         asks = dec.optionId === 'retry' && !dec.auto;
@@ -1898,7 +1908,7 @@ export class Orchestrator {
     if (saved() && !info.parentId) saved()!.agentId ??= info.id;
     this.standStill(info, child.resetsAt);
     this.touch(run);
-    while (child.resetsAt && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.hasNews(info) && !this.agentNotes.has(info.id)) await sleep(500);
+    while (child.resetsAt && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.hasNews(info) && !this.toldMore(run, info)) await sleep(500);
     this.waitedFor.delete(info.id);
     this.standStill(info, undefined);
     if (saved()?.agentId === info.id) saved()!.agentId = undefined;
@@ -2258,8 +2268,12 @@ export class Orchestrator {
   decide(id: string, decisionId: string, optionId: string, text?: string): void {
     const run = this.runs.get(id);
     if (!run?.pending || run.pending.id !== decisionId) throw new Error(L('這個決定已經失效', 'This decision is no longer pending'));
-    if (!run.pending.options.some((o) => o.id === optionId)) throw new Error(L('無效的選項', 'Invalid option'));
+    const option = run.pending.options.find((o) => o.id === optionId);
+    if (!option) throw new Error(L('無效的選項', 'Invalid option'));
     if (run.pending.question && optionId === 'answer' && !text?.trim()) throw new Error(L('請先寫下你的回答', 'Write your answer first'));
+    // What was written with it, for the agents that start later. (An answer to an agent is kept as a decision, and what goes
+    // back to an author as its round's feedback; with the others the workflow ends.)
+    if ((!run.pending.question || optionId === 'pause') && !['revise', 'more', 'abort', 'stop', 'incomplete'].includes(optionId)) this.keepWords(run, option.input ? besides(text) : text?.trim());
     const wait = [...this.waits.values()].find((w) => w.card === run.pending);
     if (wait && optionId === 'pause') return this.pause(id);
     if (wait) {
@@ -5026,10 +5040,10 @@ export class Orchestrator {
     // (unless its CLI compacted the conversation since: then what it did comes back with them).
     const newOnly = lean || (goesOn && !!resume && !this.recapDue.has(resume));
     // (Paused or stopped before this turn has a CLI: none starts before Continue, or at all.)
-    if (!plain) await this.waitIfPaused(run, false, info);
+    if (!plain) await this.waitIfPaused(run, info);
     if (!lean && !this.stoppedByUser.has(info.id)) {
       await this.unlessStopped(info, this.maybeAutoCompact(run).then(() => (resume ? this.agentCompactions.get(resume) : undefined)));
-      await this.waitIfPaused(run, false, info);
+      await this.waitIfPaused(run, info);
     }
     if (this.stoppedByUser.has(info.id)) return this.stoppedTurn(seqStart);
     const ac = new AbortController();
@@ -5041,6 +5055,7 @@ export class Orchestrator {
     if (wf?.signal.aborted || this.redispatch.has(info.id)) ac.abort();
     // Marked while it had no turn (it waited for a job): there is none to take up again after this one. Only a message that
     // came since this turn's prompt was written does that, at once.
+    // (A main agent's are read below, with this prompt.)
     if (this.agentNotes.has(info.id)) {
       this.pausedAgents.add(info.id);
       ac.abort();
@@ -5081,6 +5096,9 @@ export class Orchestrator {
         run.untold = undefined;
         prompt += this.userSays(run, info, told);
       }
+      // What the user said to it that stands in this prompt, or in the conversation it goes on with (unless its CLI compacted that).
+      const heard = [...(this.telling.get(info.id) ?? []).filter((x) => prompt.includes(x)), ...((resume && !this.recapDue.has(resume) && this.toldIn.get(resume)) || [])];
+      this.telling.delete(info.id);
       const caps = this.d.capabilities;
       // Skills are announced once per conversation; a resumed session already has them.
       const skills = resume || lean ? '' : caps.skillsBlock(info.role, run.config.cwd);
@@ -5105,9 +5123,13 @@ export class Orchestrator {
       const recapIds = resume && this.recapDue.has(resume) ? this.conversationIds(run, resume) : undefined;
       const ev = (id: string) => this.events(run.id, id);
       const sharedParts = { kept: [] as { key: string; text: string }[], cut: [] as { key: string; chars: number }[] };
+      // The user's words do not come once more with the shared context: neither those, nor what an earlier turn's had.
+      const before = seenKey && !recapIds ? this.sharedSeen.get(seenKey) : undefined;
+      const isNew = (x: { text: string; ts: number }) => !(before && x.ts <= before) && !prompt.includes(`USER NOTE: ${x.text}`) && !heard.some((h) => `\n${h}\n`.includes(`\n${x.text}\n`));
+      const others = { ...run, notes: run.notes?.filter((n) => n.agentId !== 'user' || isNew(n)), userMessages: run.userMessages?.filter(isNew) };
       const shared = newOnly
         ? ''
-        : contextBlock(run, info, ev, {
+        : contextBlock(others, info, ev, {
             measure: sharedParts,
             since: seenKey ? this.sharedSeen.get(seenKey) : undefined,
             maxChars: usable ? Math.floor(Math.min(usable * share * 4, (SHARED_PROMPT_CHARS * share) / SHARE_OF_WINDOW)) : undefined,
@@ -5233,6 +5255,7 @@ export class Orchestrator {
       // stepping in) or failed later: its next turn gets only what is new, not the shared context again.
       const delivered = !res.error || !!res.answered;
       if (told && !delivered) run.untold = [told, run.untold].filter(Boolean).join('\n');
+      if (res.sessionId && delivered && heard.length) this.toldIn.set(res.sessionId, heard);
       if (res.sessionId && !newOnly && delivered) this.sharedSeen.set(`${run.id}|${res.sessionId}`, sharedAt);
       // What this conversation now holds of the user's earlier words.
       const wordsSid = res.sessionId ?? resume;
@@ -5875,15 +5898,14 @@ export class Orchestrator {
   private async readMail(run: WorkflowRun, info: AgentRunInfo, mode: 'write' | 'readonly', prev: RunAgentResult, task: string): Promise<RunAgentResult> {
     const mail = this.mail.get(info.id) ?? [];
     const open = () => mail.filter((m) => !run.messages!.some((x) => x.replyTo === m.id));
-    const said = this.agentNotes.get(info.id);
-    this.agentNotes.delete(info.id);
+    const said = this.takeSaid(run, info);
     const since = now();
     const prompt = P.lateMailPrompt([this.takeMail(run, info), said && this.userSays(run, info, said).trim()].filter(Boolean).join('\n\n'), this.waitedJobs(run, info).map((p) => `PID ${p.pid} (${p.purpose})`));
     const res = await this.invokePausable(run, info, prompt, mode, prev.sessionId, prev.lastSeq, { goesOn: true, fresh: `${task}\n\nDONE SO FAR, as another agent reported it:\n${prev.finalText}\n\n${prompt}` });
     const text = res.finalText.trim();
     if (res.error) {
       // (Not read: it comes with its next turn.)
-      if (said && !res.answered) this.agentNotes.set(info.id, [said, this.agentNotes.get(info.id)].filter(Boolean).join('\n'));
+      if (!res.answered) this.tellNext(run, said, info);
       for (const m of open()) m.readAt = undefined;
       this.mail.set(info.id, [...open(), ...(this.mail.get(info.id) ?? [])]);
     } else if (text) for (const q of open()) if (q.kind === 'question') this.post(run, { from: info.id, to: q.from, kind: 'note', replyTo: q.id, text: text.slice(0, MESSAGE_CHARS) });
@@ -6923,15 +6945,17 @@ export class Orchestrator {
     for (;;) {
       // (An agent stopped while the workflow is paused: what next is asked once it goes on.) One question at a time: a
       // sub-agent's may be open, and its agent would wait for ever if this one took its place.
-      for (await this.waitIfPaused(run, false, info); run.pending && !run.pending.auto && !this.aborted(run) && !stopped(); await this.waitIfPaused(run, false, info)) await sleep(250);
+      for (await this.waitIfPaused(run, info); run.pending && !run.pending.auto && !this.aborted(run) && !stopped(); await this.waitIfPaused(run, info)) await sleep(250);
       const dec = stopped() ? { optionId: 'stop' } : await this.askOnce(run, stage, message, all, allowText, question, info);
       if (dec.optionId !== 'pause') return dec;
       const retry = options.some((o) => o.id === 'retry');
       // (Asked again, the question has nobody to give these words to: the next agent gets them, as resume() sees to for its own.)
-      if (!retry) this.tellNext(run, dec.text);
+      // (A main agent's words, these and what 「繼續」 comes with, are kept with the run. A sub-agent that is tried again takes its own.)
+      const own = retry && info?.parentId;
+      if (!own) this.tellNext(run, dec.text);
       this.pause(run.id);
-      const note = await this.waitIfPaused(run, retry, info);
-      if (retry) return { optionId: 'retry', text: [dec.text, note].filter(Boolean).join('\n') || undefined };
+      const note = await this.waitIfPaused(run, info);
+      if (retry) return { optionId: 'retry', text: own ? [dec.text, note].filter(Boolean).join('\n') || undefined : undefined };
     }
   }
 
@@ -7207,7 +7231,7 @@ export class Orchestrator {
           { id: 'stop', label: L('停止並標為未完成', 'Stop, mark incomplete') },
         ])
           .then((d) => {
-            if (d.optionId !== 'stop') return;
+            if (d.optionId !== 'stop') return this.tellNext(run, d.text);
             this.incompleteWhy.set(run.id, L(`${lim.noProgressMinutes} 分鐘沒有進展`, `no progress for ${lim.noProgressMinutes} min`));
             this.cancel(run.id);
           })
@@ -7354,7 +7378,7 @@ export class Orchestrator {
   private async continueTurn(run: WorkflowRun, info: AgentRunInfo, mode: 'write' | 'readonly', res: RunAgentResult, done: (r: RunAgentResult) => boolean, task: string): Promise<RunAgentResult> {
     const report: string[] = [];
     let failed = false;
-    const called = () => !failed && this.resumes(info.provider) && !!res.sessionId && !this.stoppedByUser.has(info.id) && (this.agentNotes.has(info.id) || !!this.mail.get(info.id)?.some((m) => m.kind !== 'note' || !!m.replyTo || m.from === info.parentId));
+    const called = () => !failed && this.resumes(info.provider) && !!res.sessionId && !this.stoppedByUser.has(info.id) && (this.toldMore(run, info) || !!this.mail.get(info.id)?.some((m) => m.kind !== 'note' || !!m.replyTo || m.from === info.parentId));
     while (!res.error && !this.aborted(run)) {
       const waits = this.waitedJobs(run, info).length > 0;
       if (called() && (waits || info.role === 'subagent')) {

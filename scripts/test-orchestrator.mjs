@@ -3373,7 +3373,7 @@ test('等重置的時候寫的話，接下來工作的 agent 剛好收到一次�
   }
 });
 
-test('詢問裡寫的話交給接下來工作的 agent，剛好一次：「調整上限」、「開始實作」、「完成」之後還要驗收的，以及審查者、驗收者、裁定者沒交出結果時的重新審查、重新驗收、換一家和等重置', async () => {
+test('詢問裡寫的話交給接下來工作的 agent，之後的 agent 也都知道，每份提示剛好一次：「調整上限」、「開始實作」、「完成」之後還要驗收的，以及審查者、驗收者、裁定者沒交出結果時的重新審查、重新驗收、換一家和等重置', async () => {
   const WORDS = '先看登入那一頁';
   const review = (verdict, issues = []) => ({ tool: 'submit_review', args: { verdict, summary: verdict, issues } });
   const does = { ...defaults, code_reviewer: review('approve'), plan_reviewer: review('approve'), adjudicator: { tool: 'submit_ruling', args: { rulings: [{ issue_id: 'R1', ruling: 'dismiss', reason: 'it is right' }] } } };
@@ -3381,13 +3381,14 @@ test('詢問裡寫的話交給接下來工作的 agent，剛好一次：「調�
   const other = { provider: 'fake2' };
   const stage = (o) => ({ enabled: true, author: other, reviewer: null, maxRounds: 5, humanGate: false, ...o });
   const both = { plan: stage(), implement: stage({ reviewer: f }), verify: undefined };
-  /** Runs it with these answers, one per question; returns who read the words, in order. */
+  /** Runs it with these answers, one per question; returns who worked next. Whoever works from then on reads the words, once. */
   const readBy = async (over, answers, { fails = {}, first = {}, ...o } = {}) => {
     const { q, windows } = quota(o.caps ? 85 : 100);
     const s = setup({ windows, ids: ['fake', 'fake2', 'fake3'], ...o });
     const got = [];
+    let written = false;
     const turn = (role) => (step) => async (orch, secret, a) => {
-      for (let i = a.prompt.split(WORDS).length; i > 1; i--) got.push(role);
+      if (written) got.push([role, a.prompt.split(WORDS).length - 1]);
       if (step.error) return ended('', { exitCode: 1, error: step.error });
       await orch.callTool(secret, step.tool, step.args);
     };
@@ -3397,6 +3398,7 @@ test('詢問裡寫的話交給接下來工作的 agent，剛好一次：「調�
     for (const [option, text] of answers) {
       await waitPending(s.orch, id);
       assert.ok(r.pending.options.some((x) => x.id === option), `${option} in ${ofPending(r)}`);
+      written = true;
       s.orch.decide(id, r.pending.id, option, text);
       if (option !== 'wait') continue;
       await until(() => r.pending?.auto);
@@ -3404,7 +3406,8 @@ test('詢問裡寫的話交給接下來工作的 agent，剛好一次：「調�
       clockAt(s.orch, q.at + 60000);
     }
     assert.equal((await settle(s.orch, id)).status, 'completed', r.error ?? r.pending?.message);
-    return got.join();
+    assert.ok(got.length && got.every(([, n]) => n === 1), JSON.stringify(got));
+    return got[0][0];
   };
   const cap = { caps: { fake: { '300:': 80 } } };
   // The number stands on the first line, as the page sends it.
@@ -3763,6 +3766,135 @@ test('按「繼續」時寫的話，agent 用 reply_user 回覆得了，回覆�
   assert.equal(r.status, 'completed', r.error);
   assert.match(said, /shown to the user/);
   assert.equal(r.log.filter((l) => l.chat && /回覆你：Only the page changes\./.test(l.text)).length, 1);
+});
+
+test('按「繼續」時或在詢問裡寫的話，和送出的訊息一樣留著：審查者、下一輪、重新啟動後和下一則訊息的 agent 都知道；同一份提示裡只有一次，已經在對話裡讀過的 agent 不會再收到', async () => {
+  const WORDS = '不要動正式資料庫';
+  const times = (p) => p.split(WORDS).length - 1;
+  const issue = [{ id: 'R1', severity: 'major', title: 'missing test' }];
+  for (const how of ['continue', 'message', 'message in a pause', 'question']) {
+    for (const cli of ['resumable', 'new conversations', 'kept between rounds']) {
+      const about = `${how}, ${cli}`;
+      const o = { resumable: cli !== 'new conversations' };
+      const a = setup(o);
+      const got = [];
+      const saw = (who, x) => got.push([`${who}${x.resumeSessionId ? ' goes on' : ''}`, times(x.prompt)]);
+      let turns = 0;
+      let reviews = 0;
+      const author = async (orch, secret, x) => {
+        saw('author', x);
+        // Cut off in its first turn; the second hands in nothing, and is asked for it in the same conversation (if there is one).
+        if (++turns === 1) return how === 'question' ? ended('', { exitCode: 1, error: 'boom' }) : { ...(await stoppedTurn(x, 's1')), answered: true };
+        const done = turns > 2 || !o.resumable;
+        if (done) await orch.callTool(secret, 'submit_work', { summary: 'done' });
+        return ended(done ? 'done' : '', { sessionId: 's1' });
+      };
+      const reviewer = async (orch, secret, x) => {
+        saw('reviewer', x);
+        await orch.callTool(secret, 'submit_review', reviews++ ? { verdict: 'approve', summary: 'ok', issues: [] } : { verdict: 'revise', summary: 'no', issues: issue });
+        return ended('done', { sessionId: 'r1' });
+      };
+      // (A prompt that goes on in a kept conversation may name the other role first.)
+      const either = async (orch, secret, x) => (x.spec.id === 'fake' ? author : reviewer)(orch, secret, x);
+      fakeAgents(a.orch, { executor: [either], code_reviewer: [either] });
+      const over = { ...noPlan, implement: { enabled: true, author: { provider: 'fake' }, reviewer: { provider: 'fake2' }, maxRounds: 5, humanGate: false }, ...(cli === 'kept between rounds' ? { context: { keepSessions: true } } : {}) };
+      const id = a.orch.start(config(a.cwd, over)).id;
+      const r = a.orch.runs.get(id);
+      if (how === 'question') a.orch.decide(id, (await waitPending(a.orch, id)).pending.id, 'retry', WORDS);
+      else {
+        await until(() => turns === 1);
+        if (how === 'message') await a.orch.interject(id, WORDS);
+        else {
+          a.orch.pause(id);
+          if (how !== 'continue') await a.orch.interject(id, WORDS);
+          a.orch.resume(id, how === 'continue' ? WORDS : undefined);
+        }
+      }
+      assert.equal((await settle(a.orch, id)).status, 'completed', `${about}: ${r.error ?? r.pending?.message}`);
+      await a.orch.executions.get(id);
+      const [first, ...rest] = got;
+      assert.deepEqual([first[1], rest[0][0].startsWith('author'), rest[0][1]], [0, true, 1], `${about}: whoever goes on: ${JSON.stringify(got)}`);
+      // One that goes on in its conversation has read them; a new one is told. (A message also stands in the log and the hand-off of a new one.)
+      for (const [who, n] of rest.slice(1)) assert.ok(who.endsWith('goes on') ? n === 0 : how.startsWith('message') ? n > 0 : n === 1, `${about}: ${who}: ${n} of ${JSON.stringify(got)}`);
+      assert.ok(rest.some(([who]) => who === 'reviewer'), about);
+
+      // The next message of the conversation: once, as the user's earlier words.
+      const later = [];
+      fakeAgents(a.orch, { executor: [async (orch2, secret, x) => (later.push(times(x.prompt)), void (await orch2.callTool(secret, 'submit_work', { summary: 'done' })))] });
+      const next = a.orch.start(config(a.cwd, { ...noPlan, implement: { ...over.implement, reviewer: null }, continueFrom: id })).id;
+      assert.equal((await finished(a.orch, next)).status, 'completed');
+      if (!how.startsWith('message')) assert.deepEqual(later, [1], `${about}: the next message`);
+    }
+  }
+});
+
+test('送出的話或按「繼續」時寫的話還沒讀到就關閉 Aivenue：重新開啟後接著做的 agent 收到一次，只交摘要的也一樣', async () => {
+  const WORDS = '不要動正式資料庫';
+  for (const contextSharing of ['on_demand', 'summary']) {
+    for (const how of ['a message in a pause', 'with Continue', 'a message to a working agent']) {
+      const about = `${contextSharing}, ${how}`;
+      const s = setup({ resumable: true });
+      let turns = 0;
+      const heard = [];
+      const works = async (_o, _s, x) => (turns++, heard.push(x.prompt.split(WORDS).length - 1), stoppedTurn(x, 's1'));
+      fakeAgents(s.orch, { executor: [works] });
+      const id = s.orch.start(implOnly(s.cwd, { contextSharing })).id;
+      const r = s.orch.runs.get(id);
+      await until(() => turns === 1);
+      if (how === 'a message to a working agent') void s.orch.interject(id, WORDS);
+      else {
+        s.orch.pause(id);
+        await until(() => Object.values(r.agents)[0].status === 'paused');
+        if (how === 'with Continue') s.orch.resume(id, WORDS);
+        else await s.orch.interject(id, WORDS);
+      }
+      const n = reopen({ ...s, id, r }, { resumable: true });
+      const before = heard.length;
+      fakeAgents(n.orch, { executor: [async (_o, _s, x) => (x.signal.aborted || heard.push(x.prompt.split(WORDS).length - 1), stoppedTurn(x, 's2'))] });
+      if (!n.orch.autoResume().length) n.orch.resumeInterrupted(id);
+      await until(() => heard.length > before);
+      assert.deepEqual(heard.slice(before), [1], about);
+      n.orch.cancel(id);
+    }
+  }
+});
+
+test('在詢問裡寫了話再按「暫停工作流」，按「繼續」時又寫了話：兩段都由接下來工作的 agent 讀到一次，不管問的是作者、審查者還是驗收者；暫停時關閉 Aivenue 也一樣', async () => {
+  const WORDS = ['先看登入那一頁', '回覆用英文'];
+  const f = { provider: 'fake' };
+  const g = { provider: 'fake2' };
+  const over = { ...noPlan, implement: { enabled: true, author: g, reviewer: f, maxRounds: 3, humanGate: false } };
+  for (const [role, roles] of [
+    ['executor', { ...over, implement: { ...over.implement, author: f, reviewer: null } }],
+    ['code_reviewer', over],
+    ['verifier', { ...over, implement: { ...over.implement, reviewer: null }, verify: { enabled: true, by: 'independent', verifier: f } }],
+  ]) {
+    for (const contextSharing of ['on_demand', 'summary']) {
+      for (const restart of [false, true]) {
+        const about = `${role}, ${contextSharing}${restart ? ', closed in the pause' : ''}`;
+        const s = setup();
+        const read = [];
+        const does = (r) => async (o, secret, a) => (read.push([r, ...WORDS.map((w) => a.prompt.split(w).length - 1)]), void (await o.callTool(secret, defaults[r].tool, defaults[r].args)));
+        const script = Object.fromEntries(['executor', 'code_reviewer', 'verifier'].map((r) => [r, [does(r)]]));
+        fakeAgents(s.orch, { ...script, [role]: [{ error: 'boom' }, does(role)] });
+        const id = s.orch.start(config(s.cwd, { ...roles, contextSharing })).id;
+        const r = await waitPending(s.orch, id);
+        read.length = 0;
+        s.orch.decide(id, r.pending.id, 'pause', WORDS[0]);
+        await until(() => r.status === 'paused');
+        let n = { ...s, id, r };
+        if (restart) {
+          n = reopen(n);
+          fakeAgents(n.orch, script);
+          n.orch.resumeInterrupted(id);
+        } else n.orch.resume(id, WORDS[1]);
+        assert.equal((await settle(n.orch, id)).status, 'completed', `${about}: ${n.r.error ?? n.r.pending?.message}`);
+        // (Resumed after a restart, nothing can be written with the button; the author goes on first there.)
+        assert.deepEqual(read[0].slice(1), [1, restart ? 0 : 1], `${about}: ${JSON.stringify(read)}`);
+        assert.equal(read[0][0], restart ? (role === 'verifier' ? 'verifier' : 'executor') : role, about);
+      }
+    }
+  }
 });
 
 test('等你回答和暫停的時間不算進執行限制：放了一晚再回答，工作流照常做完，不會變成「未完成」', async () => {

@@ -3969,6 +3969,26 @@ test('使用者原文：舊資料（續接但沒有分開保存原文）標明�
   assert.match(W.userWordsTopic(r2, 'g:r2'), /^THE USER'S OWN WORDS[^\n]*\n- \[g:r2\][^\n]*"Do X\."\n- \[u:3\]/);
 });
 
+test('按「繼續」時或在詢問裡寫的話：共用筆記整理過之後，提示裡仍原樣留著一次；下一則訊息以「先前的話」帶入，不再列在筆記；送出的訊息照舊', () => {
+  const { run, a1, a2, eventsOf } = sharedRun('/p');
+  const note = (id, ts, o) => ({ id, ts, agentId: 'user', by: 'USER (sent while you were working — follow it)', ...o });
+  run.createdAt = 1;
+  run.userMessages = [{ ts: 21, text: 'also update the README' }];
+  run.notes = [{ id: 'n1', agentId: a1.id, kind: 'fact', text: 'uses port 8080', ts: 20 }, note('n2', 22, { text: 'also update the README; files: a' }), note('n3', 22, { text: '不要動正式資料庫' })];
+  const notesOf = (r) => (/Shared notes[^\n]*:\n((?:- [^\n]*\n?)*)/.exec(W.contextBlock(r, r.agents[a2.id], eventsOf, { maxChars: 200000 }))?.[1] ?? '').split('\n').filter(Boolean).map((l) => l.replace(/^- (?:FACT )?\[[^\]]*\] /, ''));
+  assert.deepEqual(notesOf(run), ['uses port 8080', 'also update the README; files: a', '不要動正式資料庫']);
+  assert.deepEqual(W.memoryBatch(run, eventsOf, 1000).batch.map((i) => i.ref).filter((x) => /^[nu]:/.test(x)), ['n:n1', 'u:21', 'n:n2'], 'what is condensed');
+  run.memory = { summary: 'condensed', upto: 1000, updatedAt: 1000 };
+  assert.deepEqual(notesOf(run), ['不要動正式資料庫']);
+  // The next message of the conversation. (A message's own note, with its files, is not one more.)
+  assert.deepEqual(W.ownUserWords(run).map((w) => [w.id, w.text]), [['g:r', 'g'], ['u:21', 'also update the README'], ['n:n3', '不要動正式資料庫']]);
+  const next = { ...sharedRun('/p').run, id: 'r2', createdAt: 2000 };
+  W.applyCarried(next, W.carriedState({ ...run, memory: undefined, steps: [] }, { now: 2000, lastEditSeen: 0, agentLabel: () => 'x' }));
+  assert.deepEqual(next.earlierUserWords.map((w) => w.id), ['g:r', 'u:21', 'n:n3']);
+  assert.deepEqual(notesOf(next), []);
+  assert.deepEqual(W.ownUserWords(next).map((w) => w.id), ['g:r2'], 'they are not its own');
+});
+
 test('使用者原文區塊回歸：大量舊訊息時整個區塊（標頭、省略清單、讀取說明）都在預算內；原文仍完整保存', () => {
   const words = Array.from({ length: 60 }, (_, i) => ({ id: `g:run-${String(i).padStart(2, '0')}`, runId: `run-${i}`, ts: 1000 + i * 60000, text: `Message ${i}: keep rule ${i}. ${'(detail) '.repeat(20)}`, kind: 'request' }));
   const run = { id: 'now', createdAt: 9e12, config: { goal: 'current' }, earlierUserWords: words };

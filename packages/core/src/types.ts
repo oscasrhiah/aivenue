@@ -1738,7 +1738,7 @@ export interface WorkflowRun {
    * `agentId`: the main agent that waits, nothing else of the workflow starts before then; without it, a sub-agent waits.
    */
   resets?: Record<string, { at: number; agentId?: string }>;
-  /** What the user said while no agent was there to be told (all waited for a quota reset): it comes with the next main agent's turn. */
+  /** What the user said and no main agent has read yet: it comes with the next turn of the one at work, waiting or still to come. */
   untold?: string;
   /** The official quota of each account that worked on it, for what it used of it. */
   quota?: Record<string, QuotaUse>;
