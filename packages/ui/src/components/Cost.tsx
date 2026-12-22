@@ -5,6 +5,7 @@ import { hub, useProviders } from '../api';
 import { useT, type T } from '../i18n';
 import { agentRole, fmtTokens, modelLabel, providerName, roleLabel } from '../util';
 import { Dialog, Hint } from './Kit';
+import { QuotaUsed } from './QuotaUsed';
 
 const BLOCK_LABEL = (t: T, key: string) =>
   ({
@@ -118,6 +119,7 @@ function ModelName({ m }: { m: CostModelRow }) {
 /** Where a workflow's tokens and time went (docs/workflow-efficiency-plan.md A2). */
 export function CostWindow({ run, onClose }: { run: WorkflowRun; onClose: () => void }) {
   const t = useT();
+  const providers = useProviders();
   const [data, setData] = useState<CostBreakdown>();
   const [error, setError] = useState<string>();
   useEffect(() => {
@@ -139,6 +141,7 @@ export function CostWindow({ run, onClose }: { run: WorkflowRun; onClose: () => 
         <div className="mem-body">
           {/* The window is one workflow's; the Settings usage page counts every workflow. */}
           <div className="muted tiny">{t('只計算這個工作流', 'This workflow only')}</div>
+          <QuotaUsed run={run} providers={providers} />
           {error && <div className="err-text small">{error}</div>}
           {data && (
             <>

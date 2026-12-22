@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Activity, ArrowDown, ArrowUp, ChevronDown, ChevronRight, ChevronUp, Circle, CircleCheck, CircleDashed, CircleHelp, CircleSlash, CircleStop, CircleX, GitBranch, Hand, LoaderCircle, LogIn, MessageCircleQuestionMark, Network, PanelRight, RefreshCw, Signpost, Target, Undo2, Waypoints, File, FileArchive, FileAudio, FileSpreadsheet, FileText, FileVideo, Folder, Image as ImageIcon, NotebookPen, Paperclip, Pause, Pencil, Play, Shuffle, Square, TriangleAlert, X, type LucideIcon } from 'lucide-react';
+import { Activity, ArrowDown, ArrowUp, ChevronDown, ChevronRight, ChevronUp, Circle, CircleCheck, CircleDashed, CircleHelp, CircleSlash, CircleStop, CircleX, GitBranch, Hand, LoaderCircle, LogIn, MessageCircleQuestionMark, Network, PanelRight, RefreshCw, Signpost, Target, Undo2, Waypoints, File, FileArchive, FileAudio, FileSpreadsheet, FileText, FileVideo, Folder, Image as ImageIcon, NotebookPen, Paperclip, Pause, Pencil, Play, Shuffle, Square, TimerReset, TriangleAlert, X, type LucideIcon } from 'lucide-react';
 import { Ico } from '../icons';
 import type { AdvisorConfig, AgentRunInfo, AssignmentResult, Attachment, HumanDecision, ModelInfo, PermissionLevel, PreflightItem, ProviderInfo, WorkflowConfig, WorkflowRun, WorkflowStatus } from '../../../core/src/types';
 import { fileUrl, hub, useAgentEvents, useDeleted, useHostInfo, useProviders, useThreads, useUsage, useWorkflow, useWorkflows } from '../api';
@@ -28,8 +28,9 @@ import { flowInUse, settingsOf, setupOf, withSettings, type Setup } from '../../
 import { followUpGoal } from '../followUp';
 import { chatLines, deliverableRows, isLive, procAlive, resultText, verificationStates, workItems, type ChatLine, type VerificationState } from '../timeline';
 import { CheckRows } from '../components/Checks';
+import { QuotaUsed } from '../components/QuotaUsed';
 import { FinalWho, ReviewResult, reviewShown } from '../components/ReviewResult';
-import { cx, duration, folderName, fullTime, modelLabel, msgTime, providerName, recentFolders, roleLabel, saidOwner, waitKind, waitWord, wfStatus, type WaitKind } from '../util';
+import { cx, duration, folderName, fullTime, modelLabel, msgTime, providerName, recentFolders, resetAt, resetWord, roleLabel, saidOwner, waitKind, waitWord, wfStatus, type WaitKind } from '../util';
 import { Markdown } from '../components/Markdown';
 import { CopyButton } from '../components/CopyButton';
 import { headClickToggles, isFolded, previewLine, setFolded } from '../finalFold';
@@ -402,6 +403,7 @@ export function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   );
 }
 
+/** A decision. One Aivenue takes by itself later (`auto`: it waits for a quota reset) stands there in grey, with nothing that has to be pressed. */
 export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   const t = useT();
   const begun = useUnsent(threadOf(run), (u) => (u.answer?.id === d.id ? u.answer : undefined));
@@ -424,17 +426,24 @@ export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   const switches = d.options.filter((o) => o.id.startsWith('switch:'));
   const at = d.options.findIndex((o) => o.id.startsWith('switch:'));
   return (
-    <div className="decision">
-      <div className="decision-q">{d.message}</div>
+    <div className={cx('decision', d.auto && 'auto')}>
+      <div className="decision-q">
+        {d.auto && (
+          <>
+            <Ico i={TimerReset} size={16} />{' '}
+          </>
+        )}
+        {d.message}
+      </div>
       {d.allowText && <textarea rows={2} placeholder={t('給 agent 的意見，選填', 'A note for the agent, optional')} value={text} onChange={(e) => keep({ text: e.target.value })} />}
       <div className="row gap wrap">
         {d.options.map((o, i) =>
           o.id.startsWith('switch:') ? (
-            i === at && <SwitchChoices key="switch" options={switches} providers={providers} usage={usage} onChoose={choose} first={at === 0} />
+            i === at && <SwitchChoices key="switch" options={switches} providers={providers} usage={usage} onChoose={choose} first={at === 0 && !d.auto} />
           ) : o.input ? (
             <span key={o.id} className={cx('choice-input', entering === o.id && 'open')}>
               <button
-                className={cx('btn', i === 0 && 'primary', entering === o.id && 'active')}
+                className={cx('btn', i === 0 && !d.auto && 'primary', entering === o.id && 'active')}
                 onClick={() => {
                   setOpened(true);
                   keep({ picked: entering === o.id ? undefined : o.id, num: String(o.input!.value ?? '') });
@@ -462,7 +471,7 @@ export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
               )}
             </span>
           ) : (
-            <button key={o.id} className={cx('btn', i === 0 && 'primary', o.id === 'abort' && 'danger')} onClick={() => choose(o.id)}>
+            <button key={o.id} className={cx('btn', i === 0 && !d.auto && 'primary', o.id === 'abort' && 'danger')} onClick={() => choose(o.id)}>
               {o.label}
             </button>
           ),
@@ -1104,6 +1113,7 @@ function FinalResult({ run, providers }: { run: WorkflowRun; providers: Provider
           ))}
         </details>
       )}
+      <QuotaUsed run={run} providers={providers} />
       </div>
       )}
     </div>
@@ -1578,6 +1588,8 @@ export function Chat({ id }: { id?: string }) {
     ? (() => {
         const k = waitKind(run);
         if (k) return { word: waitWord(t, k), cls: 'warn', icon: WAIT_ICON[k], spin: false };
+        const reset = resetAt(run);
+        if (reset) return { word: resetWord(t, reset), cls: 'reset', icon: TimerReset, spin: false };
         const st = wfStatus(t, run.status);
         return { word: st.label, cls: st.cls, icon: STATUS_ICON[run.status], spin: run.status === 'running' };
       })()
@@ -1585,8 +1597,8 @@ export function Chat({ id }: { id?: string }) {
   // How long it ran (to its end, or so far), in words; when it started and ended in the tooltip. An interrupted one (the
   // app closed while it ran) counts to when it was interrupted, never on to now.
   const end = run ? (run.endedAt ?? (run.status === 'interrupted' ? (run.interruptedAt ?? run.updatedAt) : undefined)) : undefined;
-  // (Less the time it lay interrupted or stopped before it was resumed.)
-  const began = run ? run.createdAt + (run.timing?.idleMs ?? 0) : 0;
+  // (Less the time it lay interrupted or stopped before it was resumed, or waited for a quota reset.)
+  const began = run ? run.createdAt + (run.timing?.idleMs ?? 0) + (run.timing?.idleSince ? Date.now() - run.timing.idleSince : 0) : 0;
   const took = run ? duration(t, began, end, 1) : '';
   const tookS = run ? Math.max(0, Math.round(((end ?? Date.now()) - began) / 1000)) : 0;
   const when = run
@@ -1682,6 +1694,8 @@ export function Chat({ id }: { id?: string }) {
               ? t('請先回應上方的問題', 'Answer the question above first')
               : paused
                 ? t('已暫停，可以補充說明後按繼續', 'Paused: add a note if you like, then resume')
+                : resetAt(run!)
+                ? t('在等額度重置，訊息會在繼續時交給 agent', 'Waiting for a quota reset: a message goes to the agent when it goes on')
                 : t('agent 正在工作，訊息會立刻交給它們', 'Agents are working; a message goes to them right away')
             : run
               ? t('接著要做什麼？', 'What next?')
@@ -1956,6 +1970,7 @@ export function Chat({ id }: { id?: string }) {
                       ` 中斷時有 ${(run.waits ?? []).filter((w) => w.state === 'waiting').length} 個條件在等待：${(run.waits ?? []).filter((w) => w.state === 'waiting').map((w) => w.check.slice(0, 40)).join('、')}。接續時會交給 agent 用同一個 wait_id 繼續等，原本的逾時時間不變。`,
                       ` ${(run.waits ?? []).filter((w) => w.state === 'waiting').length} condition wait(s) were open; continuing hands them to the agents to keep waiting with the same wait_id and deadline.`,
                     )}
+                  {Object.entries(run.resets ?? {}).map(([id, r]) => t(` 中斷時在等 ${providerName(providers, id)} 的額度重置（${msgTime(r.at)}），接續後還沒到就繼續等。`, ` It was waiting for ${providerName(providers, id)}'s quota to reset (${msgTime(r.at)}); if that is still to come, it waits on.`))}
                   {!!doneOutside && t(` 已做過的 ${doneOutside} 個對外動作不會重做。`, ` The ${doneOutside} external action(s) already done will not be repeated.`)}
                   {!!run.interruptedFrom && (
                     <div className="row gap" style={{ marginTop: 8 }}>

@@ -1,4 +1,5 @@
 import { estimateTokens } from './agentContext';
+import { resetsAt, workedFrom } from './quotaWait';
 import type { ConversationStarts, CostBreakdown, CostModelRow, CostRow, ObservedTotals, PromptTotals, PromptTurn, TokenUsage, WorkflowRun } from './types';
 
 /**
@@ -165,13 +166,22 @@ export function addObserved(t: ObservedTotals | undefined, u: TokenUsage): Obser
   return out;
 }
 
-/** When a workflow started, for how long it took: later by the time it lay interrupted or stopped before it was resumed. */
-export const startedAt = (run: Pick<WorkflowRun, 'createdAt' | 'timing'>) => run.createdAt + (run.timing?.idleMs ?? 0);
+/** When a workflow started, for how long it took by `at`: later by the time it lay interrupted or stopped before it was resumed, or waited for a quota reset. */
+export const startedAt = (run: Pick<WorkflowRun, 'createdAt' | 'timing'>, at = Date.now()) => run.createdAt + (run.timing?.idleMs ?? 0) + (run.timing?.idleSince !== undefined ? Math.max(0, at - run.timing.idleSince) : 0);
 
-/** Waiting on the user (a decision, an approval an agent waits for, a pause): counted apart from working time (A2). */
+/**
+ * Waiting on the user (a decision, an approval an agent waits for, a pause): counted apart from working time (A2). While
+ * nothing but the reset of an account's quota is waited for, the time does not count at all.
+ */
 export function trackWaiting(run: WorkflowRun, at: number) {
   const waiting = !run.endedAt && (run.status === 'paused' || run.status === 'waiting_human' || !!run.approvals?.some((a) => !a.abandoned));
   const t = (run.timing ??= { waitingMs: 0 });
+  const idle = !waiting && !!resetsAt(run);
+  if (idle && t.idleSince === undefined) t.idleSince = at;
+  else if (!idle && t.idleSince !== undefined) {
+    t.idleMs = (t.idleMs ?? 0) + Math.max(0, at - t.idleSince);
+    t.idleSince = undefined;
+  }
   if (waiting && t.waitingSince === undefined) t.waitingSince = at;
   else if (!waiting && t.waitingSince !== undefined) {
     t.waitingMs += Math.max(0, at - t.waitingSince);
@@ -211,7 +221,7 @@ export function costBreakdown(run: WorkflowRun, at = Date.now()): CostBreakdown 
     const key = a.role === 'compactor' ? (/共用筆記|shared notes/i.test(a.task) ? 'librarian' : 'compaction') : a.answersAs ? `answer@${a.answersAs}` : a.stage ? `${a.role}@${a.stage}` : a.role;
     const role = a.answersAs ?? a.role;
     const row = rows.get(key) ?? { key, role, stage: a.role === 'compactor' || a.answersAs ? undefined : a.stage, agents: 0, agentMs: 0, observed: EMPTY(), promptTokens: 0, turns: 0 };
-    const ms = a.startedAt ? Math.max(0, (a.endedAt ?? at) - a.startedAt) : 0;
+    const ms = a.startedAt ? Math.max(0, (a.endedAt ?? at) - workedFrom(a, at)!) : 0;
     row.agents++;
     row.agentMs += ms;
     agentMs += ms;
@@ -257,8 +267,9 @@ export function costBreakdown(run: WorkflowRun, at = Date.now()): CostBreakdown 
   }
   const t = run.timing;
   const waitingMs = (t?.waitingMs ?? 0) + (t?.waitingSince !== undefined ? Math.max(0, at - t.waitingSince) : 0);
+  const end = run.endedAt ?? (run.status === 'interrupted' ? (run.interruptedAt ?? run.updatedAt) : at);
   return {
-    wallMs: Math.max(0, (run.endedAt ?? (run.status === 'interrupted' ? (run.interruptedAt ?? run.updatedAt) : at)) - startedAt(run)),
+    wallMs: Math.max(0, end - startedAt(run, end)),
     agentMs,
     waitingMs,
     rows: [...rows.values()],

@@ -10,7 +10,7 @@ import { execFileSync, spawn } from 'node:child_process';
 // 工作流狀態機的回歸測試：真正的 Orchestrator，只把 CLI 換成依角色回應的替身 agent，
 // 用來模擬各種結果、斷線、崩潰、錯誤核准與結果遺失。
 const bundled = await build({
-  stdin: { contents: `export { Orchestrator, sessionGone } from './packages/core/src/orchestrator'; export { RunStore } from './packages/core/src/store'; export { applyStandard } from './packages/core/src/flowMode'; export { CapabilityStore } from './packages/core/src/capabilities';`, resolveDir: process.cwd() },
+  stdin: { contents: `export { Orchestrator, sessionGone } from './packages/core/src/orchestrator'; export { RunStore } from './packages/core/src/store'; export { closeQuestion, newsIn } from './packages/core/src/attention'; export { applyStandard } from './packages/core/src/flowMode'; export { CapabilityStore } from './packages/core/src/capabilities';`, resolveDir: process.cwd() },
   bundle: true,
   platform: 'node',
   format: 'cjs',
@@ -27,7 +27,7 @@ const bundled = await build({
 });
 const mod = { exports: {} };
 new Function('require', 'module', 'exports', bundled.outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
-const { Orchestrator, RunStore, applyStandard, CapabilityStore, sessionGone } = mod.exports;
+const { Orchestrator, RunStore, applyStandard, CapabilityStore, sessionGone, closeQuestion, newsIn } = mod.exports;
 
 test('RunStore.summary 帶出等待的種類：問題、核准（工作流仍在執行）、其他決定；沒在等就沒有這一欄', () => {
   const run = (o) => ({ id: 'r', config: { title: 't', cwd: 'C:\\p' }, status: 'running', createdAt: 1, updatedAt: 2, agents: {}, ...o });
@@ -37,6 +37,13 @@ test('RunStore.summary 帶出等待的種類：問題、核准（工作流仍在
   assert.equal(RunStore.summary(run({ approvals: [{ id: 'a' }] })).waiting, 'approval');
   assert.ok(!('waiting' in RunStore.summary(run({ status: 'paused', approvals: [{ id: 'a' }] }))));
   assert.ok(!('waiting' in RunStore.summary(run({}))));
+  // Waiting for a quota reset is nothing for the user to do; an approval that waits meanwhile is.
+  const reset = { pending: { id: 'd', auto: { at: 5, optionId: 'retry' } } };
+  assert.ok(!('waiting' in RunStore.summary(run(reset))));
+  assert.ok(!('resumesAt' in RunStore.summary(run({ ...reset, agents: { a: { status: 'running' } } }))), 'another agent works meanwhile');
+  assert.equal(RunStore.summary(run(reset)).resumesAt, 5);
+  assert.equal(RunStore.summary(run({ ...reset, approvals: [{ id: 'a' }] })).waiting, 'approval');
+  assert.ok(!('resumesAt' in RunStore.summary(run({ ...reset, approvals: [{ id: 'a' }] }))));
   // Its folder is the user's, not the isolated copy the agents work in (the new chat offers it as a recent folder).
   assert.equal(RunStore.summary(run({ config: { title: 't', cwd: 'C:\\wt\\copy' }, worktree: { origCwd: 'C:\\p', state: 'active' } })).cwd, 'C:\\p');
   assert.equal(RunStore.summary(run({})).cwd, 'C:\\p');
@@ -78,7 +85,7 @@ function setup(o = {}) {
     registry,
     // `host`: whose hub this is (the VS Code extension's or the app's, the default).
     store: new RunStore(path.join(dir, 'home'), o.host),
-    usage: { recordRun() {}, recordError() {}, recordUsage() {}, cachedSummary: () => [], summary: async (specs) => specs.map((s) => ({ providerId: s.id, official: o.windows ? { windows: o.windows(s.id), updatedAt: Date.now(), source: 'codex-live' } : undefined })) },
+    usage: { recordRun() {}, recordError() {}, recordUsage() {}, cachedSummary: () => [], summary: async (specs) => specs.map((s) => ({ providerId: s.id, official: o.windows?.(s.id) ? { windows: o.windows(s.id), updatedAt: Date.now(), source: 'codex-live' } : undefined })), ...o.usage },
     capabilities: o.capabilities?.(dir) ?? { serversFor: async () => [], skillsBlock: () => '', instructionsFor: () => undefined, skillsDir: dir },
     attachments: { prepare: async (a) => ({ attachments: a ?? [], warnings: [] }), adopt: (_id, a) => a ?? [], runDir: () => dir },
     dataDir: path.join(dir, 'home'),
@@ -2244,6 +2251,852 @@ test('工作中途用量超過上限：agent 被停下並問你；選結束就�
   orch.decide(id, r.pending.id, 'abort');
   r = await settle(orch, id);
   assert.equal(r.status, 'cancelled');
+});
+
+// ---------- 等額度重置後自己繼續 ----------
+
+/** Aivenue's clock, moved on: agents whose quota reset is more than a minute ago go on. */
+const clockAt = (orch, at) => orch.checkResets(at);
+const ofPending = (r) => r.pending?.options.map((o) => o.id);
+/** An account (`fake`) whose 5-hour window is `q.used` percent used and resets at `q.at`; the other one is free. */
+const quota = (used, at = Date.now() + 3 * HOUR) => {
+  const q = { used, at };
+  return { q, windows: (id) => [{ minutes: 300, usedPercent: id === 'fake' ? q.used : 1, resetsAt: q.at }, { minutes: 10080, usedPercent: 20, resetsAt: Date.now() + 90 * HOUR }] };
+};
+/** The implementer's account at its cap, and the user chose to wait for the reset. */
+async function atCap(o = {}, over = {}) {
+  const { q, windows } = quota(85);
+  const s = setup({ caps: { fake: { '300:': 80 } }, windows, ...o });
+  const calls = fakeAgents(s.orch, o.script ?? {});
+  const id = s.orch.start(config(s.cwd, { ...noPlan, ...over })).id;
+  const r = await waitPending(s.orch, id);
+  const asked = r.pending;
+  s.orch.decide(id, asked.id, 'wait', o.note);
+  await until(() => r.pending?.auto);
+  return { ...s, q, windows, calls, id, r, asked };
+}
+const LIMIT = "You've hit your 5-hour limit · resets 11:20pm";
+/** The implementer's CLI says its quota is used up, and the user chose to wait for the reset. */
+async function outOfQuota(o = {}, script = {}) {
+  const { q, windows } = quota(100);
+  const s = setup({ windows, ...o });
+  const calls = fakeAgents(s.orch, { executor: [{ error: LIMIT }, defaults.executor], ...script });
+  const id = s.orch.start(config(s.cwd, { ...noPlan, ...o.config })).id;
+  const r = await waitPending(s.orch, id);
+  const asked = r.pending;
+  s.orch.decide(id, asked.id, 'wait', o.note);
+  await until(() => r.pending?.auto);
+  return { ...s, q, windows, calls, id, r, asked };
+}
+
+/** The implementer stopped at the cap in the middle of its turn, and the user chose to wait for the reset. `next`: its turns after that. */
+async function stoppedAtCap(next = [], over = {}) {
+  const { q, windows } = quota(10);
+  const s = setup({ caps: { fake: { '300:': 80 } }, windows, resumable: true });
+  let started;
+  const going = new Promise((res) => (started = res));
+  fakeAgents(s.orch, { executor: [async (_o, _s, a) => (started(), stoppedTurn(a, 's1')), ...next] });
+  const id = s.orch.start(config(s.cwd, { ...noPlan, ...over })).id;
+  await going;
+  q.used = 90;
+  await s.orch.checkCaps();
+  const r = await waitPending(s.orch, id);
+  s.orch.decide(id, r.pending.id, 'wait');
+  await until(() => r.pending?.auto);
+  return { ...s, q, id, r };
+}
+
+test('用量上限的問題：知道何時重置才多一個「等到…重置後繼續」，不是第一個選項；選了之後不算等你處理，時間到再查一次額度，夠了才自己開始', async () => {
+  const { orch, id, r, asked, q, calls } = await atCap();
+  assert.deepEqual(asked.options.map((o) => o.id), ['switch:fake2', 'raise', 'retry', 'wait', 'pause', 'abort']);
+  const two = (n) => String(n).padStart(2, '0');
+  const time = (ts) => `${new Date(ts).toDateString() === new Date().toDateString() ? '' : `${new Date(ts).getFullYear() === new Date().getFullYear() ? '' : `${new Date(ts).getFullYear()}/`}${new Date(ts).getMonth() + 1}/${new Date(ts).getDate()} `}${two(new Date(ts).getHours())}:${two(new Date(ts).getMinutes())}`;
+  assert.equal(asked.options.find((o) => o.id === 'wait').label, `等到 ${time(q.at)} 重置後繼續`);
+  // The question stays, changed: when it goes on, what must not happen until then, and the other options.
+  assert.notEqual(r.pending.id, asked.id);
+  assert.deepEqual(r.pending.auto, { at: q.at, optionId: 'retry' });
+  assert.equal(r.pending.message, `fake · 實作 在等額度重置，${time(q.at)} 之後自己繼續。這段時間 Aivenue 要開著，電腦不能睡眠。`);
+  assert.deepEqual(r.pending.options.map((o) => [o.id, o.label])[0], ['retry', '現在就試一次']);
+  assert.deepEqual(ofPending(r), ['retry', 'switch:fake2', 'raise', 'pause', 'abort']);
+  assert.throws(() => orch.decide(id, asked.id, 'retry'), /已經失效/, 'the card in another window is out of date');
+  const s = RunStore.summary(r);
+  assert.deepEqual([s.status, s.waiting, s.resumesAt], ['running', undefined, q.at]);
+  assert.equal(Object.values(r.agents)[0].resetsAt, q.at, 'its card says it');
+  // Not before the minute after it (resets come late).
+  clockAt(orch, q.at + 59000);
+  await new Promise((res) => setTimeout(res, 50));
+  assert.ok(r.pending?.auto);
+  assert.equal(calls.length, 0);
+  q.used = 2;
+  clockAt(orch, q.at + 60000);
+  assert.equal((await settle(orch, id)).status, 'completed', r.error);
+  assert.deepEqual(calls, ['executor', 'code_reviewer']);
+  assert.ok(!r.log.some((l) => /你的決定: 現在就試一次/.test(l.text)), 'Aivenue went on, not the user');
+  assert.ok(r.log.some((l) => l.chat && /fake 的額度重置時間到了，重新查詢額度後繼續/.test(l.text)));
+  assert.equal(r.resets, undefined);
+  assert.equal(Object.values(r.agents)[0].resetsAt, undefined);
+
+  // Without a reset time there is nothing to wait for. Two windows at their caps: the later reset counts, if both are known.
+  const later = Date.now() + 70 * HOUR;
+  for (const [weekly, at] of [[undefined, undefined], [later, later]]) {
+    const x = setup({ caps: { fake: { '300:': 50, '10080:': 50 } }, windows: () => [{ minutes: 300, usedPercent: 60, resetsAt: Date.now() + HOUR }, { minutes: 10080, usedPercent: 60, resetsAt: weekly }] });
+    fakeAgents(x.orch, {});
+    const p = await waitPending(x.orch, x.orch.start(config(x.cwd, noPlan)).id);
+    assert.equal(p.pending.options.some((o) => o.id === 'wait'), !!at);
+    if (!at) continue;
+    x.orch.decide(p.id, p.pending.id, 'wait');
+    await until(() => p.pending?.auto);
+    assert.equal(p.pending.auto.at, at);
+    x.orch.cancel(p.id);
+  }
+});
+
+test('重置時間到了額度仍然不夠：照原來的問題再問一次，agent 沒有開始；重置之後，你設的上限照樣會把它停下', async () => {
+  let started;
+  const going = new Promise((res) => (started = res));
+  const { orch, id, r, q, calls } = await atCap({ script: { executor: [async (_o, _s, a) => (started(), await new Promise((res) => a.signal.addEventListener('abort', res)), { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: 'Cancelled' })] } });
+  const first = q.at;
+  q.at += 2 * HOUR;
+  clockAt(orch, first + 60000);
+  await until(() => r.pending && !r.pending.auto);
+  assert.match(r.pending.message, /5 小時額度已用 85%，達到你設的上限 80%/);
+  assert.equal(r.pending.options.some((o) => o.id === 'wait'), true);
+  assert.equal(calls.length, 0);
+  orch.decide(id, r.pending.id, 'wait');
+  await until(() => r.pending?.auto?.at === q.at);
+  q.used = 1;
+  clockAt(orch, q.at + 60000);
+  await going;
+  q.used = 81;
+  await orch.checkCaps();
+  await until(() => r.pending && !r.pending.auto);
+  assert.match(r.pending.message, /已用 81%，達到你設的上限 80%/);
+  orch.cancel(id);
+  await settle(orch, id);
+});
+
+test('CLI 說額度用完：重新查這個帳號，等的是用完的那幾項裡最晚的重置（別的模型的不算）；到時還沒恢復就再問；你選的時候寫的話交給重試的 agent', async () => {
+  const at = Date.now() + 2 * HOUR;
+  let windows = [
+    { minutes: 300, usedPercent: 100, resetsAt: at },
+    { minutes: 10080, usedPercent: 99.7, resetsAt: at + 40 * HOUR },
+    { minutes: 10080, usedPercent: 100, resetsAt: at + 80 * HOUR, label: '每週額度（Opus）' },
+    { minutes: 43200, usedPercent: 60, resetsAt: at + 200 * HOUR },
+  ];
+  const { orch, cwd } = setup({ windows: () => windows });
+  const prompts = [];
+  let turn = 0;
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, opts) => {
+        prompts.push(opts.prompt);
+        // (Its CLI says which model it runs.)
+        opts.onEvent({ seq: 1, ts: Date.now(), kind: 'session', text: 'claude-sonnet-5-5' });
+        if (++turn < 2) return { lastSeq: 2, exitCode: 1, resumed: false, finalText: '', error: LIMIT };
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const id = orch.start(config(cwd, noPlan)).id;
+  const r = await waitPending(orch, id);
+  assert.match(r.pending.message, /沒有產出結果：You've hit your 5-hour limit/);
+  assert.deepEqual(ofPending(r), ['retry', 'switch:fake2', 'wait', 'pause', 'abort']);
+  assert.equal(Object.values(r.agents)[0].failure.kind, 'quota');
+  orch.decide(id, r.pending.id, 'wait', '先修測試');
+  await until(() => r.pending?.auto);
+  assert.equal(r.pending.auto.at, at + 40 * HOUR, 'the weekly one, not the one for Opus');
+  assert.equal(Object.values(r.agents)[0].resetsAt, at + 40 * HOUR);
+  await orch.interject(id, '也要更新 README');
+  // The weekly one is still used up, for longer than was said.
+  windows = [{ minutes: 10080, usedPercent: 100, resetsAt: at + 60 * HOUR }];
+  clockAt(orch, at + 40 * HOUR + 60000);
+  await until(() => r.pending && !r.pending.auto);
+  assert.match(r.pending.message, /沒有產出結果/);
+  assert.equal(prompts.length, 1, 'no agent was started for it');
+  orch.decide(id, r.pending.id, 'wait');
+  await until(() => r.pending?.auto?.at === at + 60 * HOUR);
+  windows = [{ minutes: 10080, usedPercent: 0 }];
+  clockAt(orch, at + 60 * HOUR + 60000);
+  assert.equal((await settle(orch, id)).status, 'completed', r.error);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /USER NOTE: 先修測試/);
+  assert.match(prompts[1], /也要更新 README/, 'and what they said while it waited');
+
+  // Its account cannot be read, or nothing there is used up: no time, no such option.
+  for (const w of [undefined, [{ minutes: 300, usedPercent: 97, resetsAt: at }]]) {
+    windows = w;
+    const x = setup({ windows: () => windows });
+    fakeAgents(x.orch, { executor: [{ error: LIMIT }] });
+    const p = await waitPending(x.orch, x.orch.start(config(x.cwd, noPlan)).id);
+    assert.deepEqual(ofPending(p), ['retry', 'switch:fake2', 'pause', 'abort']);
+    x.orch.cancel(p.id);
+  }
+});
+
+test('每一種「沒有交出結果」的問題，額度用完時都能等重置：計畫、計畫審查、程式碼審查、目標驗收、獨立審查、裁定，等到之後各自重做', async () => {
+  const review = { review: { target: '' }, implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } };
+  const only = (stage) => ({ provider: 'fake', ...stage });
+  for (const [who, over, options] of [
+    ['planner', {}, ['retry', 'switch:fake2', 'wait', 'pause', 'abort']],
+    ['plan_reviewer', { plan: { enabled: true, author: only(), reviewer: only(), maxRounds: 3, humanGate: false } }, ['retry', 'switch:fake2', 'wait', 'accept', 'pause', 'abort']],
+    ['code_reviewer', { ...noPlan, implement: { enabled: true, author: only(), reviewer: only(), maxRounds: 3, humanGate: false } }, ['retry', 'switch:fake2', 'wait', 'accept', 'pause', 'abort']],
+    ['verifier', { verify: { enabled: true, by: 'planner' } }, ['retry', 'switch:fake2', 'wait', 'incomplete', 'pause']],
+    ['independent', review, ['retry', 'switch:fake2', 'wait', 'pause', 'abort']],
+    ['adjudicator', { ...noPlan, implement: { enabled: true, author: only(), reviewer: { provider: 'fake2' }, maxRounds: 4, humanGate: false } }, ['switch:fake2', 'retry', 'wait', 'keep', 'dismiss', 'pause', 'abort']],
+  ]) {
+    const { q, windows } = quota(100);
+    const { orch, cwd } = setup({ windows });
+    const does = {
+      ...defaults,
+      independent: { tool: 'submit_review', args: { verdict: 'approve', summary: 'ok', issues: [], checked: ['all'], not_checked: ['nothing'] } },
+      adjudicator: { tool: 'submit_ruling', args: { rulings: [{ issue_id: 'R1', ruling: 'dismiss', reason: 'single-threaded' }] } },
+    };
+    // (A ruling is only asked for when an issue comes back after the author rebutted it.)
+    const rebut = { tool: 'submit_work', args: { summary: 'no change', responses: [{ issue_id: 'R1', action: 'rebutted', note: 'single thread' }] } };
+    const dispute = who === 'adjudicator' && { code_reviewer: [{ tool: 'submit_review', args: { verdict: 'revise', summary: 'no', issues: [{ id: 'R1', severity: 'major', title: 'use a mutex' }] } }], executor: [defaults.executor, rebut] };
+    const calls = fakeAgents(orch, { ...dispute, [who]: [{ error: LIMIT }, does[who]] });
+    const id = orch.start(config(cwd, over)).id;
+    const r = await waitPending(orch, id);
+    assert.deepEqual(ofPending(r), options, who);
+    orch.decide(id, r.pending.id, 'wait');
+    await until(() => r.pending?.auto);
+    assert.deepEqual(ofPending(r), ['retry', ...options.filter((o) => o !== 'retry' && o !== 'wait')], who);
+    q.used = 0;
+    clockAt(orch, q.at + 60000);
+    assert.equal((await settle(orch, id)).status, 'completed', `${who}: ${r.error}`);
+    assert.equal(calls.filter((c) => c === who).length, 2);
+  }
+});
+
+test('等重置的時候：現在就試一次、換成別家、調整上限、停止都照選的做；暫停後繼續會接著等，時間在暫停中過了，繼續時就直接做', async () => {
+  // Try now, too early: the question comes back at once, and nothing started.
+  const a = await atCap();
+  a.orch.decide(a.id, a.r.pending.id, 'retry');
+  await until(() => a.r.pending && !a.r.pending.auto);
+  assert.ok(a.r.log.some((l) => /你的決定: 現在就試一次/.test(l.text)));
+  assert.equal(a.calls.length, 0);
+  // Then wait again, and raise the cap from the card.
+  a.orch.decide(a.id, a.r.pending.id, 'wait');
+  await until(() => a.r.pending?.auto);
+  a.orch.decide(a.id, a.r.pending.id, 'raise', '95');
+  assert.equal((await settle(a.orch, a.id)).status, 'completed');
+  assert.equal(a.caps.fake['300:'], 95);
+
+  const b = await atCap();
+  b.orch.decide(b.id, b.r.pending.id, 'switch:fake2');
+  assert.equal((await settle(b.orch, b.id)).status, 'completed');
+  assert.equal(b.r.config.implement.author.provider, 'fake2');
+
+  const c = await outOfQuota();
+  c.orch.cancel(c.id);
+  assert.equal((await settle(c.orch, c.id)).status, 'cancelled');
+  assert.deepEqual([c.r.pending, c.r.resets, Object.values(c.r.agents)[0].resetsAt], [undefined, undefined, undefined]);
+  clockAt(c.orch, c.q.at + 60000);
+  await new Promise((res) => setTimeout(res, 50));
+  assert.equal(c.calls.length, 1, 'it does not go on any more');
+  // Stopped in the middle of its turn before that: it is over too, not "paused" for good.
+  const mid = await stoppedAtCap();
+  mid.orch.cancel(mid.id);
+  assert.equal((await settle(mid.orch, mid.id)).status, 'cancelled');
+  assert.deepEqual(Object.values(mid.r.agents).map((a) => [a.status, !!a.endedAt]), [['cancelled', true]]);
+
+  for (const how of ['card', 'button']) {
+    const d = await outOfQuota();
+    const card = d.r.pending;
+    if (how === 'card') d.orch.decide(d.id, card.id, 'pause');
+    else d.orch.pause(d.id);
+    assert.deepEqual([d.r.status, d.r.pending], ['paused', undefined]);
+    clockAt(d.orch, d.q.at - HOUR);
+    d.orch.resume(d.id);
+    assert.equal(d.r.pending, card, 'before the time: it waits on');
+    d.orch.pause(d.id);
+    d.r.pending = undefined;
+    // The time comes while it is paused: nothing starts or is asked, and it goes on as soon as the user does.
+    clockAt(d.orch, d.q.at + 60000);
+    await new Promise((res) => setTimeout(res, 50));
+    assert.deepEqual([d.calls.length, d.r.status, d.r.pending], [1, 'paused', undefined]);
+    d.q.used = 0;
+    card.auto.at = Date.now() - HOUR;
+    d.orch.resume(d.id);
+    assert.equal((await settle(d.orch, d.id)).status, 'completed', d.r.error);
+  }
+});
+
+test('等重置的時候送訊息、改設定：訊息在繼續時交給 agent；把角色換給別的帳號、拿掉審查者、在用量頁調高上限，都不用再等', async () => {
+  // A message: the agent stopped in the middle of its turn gets it when it goes on.
+  const prompts = [];
+  const { q, id, r, ...s } = await stoppedAtCap([async (o, secret, a) => (prompts.push([a.resumeSessionId, a.prompt]), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))]);
+  await s.orch.interject(id, '也要更新 README');
+  assert.ok(r.pending?.auto, 'it goes on waiting');
+  assert.equal(prompts.length, 0);
+  q.used = 0;
+  clockAt(s.orch, q.at + 60000);
+  assert.equal((await settle(s.orch, id)).status, 'completed', r.error);
+  assert.equal(prompts[0][0], 's1');
+  assert.match(prompts[0][1], /也要更新 README/);
+  assert.doesNotMatch(prompts[0][1], /user paused/i, 'nobody did');
+
+  // The role given to another account in the settings: it goes on there, with the model chosen for it.
+  const used = [];
+  const by = { executor: [async (o, secret, a) => (used.push([a.spec.id, a.model]), a.spec.id === 'fake' ? { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: LIMIT } : void (await o.callTool(secret, 'submit_work', { summary: 'done' })))] };
+  const cap = await atCap({ script: by });
+  cap.orch.updateConfig(cap.id, { permission: 'edit' });
+  assert.ok(cap.r.pending?.auto, 'any other setting does not end the wait');
+  cap.orch.updateConfig(cap.id, { implement: { ...cap.r.config.implement, author: { provider: 'fake2', model: 'm2' } } });
+  assert.equal((await settle(cap.orch, cap.id)).status, 'completed', cap.r.error);
+  const limit = await outOfQuota({}, by);
+  limit.orch.updateConfig(limit.id, { implement: { ...limit.r.config.implement, author: { provider: 'fake2', model: 'm2' } } });
+  assert.equal((await settle(limit.orch, limit.id)).status, 'completed', limit.r.error);
+  assert.deepEqual(used, [['fake2', 'm2'], ['fake', undefined], ['fake2', 'm2']]);
+
+  // No reviewer any more, while it is the reviewer that waits.
+  const both = () => ({ implement: { enabled: true, author: { provider: 'fake2' }, reviewer: { provider: 'fake' }, maxRounds: 3, humanGate: false } });
+  const rev = await outOfQuota({ config: both() }, { executor: [defaults.executor], code_reviewer: [{ error: LIMIT }] });
+  assert.equal(rev.asked.options.some((o) => o.id === 'accept'), true);
+  rev.orch.updateConfig(rev.id, { implement: { ...rev.r.config.implement, reviewer: null } });
+  assert.equal((await settle(rev.orch, rev.id)).status, 'completed', rev.r.error);
+  const revCap = await atCap({}, both());
+  revCap.orch.updateConfig(revCap.id, { implement: { ...revCap.r.config.implement, reviewer: null } });
+  assert.equal((await settle(revCap.orch, revCap.id)).status, 'completed', revCap.r.error);
+  assert.deepEqual(revCap.calls, ['executor']);
+
+  // The cap raised on the usage page.
+  const page = await atCap();
+  page.caps.fake['300:'] = 90;
+  clockAt(page.orch, Date.now());
+  assert.equal((await settle(page.orch, page.id)).status, 'completed', page.r.error);
+});
+
+
+/** Aivenue starts again on the same data: closed properly, or (`crash`) only what was last saved is there. `put`: what the saved run says instead. */
+function reopen(s, o = {}, { crash = false, put } = {}) {
+  if (crash) s.orch.d.store.saveNow(s.r);
+  else s.orch.suspendAll();
+  const file = path.join(s.orch.d.store.dirOf(s.id), 'run.json');
+  const disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (put) fs.writeFileSync(file, JSON.stringify({ ...disk, ...put(disk) }));
+  const next = setup({ dir: s.dir, windows: s.windows, caps: s.caps, ...o });
+  return { ...next, q: s.q, windows: s.windows, id: s.id, r: next.orch.runs.get(s.id) };
+}
+
+test('等重置的時候你說的話不會漏掉：選的時候寫的、暫停後按繼續時寫的、只交摘要時送的訊息，都交給接下來工作的 agent；它沒讀到就失敗的，留給下一次；重新啟動也還在', async () => {
+  const seen = [];
+  const works = async (o, secret, a) => (seen.push(a.prompt), void (await o.callTool(secret, 'submit_work', { summary: 'done' })));
+  const fails = async (_o, _s, a) => (seen.push(a.prompt), ended('', { exitCode: 1, error: LIMIT }));
+  const goOn = async (s) => {
+    s.q.used = 0;
+    clockAt(s.orch, s.q.at + 60000);
+    await until(() => seen.length === 1);
+  };
+  // Not started yet, in the middle of its turn, or failed on the limit: whoever goes on gets it, once.
+  for (const waiting of [() => atCap({ script: { executor: [works] } }), () => stoppedAtCap([works]), () => outOfQuota({}, { executor: [{ error: LIMIT }, works] })]) {
+    seen.length = 0;
+    const s = await waiting();
+    s.orch.pause(s.id);
+    await s.orch.interject(s.id, '也要更新 README');
+    s.orch.resume(s.id, '先看 docs 資料夾');
+    assert.ok(s.r.pending?.auto, 'it waits on');
+    await goOn(s);
+    assert.equal((await settle(s.orch, s.id)).status, 'completed', s.r.error);
+    assert.match(seen[0], /THE USER SENT YOU A MESSAGE[^\n]*\n也要更新 README\n先看 docs 資料夾/);
+    assert.equal(s.r.untold, undefined);
+  }
+
+  // Typed at the question of the usage cap, with this answer or another one; again when the first try fails unread.
+  for (const other of [false, true]) {
+    seen.length = 0;
+    const s = await atCap({ note: other ? undefined : '欄位照字母排', script: { executor: [fails, works] } });
+    if (other) {
+      s.orch.decide(s.id, s.r.pending.id, 'retry');
+      await until(() => s.r.pending && !s.r.pending.auto);
+      s.orch.decide(s.id, s.r.pending.id, 'switch:fake2', '欄位照字母排');
+    } else await goOn(s);
+    s.orch.decide(s.id, (await waitPending(s.orch, s.id)).pending.id, 'retry');
+    assert.equal((await settle(s.orch, s.id)).status, 'completed', s.r.error);
+    assert.equal(seen.length, 2);
+    for (const p of seen) assert.match(p, /THE USER SENT YOU A MESSAGE[^\n]*\n欄位照字母排/);
+  }
+
+  // Typed at the question that comes back because the quota did not, after a restart.
+  seen.length = 0;
+  const held = reopen(await outOfQuota());
+  fakeAgents(held.orch, { executor: [works] });
+  held.orch.autoResume();
+  await until(() => held.r.pending?.auto);
+  clockAt(held.orch, held.q.at + 60000);
+  await until(() => held.r.pending && !held.r.pending.auto);
+  held.orch.decide(held.id, held.r.pending.id, 'retry', '先修測試');
+  assert.equal((await settle(held.orch, held.id)).status, 'completed', held.r.error);
+  assert.match(seen[0], /THE USER SENT YOU A MESSAGE[^\n]*\n先修測試/);
+
+  // Agents that share only summaries have no shared notes to read it in. The first one fails before it read anything.
+  seen.length = 0;
+  const s = await outOfQuota({ config: { contextSharing: 'summary' } }, { executor: [{ error: LIMIT }, fails, works] });
+  await s.orch.interject(s.id, '欄位要有單位');
+  await goOn(s);
+  await waitPending(s.orch, s.id);
+  const again = reopen(s);
+  fakeAgents(again.orch, { executor: [works] });
+  again.orch.autoResume();
+  assert.equal((await settle(again.orch, s.id)).status, 'completed', again.r.error);
+  assert.equal(seen.length, 2);
+  for (const p of seen) assert.match(p, /THE USER SENT YOU A MESSAGE[^\n]*\n欄位要有單位/);
+});
+
+test('等重置的時候重新啟動：不管隔幾天、接續過幾次都自己接著等，不問你、也不啟動 agent；再重開一次也一樣；時間過了就直接從中斷的那一輪做', async () => {
+  const first = await outOfQuota();
+  // Closed four days ago after three resumes: an ordinary workflow would stay interrupted.
+  const second = reopen(first, {}, { put: (d) => ({ resumes: 3, updatedAt: d.updatedAt - 96 * HOUR, stoppedAt: d.stoppedAt - 96 * HOUR }) });
+  assert.deepEqual([second.r.status, second.r.pending, Object.values(second.r.agents)[0].resetsAt], ['interrupted', undefined, undefined]);
+  const closed = RunStore.summary(second.r);
+  assert.deepEqual([closed.waiting, closed.resumesAt], [undefined, undefined], 'interrupted: it does not claim to go on by itself');
+  let calls = fakeAgents(second.orch, {});
+  assert.deepEqual(second.orch.autoResume(), [first.id]);
+  const waits = (s) => {
+    assert.deepEqual(s.r.pending?.auto, { at: first.q.at, optionId: 'retry' }, 'at once, with the rest of the time');
+    assert.equal(RunStore.summary(s.r).resumesAt, first.q.at);
+    assert.deepEqual(ofPending(s.r), ['retry', 'switch:fake2', 'pause', 'abort']);
+    assert.equal(Object.values(s.r.agents)[0].resetsAt, first.q.at);
+    // Nothing to tell outside the page either; but closing the window would cut it off, so that asks first.
+    assert.deepEqual([newsIn(s.r).size, closeQuestion([s.r], true)?.message], [0, '還有 1 個工作流在執行']);
+  };
+  waits(second);
+  assert.equal(second.r.resumes, 3, 'waiting on is no resume');
+  await new Promise((res) => setTimeout(res, 100));
+  assert.equal(calls.length + Object.keys(second.r.agents).length, 1, 'no agent was started or made');
+
+  // A crash while it waits.
+  const third = reopen(second, {}, { crash: true });
+  const prompts = [];
+  calls = fakeAgents(third.orch, { executor: [async (o, secret, a) => (prompts.push(a.prompt), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))] });
+  assert.deepEqual(third.orch.autoResume(), [first.id]);
+  waits(third);
+  first.q.used = 0;
+  clockAt(third.orch, first.q.at + 60000);
+  assert.equal((await settle(third.orch, first.id)).status, 'completed', third.r.error);
+  assert.deepEqual(calls, ['executor', 'code_reviewer']);
+  assert.match(prompts[0], /AIVENUE WAS RESTARTED/, 'it is told, after two restarts');
+  assert.equal(third.r.stages.implement.rounds.length, 1);
+  assert.equal(third.r.resets, undefined);
+
+  // The time passed while Aivenue was closed: no more waiting, and no half minute either.
+  const late = reopen(await outOfQuota(), {}, { put: (d) => ({ resets: { fake: { ...d.resets.fake, at: Date.now() - 30 * HOUR } } }) });
+  late.q.used = 0;
+  calls = fakeAgents(late.orch, {});
+  late.orch.autoResume();
+  assert.equal(late.r.pending, undefined);
+  assert.equal((await settle(late.orch, late.id)).status, 'completed', late.r.error);
+  assert.equal(calls.length, 2);
+  // …and the quota is still not back: then it is asked, as it would have been.
+  const still = reopen(await outOfQuota(), {}, { put: (d) => ({ resets: { fake: { ...d.resets.fake, at: Date.now() - HOUR } } }) });
+  calls = fakeAgents(still.orch, {});
+  still.orch.autoResume();
+  await until(() => still.r.pending);
+  assert.match(still.r.pending.message, /^實作（fake）沒有產出結果：You've hit your 5-hour limit/);
+  assert.deepEqual([still.r.pending.auto, calls.length], [undefined, 0]);
+  still.orch.cancel(still.id);
+});
+
+test('重新啟動時在等的是審查者的帳號：先等完，作者不會先開始；兩次重新啟動後，作者照樣知道自己交過什麼；卡片上能換審查者、調整上限；暫停過的等你按繼續', async () => {
+  const roles = { implement: { enabled: true, author: { provider: 'fake2' }, reviewer: { provider: 'fake' }, maxRounds: 3, humanGate: false } };
+  const waiting = () => outOfQuota({ config: structuredClone(roles) }, { executor: [{ tool: 'submit_work', args: { summary: 'slugs are lower case now' } }], code_reviewer: [{ error: LIMIT }] });
+  const s = reopen(reopen(await waiting()));
+  // (The one in between never went on: nothing of the round was taken back.)
+  assert.equal(s.r.stages.implement.rounds[0].submission.summary, 'slugs are lower case now');
+  const prompts = [];
+  const calls = fakeAgents(s.orch, { executor: [async (o, secret, a) => (prompts.push(a.prompt), void (await o.callTool(secret, 'submit_work', { summary: 'confirmed' })))] });
+  s.orch.autoResume();
+  await new Promise((res) => setTimeout(res, 100));
+  assert.deepEqual([calls.length, !!s.r.pending?.auto], [0, true]);
+  s.orch.decide(s.id, s.r.pending.id, 'switch:fake2');
+  assert.equal((await settle(s.orch, s.id)).status, 'completed', s.r.error);
+  assert.match(prompts[0], /already been submitted: "slugs are lower case now"/);
+  assert.equal(s.r.config.implement.reviewer.provider, 'fake2');
+
+  // At a cap: once the quota was read, it can be changed from the card too.
+  const cap = await atCap();
+  const reading = [{ providerId: 'fake', official: { updatedAt: Date.now(), windows: cap.windows('fake') } }];
+  const c = reopen(cap, { usage: { cachedSummary: () => reading } });
+  fakeAgents(c.orch, {});
+  c.orch.autoResume();
+  assert.deepEqual(ofPending(c.r), ['retry', 'switch:fake2', 'raise', 'pause', 'abort']);
+  c.orch.decide(c.id, c.r.pending.id, 'raise', '90');
+  assert.equal((await settle(c.orch, c.id)).status, 'completed', c.r.error);
+  assert.equal(c.caps.fake['300:'], 90);
+  // Try now, at the cap: the question, before any agent starts.
+  const now = reopen(await atCap());
+  const none = fakeAgents(now.orch, {});
+  now.orch.autoResume();
+  now.orch.decide(now.id, now.r.pending.id, 'retry');
+  await until(() => now.r.pending && !now.r.pending.auto);
+  assert.match(now.r.pending.message, /達到你設的上限 80%/);
+  assert.equal(none.length, 0);
+  now.orch.cancel(now.id);
+
+  // Paused while it waited: Aivenue leaves it so; 「繼續」 goes on waiting.
+  const p = await outOfQuota();
+  p.orch.decide(p.id, p.r.pending.id, 'pause');
+  const paused = reopen(p);
+  fakeAgents(paused.orch, {});
+  assert.deepEqual(paused.orch.autoResume(), []);
+  assert.equal(paused.r.interruptedFrom, 'paused');
+  paused.orch.resumeInterrupted(paused.id);
+  assert.equal(paused.r.pending?.auto?.at, p.q.at);
+  paused.orch.cancel(paused.id);
+  await settle(paused.orch, paused.id);
+  // Stopped is stopped: resumed later, it does not wait any more.
+  assert.equal(paused.r.resets, undefined);
+  fakeAgents(paused.orch, {});
+  paused.orch.resumeInterrupted(paused.id);
+  assert.equal((await settle(paused.orch, paused.id)).status, 'completed', paused.r.error);
+});
+
+test('好幾個工作流等同一個帳號：重置後一次一個，下一個先看前一個用掉多少；等別的帳號的不受影響', async () => {
+  const { q, windows } = quota(85);
+  const { orch, cwd } = setup({ ids: ['fake', 'fake2', 'other'], caps: { fake: { '300:': 80 }, other: { '300:': 80 } }, windows: (id) => (id === 'other' ? [{ minutes: 300, usedPercent: q.used, resetsAt: q.at }] : windows(id)) });
+  const started = [];
+  fakeAgents(orch, { executor: [async (o, secret, a) => (started.push(a.spec.id), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))] });
+  const runs = [];
+  for (const provider of ['fake', 'fake', 'fake', 'other']) {
+    const r = await waitPending(orch, orch.start(config(cwd, { ...noPlan, implement: { enabled: true, author: { provider }, reviewer: null, maxRounds: 1, humanGate: false } })).id);
+    orch.decide(r.id, r.pending.id, 'wait');
+    await until(() => r.pending?.auto);
+    runs.push(r);
+  }
+  const states = () => runs.map((r) => (r.status === 'completed' ? 'done' : r.pending?.auto ? 'waits' : r.pending ? 'asks' : r.status)).join();
+  q.used = 0;
+  clockAt(orch, q.at + 60000);
+  await until(() => states() === 'done,waits,waits,done');
+  assert.deepEqual(started.sort(), ['fake', 'other']);
+  clockAt(orch, q.at + 61000);
+  assert.equal(states(), 'done,waits,waits,done', 'half a minute apart');
+  clockAt(orch, q.at + 90000);
+  await until(() => states() === 'done,done,waits,done');
+  // What those two used is at the cap again: the third is asked about, not started.
+  q.used = 82;
+  clockAt(orch, q.at + 120000);
+  await until(() => states() === 'done,done,asks,done');
+  assert.equal(started.length, 3);
+  orch.cancel(runs[2].id);
+});
+
+test('等重置的時間不算工作：不碰到執行限制，不算進耗時、agent 耗時與等待你的時間；之後也不會馬上問「沒有進展」；你回答問題花的時間同樣不算沒有進展', async () => {
+  const hang = async (_o, _s, a) => stoppedTurn(a);
+  const { q, id, r, orch } = await stoppedAtCap([hang], { limits: { enabled: true, maxMinutes: 60, noProgressMinutes: 30 } });
+  /** Five hours go by. */
+  const pass = () => {
+    const a = Object.values(r.agents)[0];
+    for (const [o, keys] of [[r, ['createdAt', 'lastProgressAt']], [r.timing, ['idleSince', 'waitingSince']], [a, ['startedAt']], [a.idle ?? {}, ['since']]]) for (const k of keys) if (o[k]) o[k] -= 5 * HOUR;
+  };
+  const minutes = () => {
+    const c = orch.costOf(id);
+    return [c.wallMs, c.agentMs, c.waitingMs].map((ms) => Math.round(ms / 60000));
+  };
+  pass();
+  orch.watch(r);
+  assert.equal(orch.incompleteWhy.get(id), undefined);
+  assert.deepEqual(minutes(), [0, 0, 0], 'while it waits');
+  q.used = 0;
+  clockAt(orch, q.at + 60000);
+  await until(() => Object.values(r.agents)[0].status === 'running');
+  orch.watch(r);
+  assert.equal(r.pending, undefined);
+  assert.equal(orch.incompleteWhy.get(id), undefined);
+  assert.deepEqual(minutes(), [0, 0, 0], 'and once it goes on');
+  // Its working time counts as before.
+  r.createdAt -= HOUR + 60000;
+  orch.watch(r);
+  assert.match(orch.incompleteWhy.get(id), /time limit/);
+
+  // An ordinary question left open for forty minutes.
+  const x = setup();
+  fakeAgents(x.orch, { executor: [{ error: 'boom' }, hang] });
+  const other = await waitPending(x.orch, x.orch.start(config(x.cwd, { ...noPlan, limits: { enabled: true, noProgressMinutes: 30 } })).id);
+  other.lastProgressAt -= 40 * 60000;
+  x.orch.decide(other.id, other.pending.id, 'retry');
+  await until(() => Object.values(other.agents).some((a) => a.status === 'running'));
+  x.orch.watch(other);
+  assert.equal(other.pending, undefined);
+  x.orch.cancel(other.id);
+});
+
+/** An implementer on `fake2` that starts sub-agents on `fake`, which is at its cap; the user lets the first wait. */
+async function waitingChild(parent, o = {}) {
+  const { q, windows } = quota(85);
+  const s = setup({ resumable: true, caps: { fake: { '300:': 80 } }, windows, ...o });
+  const turns = [];
+  const calls = fakeAgents(s.orch, {
+    executor: parent.map((step) => async (o, secret, a) => (turns.push(a), step(o, secret, a))),
+    subagent: [async () => ended('the child is done', { sessionId: 'c1' })],
+  });
+  const id = s.orch.start(config(s.cwd, { ...noPlan, implement: { enabled: true, author: { provider: 'fake2' }, reviewer: null, maxRounds: 1, humanGate: false }, subagents: { enabled: true, allowed: ['fake'], maxDepth: 1, maxConcurrent: 3 } })).id;
+  const r = await waitPending(s.orch, id);
+  s.orch.decide(id, r.pending.id, 'wait');
+  await until(() => r.pending?.auto);
+  return { ...s, q, windows, id, r, calls, turns, child: () => Object.values(r.agents).find((a) => a.role === 'subagent'), main: () => Object.values(r.agents).find((a) => a.role === 'executor') };
+}
+const spawnChild = async (o, secret, task = 'read the docs') => JSON.parse(await o.callTool(secret, 'spawn_subagent', { provider: 'fake', task })).subagent_id;
+const stoppedTurn = async (a, sessionId = 'p1') => (a.signal.aborted || (await new Promise((res) => a.signal.addEventListener('abort', res))), { lastSeq: 1, exitCode: 1, sessionId, resumed: false, finalText: '', error: 'Cancelled' });
+
+test('子 agent 在等重置時：等它的 agent 也停下，不會每幾分鐘問一次；你的訊息會叫醒它；子 agent 做完就從原本的對話接著做；這段時間不算工作', async () => {
+  let sub;
+  const wait = async (o, secret, a) => {
+    const said = JSON.parse(await o.callTool(secret, 'wait_subagent', { subagent_id: sub, timeout_sec: 1 }));
+    assert.equal(said.status, 'waiting');
+    return stoppedTurn(a);
+  };
+  const s = await waitingChild([
+    async (o, secret, a) => ((sub = await spawnChild(o, secret)), wait(o, secret, a)),
+    wait,
+    wait,
+    async (o, secret) => {
+      const got = JSON.parse(await o.callTool(secret, 'wait_subagent', { subagent_id: sub }));
+      assert.equal(got.result, 'the child is done');
+      await o.callTool(secret, 'submit_work', { summary: 'done' });
+    },
+  ]);
+  await until(() => s.main().resetsAt);
+  assert.deepEqual([s.main().status, s.main().resetsAt, s.r.resets.fake.agentId], ['paused', s.q.at, s.main().id]);
+  assert.ok(s.r.timing.idleSince, 'nobody works');
+  await new Promise((res) => setTimeout(res, 700));
+  assert.equal(s.turns.length, 1);
+  await s.orch.interject(s.id, '先不用管文件');
+  await until(() => s.turns.length === 2);
+  assert.match(s.turns[1].prompt, /先不用管文件/);
+  await until(() => s.main().resetsAt);
+  // …and so does what they write when they let a paused workflow go on.
+  s.orch.pause(s.id);
+  s.orch.resume(s.id, '改用英文');
+  await until(() => s.turns.length === 3);
+  assert.match(s.turns[2].prompt, /改用英文/);
+  await until(() => s.main().resetsAt);
+  s.q.used = 0;
+  clockAt(s.orch, s.q.at + 60000);
+  assert.equal((await settle(s.orch, s.id)).status, 'completed', s.r.error);
+  assert.deepEqual(s.turns.map((a) => a.resumeSessionId), [undefined, 'p1', 'p1', 'p1']);
+  assert.equal(s.r.resets, undefined);
+});
+
+test('只有子 agent 在等重置時，其他 agent 照常工作：它們的提問先給你看，回答後才換回等待；它們自己的帳號也照樣受上限管；同一個帳號再有 agent 碰到上限，一起等，不再問', async () => {
+  let free;
+  let more;
+  const gate = new Promise((res) => (free = res));
+  const second = new Promise((res) => (more = res));
+  const s = await waitingChild(
+    [
+      async (o, secret, a) => {
+        await spawnChild(o, secret);
+        await gate;
+        await o.callTool(secret, 'ask_user', { question: '要用哪個連接埠？', options: ['8080'] });
+        return stoppedTurn(a);
+      },
+      async (o, secret, a) => {
+        await second;
+        await spawnChild(o, secret, 'read the tests');
+        return stoppedTurn(a);
+      },
+    ],
+    { caps: { fake: { '300:': 80 }, fake2: { '300:': 50 } } },
+  );
+  const card = s.r.pending;
+  assert.equal(s.main().status, 'running');
+  assert.equal(s.r.timing.idleSince, undefined, 'the implementer works');
+  assert.equal(s.r.timing.waitingSince, undefined, 'and nothing waits for the user');
+  free();
+  await until(() => s.r.pending?.question);
+  assert.match(s.r.pending.message, /要用哪個連接埠/);
+  assert.equal(RunStore.summary(s.r).waiting, 'question');
+  s.orch.decide(s.id, s.r.pending.id, 'answer:0');
+  assert.equal(s.r.pending, card, 'at once');
+  more();
+  // The second sub-agent on that account: it waits as well, and nobody was asked.
+  await until(() => Object.values(s.r.agents).filter((a) => a.resetsAt).length === 2);
+  assert.equal(s.r.log.filter((l) => /達到你設的上限/.test(l.text)).length, 1);
+  assert.equal(s.r.pending, card);
+  // The implementer's own account reaches its cap meanwhile.
+  const windows = s.orch.d.usage.summary;
+  s.orch.d.usage.summary = async (specs) => (specs[0].id === 'fake2' ? [{ providerId: 'fake2', official: { updatedAt: Date.now(), windows: [{ minutes: 300, usedPercent: 60 }] } }] : windows(specs));
+  await s.orch.checkCaps();
+  await until(() => s.r.pending && s.r.pending !== card);
+  assert.match(s.r.pending.message, /fake2 的5 小時額度已用 60%/);
+  s.orch.cancel(s.id);
+  await until(() => s.r.status === 'cancelled');
+  assert.deepEqual([s.r.resets, Object.values(s.r.agents).filter((a) => a.resetsAt).length], [undefined, 0]);
+});
+
+test('等重置的子 agent 被停止、上層已經結束、或交接後工作流先做完：都不會再開始', async () => {
+  // Stopped by the user: its parent hears of it.
+  let sub;
+  const s = await waitingChild([async (o, secret) => ((sub = await spawnChild(o, secret)), await o.agentDone.get(sub), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))]);
+  s.orch.stopAgent(s.id, sub);
+  await until(() => s.r.status === 'completed');
+  assert.equal(s.child().status, 'cancelled');
+  assert.equal(s.r.resets, undefined);
+
+  // Its parent failed: before it started, and in the middle of its turn.
+  for (const working of [false, true]) {
+    let fail;
+    const failed = new Promise((res) => (fail = res));
+    const parent = [async (o, secret) => (await spawnChild(o, secret), await failed, ended('', { exitCode: 1, error: 'boom' }))];
+    let p;
+    if (!working) p = await waitingChild(parent);
+    else {
+      const { q, windows } = quota(10);
+      const x = setup({ resumable: true, caps: { fake: { '300:': 80 } }, windows });
+      let turns = 0;
+      const calls = fakeAgents(x.orch, { executor: parent, subagent: [async (_o, _s, a) => (turns++, stoppedTurn(a))] });
+      const id = x.orch.start(config(x.cwd, { ...noPlan, implement: { enabled: true, author: { provider: 'fake2' }, reviewer: null, maxRounds: 1, humanGate: false }, subagents: { enabled: true, allowed: ['fake'], maxDepth: 1, maxConcurrent: 3 } })).id;
+      const r = x.orch.runs.get(id);
+      await until(() => turns);
+      q.used = 90;
+      await x.orch.checkCaps();
+      await until(() => r.pending);
+      x.orch.decide(id, r.pending.id, 'wait');
+      await until(() => r.pending?.auto);
+      p = { ...x, q, id, r, calls, child: () => Object.values(r.agents).find((a) => a.role === 'subagent') };
+      assert.equal(p.child().status, 'paused');
+    }
+    const started = p.calls.filter((c) => c === 'subagent').length;
+    fail();
+    await until(() => p.r.pending && !p.r.pending.auto);
+    assert.match(p.r.pending.message, /沒有產出結果：boom/);
+    await until(() => p.child().status === 'cancelled');
+    clockAt(p.orch, p.q.at + 60000);
+    await new Promise((res) => setTimeout(res, 50));
+    assert.equal(p.calls.filter((c) => c === 'subagent').length, started);
+    p.orch.cancel(p.id);
+  }
+
+  // Handed off, and the workflow is done before the reset.
+  let hand;
+  const handed = new Promise((res) => (hand = res));
+  const h = await waitingChild([async (o, secret) => ((sub = await spawnChild(o, secret)), await handed, await o.callTool(secret, 'stop_subagent', { subagent_id: sub, handoff: 'nobody' }), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))]);
+  hand();
+  await until(() => h.r.status === 'completed' && h.child().status === 'cancelled');
+  assert.deepEqual([h.r.status, h.r.pending, h.r.resets], ['completed', undefined, undefined]);
+  for (const x of [s, h]) {
+    clockAt(x.orch, x.q.at + 60000);
+    await new Promise((res) => setTimeout(res, 50));
+    assert.equal(x.calls.filter((c) => c === 'subagent').length, 0);
+  }
+});
+
+// ---------- 工作流用掉多少額度：開始與結束時的讀數 ----------
+
+/** Accounts with a made-up quota; `last`: the hub's last reading of each, `at`: when a new one is from, `asked`: whose quota was read anew. */
+function readings(o = {}) {
+  const asked = [];
+  const window = (usedPercent) => ({ minutes: 300, usedPercent, resetsAt: Date.now() + 2 * HOUR, detail: 'not kept' });
+  const usage = {
+    cachedSummary: (specs) => specs.map((s) => ({ providerId: s.id, official: o.last?.[s.id] })),
+    summary: async ([s], how) => {
+      asked.push(`${s.id}${how?.refresh ? '' : ' (last)'}`);
+      const w = await o.read?.(s.id, asked.length);
+      return [{ providerId: s.id, official: w && { windows: [w], updatedAt: o.at ?? Date.now(), source: 'codex-live' } }];
+    },
+  };
+  return { asked, window, usage, registry: { get: (id) => (['fake', 'fake2', 'free'].includes(id) ? { ...spec(id), ...(id === 'free' ? {} : { quota: { reader: 'test' } }) } : undefined), ...o.registry } };
+}
+
+test('工作流記下每個帳號開始時的官方額度（五分鐘內的讀數直接用，否則重新查，agent 不用等）和結束後的，結束不用等它；沒有額度的、用金鑰計費的不記', async () => {
+  let used = 20;
+  let answer;
+  const slow = new Promise((res) => (answer = res));
+  const q = readings({ read: async (id) => (id === 'fake2' && (await slow), q.window(id === 'fake' ? used : 5)), last: {} });
+  q.usage.cachedSummary = ([s]) => [{ providerId: s.id, official: s.id === 'fake' ? { windows: [q.window(12)], updatedAt: Date.now() - 4 * 60000 } : { windows: [q.window(3)], updatedAt: Date.now() - 6 * 60000 } }];
+  const { orch, cwd } = setup({ ids: ['fake', 'fake2', 'free'], ...q });
+  const seen = [];
+  fakeAgents(orch, { executor: [async (o, secret) => (seen.push(structuredClone(orch.runs.get(id).quota)), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))] });
+  const id = orch.start(config(cwd, { ...noPlan, implement: { enabled: true, author: { provider: 'fake' }, reviewer: { provider: 'fake2' }, maxRounds: 1, humanGate: false } })).id;
+  const r = await settle(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  const { updatedAt } = r;
+  assert.equal(seen[0].fake.before.windows[0].usedPercent, 12, 'the last reading, four minutes old');
+  assert.ok(Date.now() - seen[0].fake.before.at > 3 * 60000, 'with its own time');
+  assert.deepEqual(q.asked, ['fake2', 'fake', 'fake2'], 'the other is older than five minutes; then both once more, at the end');
+  assert.deepEqual(r.quota.fake2, {}, 'over, and its first reading still under way');
+  await until(() => r.quota.fake.after);
+  assert.deepEqual(Object.keys(r.quota.fake.after.windows[0]).sort(), ['label', 'minutes', 'resetsAt', 'usedPercent']);
+  assert.equal(r.quota.fake.after.windows[0].usedPercent, 20);
+  answer();
+  await until(() => r.quota.fake2.after);
+  assert.equal(r.quota.fake2.before, null, 'read only after the end: that is not how it started');
+  assert.equal(r.updatedAt, updatedAt, 'the reading does not make an old conversation a new one');
+  await until(() => JSON.parse(fs.readFileSync(path.join(orch.d.store.dirOf(id), 'run.json'), 'utf8')).quota.fake2.after);
+
+  // The next message is a workflow of its own.
+  used = 30;
+  const next = await settle(orch, orch.start(config(cwd, { ...noPlan, continueFrom: id, implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id);
+  await until(() => next.quota.fake.after);
+  assert.deepEqual([next.quota.fake.after.windows[0].usedPercent, r.quota.fake.after.windows[0].usedPercent], [30, 20]);
+
+  const none = readings({ registry: { authMode: (p) => (p === 'fake' ? 'api' : 'subscription') } });
+  const x = setup({ ids: ['fake', 'fake2', 'free'], ...none });
+  fakeAgents(x.orch, {});
+  const plain = await settle(x.orch, x.orch.start(config(x.cwd, { ...noPlan, implement: { enabled: true, author: { provider: 'fake' }, reviewer: { provider: 'free' }, maxRounds: 1, humanGate: false } })).id);
+  assert.equal(plain.status, 'completed', plain.error);
+  assert.deepEqual([plain.quota, none.asked], [undefined, []]);
+});
+
+test('額度讀不到就照實記；讀數裡的視窗已經重置過的不拿來當開始；關閉 Aivenue 時不再去查；接續的工作流沿用開始的讀數，結束的重新讀', async () => {
+  const failed = readings({ read: async () => undefined });
+  const a = setup(failed);
+  fakeAgents(a.orch, {});
+  const r = await settle(a.orch, a.orch.start(config(a.cwd, noPlan)).id);
+  await until(() => r.quota.fake.after === null);
+  assert.deepEqual(r.quota, { fake: { before: null, after: null }, fake2: { before: null, after: null } });
+
+  // What an old log of Codex says is not how it started; and one with nothing newer does not say that nothing was used.
+  const readBy = async (x, reads) => {
+    const { orch, cwd } = setup(x);
+    fakeAgents(orch, {});
+    const run = await settle(orch, orch.start(config(cwd, { ...noPlan, implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id);
+    await until(() => x.asked.length === reads);
+    await new Promise((res) => setTimeout(res, 20));
+    return run.quota.fake;
+  };
+  const old = readings({ read: async () => old.window(30), at: Date.now() - 6 * 60000 });
+  assert.equal((await readBy(old, 2)).before, null);
+  const at = Date.now() - 60000;
+  const same = readings({ last: { fake: { windows: [failed.window(30)], updatedAt: at } }, read: async () => same.window(30), at });
+  const kept = await readBy(same, 1);
+  assert.deepEqual([kept.before.at, kept.after], [at, null]);
+
+  const past = readings({ read: async () => past.window(1) });
+  past.usage.cachedSummary = ([s]) => [{ providerId: s.id, official: { windows: [{ ...past.window(99), resetsAt: Date.now() - 1000 }], updatedAt: Date.now() - 60000 } }];
+  const s = await working(past);
+  await until(() => s.orch.runs.get(s.id).quota.fake.before);
+  assert.equal(s.orch.runs.get(s.id).quota.fake.before.windows[0].usedPercent, 1);
+  s.orch.suspendAll();
+  await new Promise((res) => setTimeout(res, 200));
+  assert.deepEqual(past.asked, ['fake'], 'not read while it closes');
+
+  const again = readings({ read: async () => again.window(50) });
+  const b = setup({ dir: s.dir, ...again });
+  fakeAgents(b.orch, { executor: [{ error: 'boom' }, defaults.executor] });
+  b.orch.autoResume();
+  const run = await waitPending(b.orch, s.id);
+  b.orch.cancel(s.id);
+  await until(() => run.quota.fake.after);
+  assert.deepEqual([run.status, run.quota.fake.before.windows[0].usedPercent], ['cancelled', 1]);
+  b.orch.resumeInterrupted(s.id);
+  assert.equal(run.quota.fake.after, undefined, 'it goes on: that was not the end');
+  await settle(b.orch, s.id);
+  await until(() => run.quota.fake.after);
+  assert.equal(run.quota.fake.before.windows[0].usedPercent, 1);
+
+  // A sign-in that lapsed over night is renewed as its CLI starts: read again a minute later (here at once).
+  const real = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...a) => real(fn, ms === 60000 ? 1 : ms, ...a);
+  try {
+    const lapsed = readings({ read: async (_id, n) => (n > 1 ? lapsed.window(7) : undefined) });
+    const c = await working(lapsed);
+    await until(() => c.orch.runs.get(c.id).quota.fake.before);
+    assert.deepEqual([c.orch.runs.get(c.id).quota.fake.before.windows[0].usedPercent, lapsed.asked.length], [7, 2]);
+    c.orch.cancel(c.id);
+  } finally {
+    globalThis.setTimeout = real;
+  }
 });
 
 // ---------- 專案記憶接入工作流（docs/memory-phase1.md §3、§7、§8） ----------

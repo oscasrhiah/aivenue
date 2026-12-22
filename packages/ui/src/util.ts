@@ -1,6 +1,8 @@
 import type { AgentRole, AgentRunInfo, AgentStatus, ProviderInfo, StageRun, WorkflowRun, WorkflowStatus, WorkflowSummary } from '../../core/src/types';
 import type { T } from './i18n';
 import { ROLE_PERSON } from '../../core/src/rolePerson';
+import { resetsAt } from '../../core/src/quotaWait';
+export { workedFrom } from '../../core/src/quotaWait';
 import { taskTitle } from '../../core/src/taskTitle';
 
 export const roleLabel = (t: T, r: AgentRole): string =>
@@ -63,11 +65,18 @@ export const wfStatus = (t: T, s: WorkflowStatus) =>
 export type WaitKind = 'question' | 'approval' | 'decision';
 
 export function waitKind(run: Pick<WorkflowRun, 'status' | 'pending' | 'approvals'>): WaitKind | undefined {
-  if (run.pending) return run.pending.question ? 'question' : 'decision';
+  // (Waiting for a quota reset is nothing for you to do: resetAt.)
+  if (run.pending && !run.pending.auto) return run.pending.question ? 'question' : 'decision';
   if (run.status === 'waiting_human') return 'decision';
   if (run.approvals?.length && run.status === 'running') return 'approval';
   return undefined;
 }
+
+/** When the quota resets that a workflow waits for, after which it goes on by itself; undefined while it waits for you, too, or an agent works. */
+export const resetAt = (run: Pick<WorkflowRun, 'status' | 'pending' | 'approvals' | 'agents'>): number | undefined => (waitKind(run) ? undefined : resetsAt(run));
+
+/** …in words, the same in the header, the chat list, the progress panel and on an agent's card. */
+export const resetWord = (t: T, at: number): string => t(`等額度重置 ${msgTime(at)}`, `Quota resets ${msgTime(at)}`);
 
 /** One word per kind of waiting, the same in the header, the progress panel and an agent's turn. */
 export const waitWord = (t: T, k: WaitKind): string =>

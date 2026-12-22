@@ -2,7 +2,7 @@
 // activity folded into one line, the one-line result of a finished turn, why work came back, a readable preview of
 // a result, and the state of a plan step. The cards render these; the full records stay one click away.
 import type { AgentEvent, AgentMessage, AgentRunInfo, ObservedCheck, OutputFile, PlanStep, Review, Round, TrackedProcess, WorkflowRun } from '../../core/src/types';
-import { agentPerson, waitKind, waitWord } from './util';
+import { agentPerson, resetAt, resetWord, waitKind, waitWord } from './util';
 
 export type Tr = (zh: string, en: string) => string;
 
@@ -313,10 +313,10 @@ export function chatLines(t: Tr, run: WorkflowRun, resultShown: boolean, endNote
  * The live line under a working agent: what it waits for, else nothing extra while a tool call runs (that call is in
  * the feed, in place, with its own time), else "working" — never a finished command as if it still ran.
  */
-export function liveLine(agent: Pick<AgentRunInfo, 'status' | 'waiting'>, events: AgentEvent[], approvals = 0, paused = false): { kind: 'paused' } | { kind: 'waiting'; text: string } | { kind: 'approval'; n: number } | { kind: 'tool'; calls: AgentEvent[] } | { kind: 'working' } | undefined {
+export function liveLine(agent: Pick<AgentRunInfo, 'status' | 'waiting' | 'resetsAt'>, events: AgentEvent[], approvals = 0, paused = false): { kind: 'paused' } | { kind: 'waiting'; text: string } | { kind: 'approval'; n: number } | { kind: 'tool'; calls: AgentEvent[] } | { kind: 'working' } | undefined {
   if (agent.status !== 'running' && agent.status !== 'queued' && agent.status !== 'paused') return undefined;
-  // Held up by the user: said as such, not as work going on.
-  if (paused || agent.status === 'paused') return { kind: 'paused' };
+  // Held up by the user, or until a quota resets: said as such, not as work going on.
+  if (paused || agent.status === 'paused' || agent.resetsAt) return { kind: 'paused' };
   if (approvals) return { kind: 'approval', n: approvals };
   if (agent.waiting) return { kind: 'waiting', text: agent.waiting };
   const calls = latestCalls(events).filter((e) => e.tool?.status === 'running');
@@ -508,8 +508,11 @@ export function runOverview(t: Tr, run: WorkflowRun, titleOf: (a: AgentRunInfo) 
   const live = run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human';
   // Waiting for you: in the same word as the header (your answer, your approval, your decision).
   const waiting = waitKind(run);
+  const reset = resetAt(run);
   const phase = waiting
     ? waitWord(t, waiting)
+    : reset
+    ? resetWord(t, reset)
     : run.status === 'paused'
       ? t('已暫停', 'Paused')
       : live
@@ -758,7 +761,7 @@ export const lastAction = (t: Tr, run: WorkflowRun, a: AgentRunInfo): string => 
 
 /** What a working agent does now, in a line: what it waits for (your OK first), else its latest action. */
 export const doingNow = (t: Tr, run: WorkflowRun, a: AgentRunInfo): string =>
-  a.status === 'paused' && run.pending?.question ? waitWord(t, 'question') : run.status === 'paused' || a.status === 'paused' ? t('已暫停', 'paused') : asksApproval(run, a) ? waitWord(t, 'approval') : (lastAction(t, run, a) || t('正在處理', 'working')).slice(0, 160);
+  a.resetsAt && run.status !== 'paused' ? resetWord(t, a.resetsAt) : a.status === 'paused' && run.pending?.question ? waitWord(t, 'question') : run.status === 'paused' || a.status === 'paused' ? t('已暫停', 'paused') : asksApproval(run, a) ? waitWord(t, 'approval') : (lastAction(t, run, a) || t('正在處理', 'working')).slice(0, 160);
 
 export const procAlive = (p: TrackedProcess) => p.alive !== false && !p.endedAt;
 

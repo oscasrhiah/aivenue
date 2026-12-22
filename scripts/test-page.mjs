@@ -32,9 +32,10 @@ function standInHub(data) {
   window.hold = [];
   const held = [];
   window.go = () => held.splice(0).forEach((f) => f());
+
   window.push = (topic, d) => setTimeout(() => socket.onmessage({ data: JSON.stringify({ push: { topic, data: d } }) }));
   window.relist = () => window.push('workflows', lists());
-  const lists = () => data.runs.map((r) => ({ id: r.id, threadId: r.config.threadId ?? r.id, title: r.config.title, status: r.status, waiting: r.waiting, createdAt: r.createdAt, updatedAt: r.updatedAt, cwd: r.config.cwd, ...r.summary }));
+  const lists = () => data.runs.map((r) => ({ id: r.id, threadId: r.config.threadId ?? r.id, title: r.config.title, status: r.status, waiting: r.waiting, resumesAt: r.resumesAt, createdAt: r.createdAt, updatedAt: r.updatedAt, cwd: r.config.cwd, ...r.summary }));
   const methods = {
     'host.info': () => ({ host: data.vscode ? 'vscode' : 'desktop', defaultCwd: '/work/app' }),
     'settings.get': () => data.settings,
@@ -360,6 +361,48 @@ test('設定的「通知」與「檢查新版本」；有新版本時，對話�
   assert.deepEqual(await p.until(`${bottom}.length && ${bottom}`), ['設定 #/settings/general']);
 });
 
+test('等額度重置的對話：標題列和清單的那一列寫等到幾點，不是警告色，☰ 不算它；標題照樣看得到；輸入框可以送訊息、可以暫停；卡片用鍵盤就能按「現在就試一次」', onPage, async () => {
+  const at = new Date(NOW + 5 * DAY).setHours(9, 0, 0, 0);
+  const word = `等額度重置 ${new Date(at).getFullYear() === new Date().getFullYear() ? '' : `${new Date(at).getFullYear()}/`}${new Date(at).getMonth() + 1}/${new Date(at).getDate()} 09:00`;
+  const agent = { id: 'a', role: 'executor', provider: 'codex', depth: 0, status: 'failed', task: '', startedAt: NOW - 9000, endedAt: NOW - 1000, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] }, resetsAt: at };
+  const waits = chat('w', '把匯出改成 CSV', {
+    run: {
+      status: 'running', endedAt: undefined, createdAt: NOW - 3600000, resumesAt: at, agents: { a: agent }, timing: { waitingMs: 0, idleMs: 0, idleSince: NOW - 3600000 + 125000 },
+      stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'running', rounds: [{ n: 1, authorAgentId: 'a' }] } },
+      pending: { id: 'd1', stage: 'implement', message: 'Codex · 實作 在等額度重置', allowText: false, auto: { at, optionId: 'retry' }, options: [{ id: 'retry', label: '現在就試一次' }, { id: 'abort', label: '停止工作流' }] },
+    },
+  });
+  const data = () => ({ runs: structuredClone([waits, chat('x', '等你核准的那段', { run: { status: 'running', endedAt: undefined, waiting: 'approval' } })]) });
+  let p = await open(data(), { hash: '#/run/w' });
+  await p.until("!!document.querySelector('.decision.auto')");
+  const color = (sel) => p.at(`getComputedStyle(document.querySelector('${sel}')).color`);
+  assert.equal((await p.at("document.querySelector('.topbar .status').textContent")).trim(), word);
+  assert.equal((await p.at("document.querySelector('[href=\"#/run/w\"] .side-state').textContent")).trim(), word);
+  assert.match(await p.at("document.querySelector('[href=\"#/run/w\"]').title"), new RegExp(`^把匯出改成 CSV\n${word}\n`));
+  assert.equal(await color('.topbar .status'), await color('[href="#/run/x"] + .side-more .more-btn'), 'grey, like the other quiet words');
+  assert.notEqual(await color('[href="#/run/w"] .side-state'), await color('[href="#/run/x"] .side-state'));
+  assert.ok(await p.at("(([t]) => t.scrollWidth <= t.clientWidth)(document.querySelectorAll('[href=\"#/run/w\"] .side-item-title'))"), 'its title keeps its room');
+  // An hour ago it started, two minutes in it began to wait: the time stands still.
+  assert.equal(await p.at("document.querySelector('.run-time').textContent"), '2 分 5 秒');
+  // A message goes through; without one the button pauses.
+  assert.equal(await p.at("document.querySelector('.composer .send').getAttribute('aria-label')"), '暫停');
+  await p.click('.composer textarea');
+  await p.type('也要更新 README');
+  await p.press('Enter');
+  const asked = (method) => p.until(`window.calls.find((c) => c.method === '${method}')?.params`);
+  assert.deepEqual(await asked('workflows.say'), { id: 'w', text: '也要更新 README', attachments: [] });
+  await p.at("document.querySelector('.decision.auto button').focus()");
+  await p.press('Enter');
+  assert.deepEqual(await asked('workflows.decide'), { id: 'w', decisionId: 'd1', optionId: 'retry', text: '' });
+  // A side bar 290 px wide: nothing lies over anything else, and ☰ counts only the one that waits for the user.
+  p = await open(data(), { width: 290, hash: '#/run/w' });
+  await p.until("!!document.querySelector('.decision.auto')");
+  assert.equal(await p.at("document.querySelector('.menu-badge').textContent"), '1');
+  const [status, actions] = await p.at("['.topbar .status', '.topbar-actions'].map((s) => { const r = document.querySelector(s).getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; })");
+  assert.ok(status[2] <= actions[0] || status[1] >= actions[3] || status[3] <= actions[1], JSON.stringify({ status, actions }));
+  assert.ok(await p.at('document.documentElement.scrollWidth <= 290'));
+});
+
 test('進度面板記得上次的開合（桌面版和 VS Code 各自一份）：沒選過時寬視窗展開、窄視窗收合；工作流結束時自己收合不算選擇，看結束的工作流也不算；沒存成會恢復並說明', onPage, async () => {
   const live = (id) => chat(id, id, { run: { status: 'running', endedAt: undefined, stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'running', rounds: [] } } } });
   const data = () => ({ runs: [live('a'), live('b'), chat('over', 'over', { run: { steps: [{ id: '1', title: 'x', status: 'in_progress' }] } })] });
@@ -572,7 +615,7 @@ test('能力頁：另一邊存了別的角色的指示時，正在寫的那段�
   const box = "document.querySelector('.cap textarea')";
   const asked = (what) => `window.calls.find((c) => c.method === 'capabilities.${what}')?.params`;
   const press = (within, text) => p.until(`(() => { const b = [...document.querySelectorAll(${JSON.stringify(within)})].find((e) => e.textContent.trim().startsWith(${JSON.stringify(text)})); b?.click(); return !!b; })()`);
-  await p.until(`!!${box}`);
+  await p.until(`document.querySelectorAll('.tabs-mini .has').length === 1 && !!${box}`);
   await p.at(`${box}.focus()`);
   await p.type('註解用中文');
   // VS Code saved the reviewer's and changed the planner's: those are taken over, what is being written stays.

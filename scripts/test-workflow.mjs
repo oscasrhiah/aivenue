@@ -36,8 +36,9 @@ const bundled = await build({
       export { draftInit, forNewConversations, forNextMessage, onceOnly, runChange, runPatch, withKept } from './packages/ui/src/draftInit';
       export { followUpGoal } from './packages/ui/src/followUp';
       export { reviewMarkdown } from './packages/ui/src/reviewText';
-      export { msgTime, duration, waitKind, waitWord, askerOf, attention, attentionLabel, wfStatus, summaryWait, recentFolders, folderName, RECENT_FAILURE_MS } from './packages/ui/src/util';
-      export { lowQuotas, quotaLeft, quotaText, quotaUsers } from './packages/ui/src/quota';
+      export { lastReset, resetTime, usedUp, whileWaiting, withWait } from './packages/core/src/quotaWait';
+      export { msgTime, duration, resetAt, resetWord, waitKind, waitWord, askerOf, attention, attentionLabel, wfStatus, summaryWait, recentFolders, folderName, RECENT_FAILURE_MS } from './packages/ui/src/util';
+      export { lowQuotas, quotaLeft, quotaText, quotaUsed, quotaUsers } from './packages/ui/src/quota';
       export { UsageTracker } from './packages/core/src/usage';
       export { parseMarkdown, plain as mdPlain } from './packages/ui/src/markdown';
       export { resolveTarget as shotTarget, readPort, Cdp } from './packages/core/src/screenshot';
@@ -162,6 +163,11 @@ test('執行限制：預設關閉，開啟後時間／費用／循環各自生�
 test('錯誤分類：服務問題與邏輯錯誤分開', () => {
   assert.equal(W.classifyFailure('Error 429: Too Many Requests'), 'rate_limit');
   assert.equal(W.classifyFailure('You exceeded your current quota, please check your plan and billing details'), 'quota');
+  // Claude Code names the plan's window; a limit of another kind is not the plan's.
+  for (const said of ["You've hit your 5-hour limit · resets 7:30pm (UTC)", "You've hit your limit · resets 3pm", "You've hit your weekly limit · resets Dec 28, 9am", "You've reached your Opus 4.5 limit", '5-hour limit reached ∙ resets 3pm', 'Weekly limit reached']) assert.equal(W.classifyFailure(said), 'quota', said);
+  assert.equal(W.classifyFailure('Rate limit reached for gpt-6 on tokens per min (TPM): Limit 30000. Please try again in 1.2s'), 'rate_limit');
+  for (const said of ["You've hit your rate limit", 'You have reached your request limit per minute']) assert.notEqual(W.classifyFailure(said), 'quota', said);
+  for (const said of ['You have reached your maximum context length limit', "You've hit your output token limit"]) assert.notEqual(W.classifyFailure(said), 'quota', said);
   assert.equal(W.classifyFailure('fetch failed: ECONNRESET'), 'network');
   assert.equal(W.classifyFailure('529 Overloaded'), 'model_service');
   assert.equal(W.classifyFailure('401 Unauthorized: invalid api key'), 'auth');
@@ -854,6 +860,29 @@ test('訊息時間：今天只顯示時分；今年較早的加上月日；更�
   assert.match(W.msgTime(new Date(2025, 11, 31, 18, 45).getTime(), now), /^2025\/12\/31 18:45$/);
 });
 
+test('等哪一個重置：用完的那幾項裡最晚的，任何一項不知道時間就算不知道；已經重置過的、別的模型自己的不算；選項放在重試和換供應商後面', () => {
+  const now = new Date(2026, 11, 22, 22, 0).getTime();
+  const at = (h) => now + h * 3600000;
+  const w = (usedPercent, resetsAt, label) => ({ minutes: 300, usedPercent, resetsAt, label });
+  const counts = (model, ...windows) => W.usedUp(windows, model, now).length;
+  assert.equal(counts(undefined, w(100, at(1)), w(99.6, at(2)), w(99.4, at(3)), w(100), w(100, now)), 3);
+  assert.equal(counts('claude-sonnet-5-5', w(100, at(1), '每週額度（Opus）'), w(100, at(1), 'Weekly limit (Sonnet)')), 1);
+  assert.equal(counts('claude-opus-5-5', w(100, at(1), '每週額度（Opus）')), 1);
+  assert.equal(counts(undefined, w(100, at(1), '每週額度（Opus）')), 1, 'the model is not known: it may be that one');
+  assert.equal(counts('gemini-3.1-pro-high', w(100, at(1), 'Gemini Pro 共用額度（2 個模型）'), w(100, at(9), 'Claude / GPT-OSS 共用額度（4 個模型）'), w(100, at(9), 'Gemini 3 Flash')), 1);
+  assert.equal(counts('gpt-6-luna', w(100, at(1), '進階請求（每月）')), 1, 'its name says nothing about models');
+  assert.equal(W.lastReset([w(100, at(1)), w(100, at(70))]), at(70));
+  assert.equal(W.lastReset([w(100, at(1)), w(100)]), undefined);
+  assert.equal(W.lastReset([]), undefined);
+  assert.equal(W.resetTime(at(1.5), now), '23:30');
+  assert.equal(W.resetTime(at(11), now), '12/23 09:00');
+  assert.equal(W.resetTime(new Date(2027, 0, 2, 9, 5).getTime(), now), '2027/1/2 09:05');
+  const ids = (list) => W.withWait(list.map((id) => ({ id, label: id })), at(1)).map((o) => o.id).join();
+  assert.equal(ids(['retry', 'switch:a', 'switch:b', 'accept', 'abort']), 'retry,switch:a,switch:b,wait,accept,abort');
+  assert.equal(ids(['switch:a', 'raise', 'retry', 'abort']), 'switch:a,raise,retry,wait,abort');
+  assert.deepEqual(W.whileWaiting([{ id: 'switch:a', label: 'a' }, { id: 'retry', label: '重試' }]).map((o) => o.label), ['現在就試一次', 'a']);
+});
+
 // ---------- 剩餘額度：送出前的一行與供應商清單（packages/ui/src/quota.ts） ----------
 
 const quotaNow = new Date(2026, 11, 22, 22, 16).getTime();
@@ -905,6 +934,43 @@ test('剩餘額度：好幾個帳號時最少的在前（一樣少時晚重置�
     'Codex（工作）的 5 小時額度剩 6%，12/23 01:05 重置，22:15 查詢',
     'Gemini 的 Gemini Pro 剩 7%，23:30 重置，22:15 查詢',
   ]);
+});
+
+test('工作流用掉多少額度：每個帳號一行，先寫最短的那一項，其餘、讀數的時間和「其他使用也算在內」在說明裡；不到 1%、中間重置過、讀不到都照實寫；舊紀錄、還沒讀完的不寫', () => {
+  const names = [account('claude', { spec: { name: 'Claude Code' } }), account('codex'), account('codex~2', { spec: { name: 'Codex（工作）' } }), account('agy', { spec: { name: 'Antigravity' } })];
+  const at = (h, m, ...windows) => ({ at: quotaAt(h, m), windows: windows.map(([minutes, usedPercent, resetsAt, label]) => ({ minutes, usedPercent, resetsAt, label })) });
+  const used = (quota, t = zhT, endedAt = quotaAt(15, 40)) => W.quotaUsed(t, names, { endedAt, quota });
+  const reset = quotaAt(18, 0);
+  const week = quotaAt(8, 0, 25);
+  const claude = { before: at(14, 2, [300, 31, reset], [10080, 51, week]), after: at(15, 40, [300, 38, reset], [10080, 52, week]) };
+  assert.deepEqual(used({ claude }), [{ id: 'claude', line: 'Claude Code：5 小時額度用掉 7%，剩 62%', more: `每週額度用掉 1%，剩 48%。${W.msgTime(quotaAt(14, 2))} 和 ${W.msgTime(quotaAt(15, 40))} 的官方讀數相減，這段時間裡這個帳號的其他使用也算在內。` }]);
+  assert.deepEqual(used({ claude }, enT), [{ id: 'claude', line: 'Claude Code: 7% of the 5-hour quota used, 62% left', more: `1% of the weekly quota used, 48% left. The official readings of ${W.msgTime(quotaAt(14, 2))} and ${W.msgTime(quotaAt(15, 40))} compared: what else used this account in that time is counted too.` }]);
+  const line = (before, after) => used({ codex: { before, after } })[0]?.line;
+  assert.equal(line(at(14, 0, [300, 31, reset]), at(15, 0, [300, 31, reset])), 'Codex：5 小時額度用掉不到 1%，剩 69%');
+  assert.equal(line(at(14, 0, [300, 31, reset]), at(15, 0, [300, 31.9, reset])), 'Codex：5 小時額度用掉不到 1%，剩 68%');
+  // Reset in between: its time passed, less is used, or it named no time and is longer over than it lasts.
+  const over = 'Codex：5 小時額度中間重置過，算不出來';
+  assert.equal(line(at(14, 0, [300, 31, quotaAt(14, 30)]), at(15, 0, [300, 40, quotaAt(19, 30)])), over);
+  assert.equal(line(at(14, 0, [300, 31, reset]), at(15, 0, [300, 4, quotaAt(19, 30)])), over);
+  assert.equal(line(at(9, 0, [300, 0]), at(15, 0, [300, 4, quotaAt(19, 30)])), over);
+  assert.equal(line(at(14, 0, [300, 0]), at(15, 0, [300, 4, reset])), 'Codex：5 小時額度用掉 4%，剩 96%', 'it began with this workflow');
+  // The other window still says something.
+  assert.match(used({ codex: { before: at(14, 0, [300, 31, quotaAt(14, 30)], [10080, 10, week]), after: at(15, 0, [300, 4, reset], [10080, 13, week]) } })[0].more, /^每週額度用掉 3%，剩 87%。/);
+  // One that was not among those read at the start.
+  assert.equal(line(at(14, 0, [10080, 10, week]), at(15, 0, [300, 4, reset], [10080, 13, week])), 'Codex：5 小時額度在開始時沒有讀數，算不出來');
+  // Could not be read, at the start or at the end.
+  assert.equal(line(null, at(15, 0, [300, 4, reset])), 'Codex：讀不到額度');
+  assert.equal(line(at(14, 0, [300, 31, reset]), null), 'Codex：讀不到額度');
+  assert.deepEqual(used({ codex: { before: null, after: null } })[0].more, '');
+  // Not read yet, never read (Aivenue closed first), from before, still at work: nothing.
+  assert.deepEqual(used({ codex: { before: at(14, 0, [300, 31, reset]) } }), []);
+  assert.deepEqual(used(undefined), []);
+  assert.deepEqual(W.quotaUsed(zhT, names, { quota: { claude } }), []);
+  // Pools of models: the one used most; names that carry numbers are still the same window.
+  const pools = used({ agy: { before: at(14, 0, [43200, 10, undefined, '每月額度 4500 / 5000 credits'], [0, 0, reset, 'Gemini 3 Flash'], [0, 5, reset, 'Gemini Pro 共用額度（2 個模型）']), after: at(15, 0, [43200, 12, undefined, '每月額度 4400 / 5000 credits'], [0, 0, reset, 'Gemini 3 Flash'], [0, 30, reset, 'Gemini Pro 共用額度（2 個模型）']) } })[0];
+  assert.equal(pools.line, 'Antigravity：每月額度 4400 / 5000 credits 用掉 2%，剩 88%');
+  assert.match(pools.more, /^Gemini Pro 共用額度（2 個模型）用掉 25%，剩 70%。Gemini 3 Flash 用掉不到 1%，剩 100%。/);
+  assert.equal(used({ 'codex~2': claude })[0].line, 'Codex（工作）：5 小時額度用掉 7%，剩 62%');
 });
 
 test('剩餘額度看哪些帳號：這次的角色、跨家顧問、獨立驗收者；關閉的、Claude 原生顧問、由計畫者驗收的不另外算；獨立審查沒有驗收者', () => {
@@ -1283,6 +1349,9 @@ test('list_agents：正在做事的排前面，寫出誰派的、現在在做什
   );
   // The implementer's view: its own sub-agents are said to be its own, with what one waits for.
   assert.match(W.agentsList(run, 'impl1', at), /sub1 — sub-agent \(opencode\) "Write expense tests", started by you: working for 3 min; Waiting for: port 3000/);
+  // One whose account has no quota until later is not "about to start".
+  const reset = { ...run, agents: { ...run.agents, sub1: { ...run.agents.sub1, status: 'queued', resetsAt: at } } };
+  assert.match(W.agentsList(reset, 'impl1', at), /started by you: waiting for a quota reset at 1970-01-12T13:46:40\.000Z/);
   // Whom the implementer may ask although they are not working now: the planner and the code reviewer (no plan reviewer here).
   assert.match(W.agentsList(run, 'impl1', at), /\n\nYOU CAN ALSO ASK "planner", "code_reviewer" \(send_message, kind "question"\): a short turn in that role's place answers\.$/);
   run.agents.ans1.status = 'running';
@@ -4584,6 +4653,7 @@ test('時間線的即時狀態：工具執行中只在原位顯示；結束後�
   assert.deepEqual(W.liveLine(run1, [tev(1, 'command', 'npm test', 'ok'), msg(2, 'done with tests')]), { kind: 'working' });
   assert.deepEqual(W.liveLine({ status: 'running', waiting: 'Waiting for your approval' }, [tev(1, 'command', 'rm -rf build', 'running')]), { kind: 'waiting', text: 'Waiting for your approval' });
   assert.equal(W.liveLine({ status: 'completed' }, [tev(1, 'command', 'npm test', 'running')]), undefined);
+  assert.deepEqual(W.liveLine({ status: 'queued', resetsAt: 1 }, []), { kind: 'paused' }, 'not "starting" while it waits for a quota reset');
   // Two calls at once: both are what runs now.
   assert.equal(W.liveLine(run1, [tev(1, 'command', 'npm run build', 'running'), tev(2, 'read', 'a.js', 'running')]).calls.length, 2);
   // Held up by the user: an approval it waits for, or the workflow paused — said as such, not as work going on.
@@ -4709,6 +4779,16 @@ test('等你處理的說法：問題、核准、其他決定各一個詞，頁�
   assert.equal(W.waitKind({ status: 'paused', approvals: [{ id: 'a' }] }), undefined);
   assert.equal(W.waitKind({ status: 'running', approvals: [] }), undefined);
   assert.equal(W.waitKind({ status: 'completed' }), undefined);
+  // Waiting for a quota reset: nothing for you to do. Said while no agent works; a question or an approval of yours goes first.
+  const at = new Date(2026, 11, 28, 9, 0).getTime();
+  const reset = { status: 'running', pending: { id: 'd', auto: { at, optionId: 'retry' } }, agents: { a: { status: 'paused' } } };
+  assert.equal(W.waitKind(reset), undefined);
+  assert.equal(W.resetAt(reset), at);
+  assert.equal(W.resetAt({ ...reset, agents: { a: { status: 'paused' }, b: { status: 'running' } } }), undefined);
+  assert.equal(W.resetAt({ ...reset, status: 'interrupted' }), undefined);
+  assert.deepEqual([W.waitKind({ ...reset, approvals: [{ id: 'a' }] }), W.resetAt({ ...reset, approvals: [{ id: 'a' }] })], ['approval', undefined]);
+  assert.equal(W.resetWord(zh, at), `等額度重置 ${W.msgTime(at)}`);
+  assert.equal(W.resetWord(tr, at), `Quota resets ${W.msgTime(at)}`);
   assert.deepEqual(['question', 'approval', 'decision'].map((k) => W.waitWord(zh, k)), ['等你回答', '等你核准', '等你決定']);
   assert.deepEqual(['question', 'approval', 'decision'].map((k) => W.waitWord(tr, k)), ['Waiting for your answer', 'Waiting for your approval', 'Waiting for your decision']);
   const providers = [{ spec: { id: 'opencode', name: 'OpenCode' } }];
@@ -4885,6 +4965,8 @@ test('☰ 的數字：等你處理（含等你核准）和一天內失敗的對�
     // Waiting for an approval: the workflow still runs.
     at('running', 0, 'approval'),
     at('running'),
+    // Waiting for a quota reset: it goes on by itself.
+    { ...at('running'), resumesAt: now + 1 },
     at('paused'),
     at('completed'),
     at('incomplete'),
@@ -5158,6 +5240,8 @@ test('長工作流的總覽：本輪狀態、子代理批次與背景程序分�
   assert.equal(W.runOverview(tr, { ...run, status: 'waiting_human', pending: { id: 'q', question: true } }, (a) => a.title)[0], 'Waiting for your answer');
   assert.equal(W.runOverview(tr, { ...run, status: 'running', approvals: [{ id: 'a' }] }, (a) => a.title)[0], 'Waiting for your approval');
   assert.deepEqual(W.runOverview(tr, { status: 'running', agents: {}, stages: {} }, (a) => a.title), ['This round is running']);
+  const reset = Date.now() + 1000;
+  assert.deepEqual(W.runOverview(tr, { status: 'running', agents: {}, stages: {}, pending: { auto: { at: reset } } }, (a) => a.title), [W.resetWord(tr, reset)]);
 });
 
 test('工作資料夾外的改動依資料夾收合：最多的資料夾先列；長指令在主線只顯示短名稱', () => {
@@ -6314,4 +6398,7 @@ test('工作面板的 agent：卡在你這邊時說明在等什麼，不寫正�
   assert.equal(W.doingNow(tr, { status: 'waiting_human', pending: { question: true } }, { ...a, status: 'paused' }), '等你回答');
   assert.equal(W.doingNow(tr, { status: 'waiting_human', pending: {} }, { ...a, status: 'paused' }), '已暫停');
   assert.equal(W.doingNow(tr, { status: 'paused' }, a), '已暫停');
+  const waits = { ...a, status: 'paused', resetsAt: Date.now() + 1000 };
+  assert.equal(W.doingNow(tr, { status: 'running' }, waits), W.resetWord(tr, waits.resetsAt));
+  assert.equal(W.doingNow(tr, { status: 'paused' }, waits), '已暫停');
 });

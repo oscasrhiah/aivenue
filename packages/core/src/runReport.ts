@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import type { AgentEvent, AgentRunInfo, WorkflowRun } from './types';
 import { maskText, pruneExports } from './bundle';
 import { captureScreenshot } from './screenshot';
+import { workedFrom } from './quotaWait';
 import { ROLE_PERSON } from './rolePerson';
 import { L } from './i18n';
 
@@ -59,7 +60,7 @@ export function runReportHtml(run: WorkflowRun, eventsOf: (agentId: string) => A
   parts.push(`<h2>${L('你的訊息', 'Your message')}</h2><div class="msg user">${text(run.config.goal)}</div>`);
   for (const a of agents) {
     const who = `${a.provider}${a.model ? ` · ${a.model}` : ''}`;
-    parts.push(`<h2>${esc(roleOf(a))}${a.round ? ` · ${L(`第 ${a.round} 輪`, `round ${a.round}`)}` : ''} <span class="who">${text(who)} · ${esc(a.status)}${took(a.startedAt, a.endedAt) ? ` · ${took(a.startedAt, a.endedAt)}` : ''}</span></h2>`);
+    parts.push(`<h2>${esc(roleOf(a))}${a.round ? ` · ${L(`第 ${a.round} 輪`, `round ${a.round}`)}` : ''} <span class="who">${text(who)} · ${esc(a.status)}${took(workedFrom(a), a.endedAt) ? ` · ${took(workedFrom(a), a.endedAt)}` : ''}</span></h2>`);
     if (a.depth > 0 && a.task) parts.push(`<div class="task">${a.answersAs ? L('問題', 'Question') : L('任務', 'Task')}：${text(a.brief ?? a.task, 8000)}</div>`);
     const events = eventsOf(a.id);
     // What other agents told it, whole and where it read it (the sender's own line is its tool call, shortened).

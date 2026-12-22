@@ -827,7 +827,7 @@ export function statusBlock(run: WorkflowRun, o: { openIssues?: boolean } = {}):
     if (!['running', 'paused', 'queued'].includes(a.status)) continue;
     lines.push(`Working now: ${who(a)} (${a.provider}) — ${clip(flat(a.task), 100)}${a.waiting ? `; waiting: ${clip(a.waiting, 100)}` : ''}${a.failure ? `; recovering from ${a.failure.kind}: ${clip(a.failure.action, 100)}` : ''}`);
   }
-  if (run.pending) lines.push(`Waiting for the user to decide: ${clip(run.pending.message, 160)}`);
+  if (run.pending) lines.push(`Waiting${run.pending.auto ? '' : ' for the user to decide'}: ${clip(run.pending.message, 160)}`);
   if (run.approvals?.length) lines.push(`${run.approvals.length} action(s) waiting for the user's approval.`);
   return lines.length ? `WORKFLOW STATUS NOW:\n${lines.join('\n')}` : '';
 }

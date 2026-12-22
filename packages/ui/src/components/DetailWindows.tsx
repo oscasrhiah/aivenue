@@ -8,7 +8,7 @@ import type { AgentRunInfo, GpuDetail, ProcessDetail, ProviderInfo, WorkflowRun 
 import { hub, useAgentEvents } from '../api';
 import { useT } from '../i18n';
 import { isLive, lastAction } from '../timeline';
-import { agentRole, cx, elapsed, modelLabel, providerColor, providerName, subTitle } from '../util';
+import { agentRole, cx, elapsed, modelLabel, providerColor, providerName, subTitle, workedFrom } from '../util';
 import { Transcript } from './Transcript';
 
 /**
@@ -135,7 +135,7 @@ export function AgentWindow({ run, agentId, providers, onClose, onGo }: { run: W
         </div>
       )}
       <Row label={t('狀態', 'Status')}>
-        <Status t={t} agent={a} /> · <span className="num">{elapsed(a.startedAt, a.endedAt)}</span>
+        <Status t={t} agent={a} /> · <span className="num">{elapsed(workedFrom(a), a.endedAt)}</span>
       </Row>
       <Row label={t('模型', 'Model')}>
         {a.model ? modelLabel(a.model) : t('預設模型', 'default model')}
@@ -143,7 +143,7 @@ export function AgentWindow({ run, agentId, providers, onClose, onGo }: { run: W
       </Row>
       <Row label={t('任務', 'Task')}>{a.brief ?? a.task}</Row>
       {doing && <Row label={t('現在', 'Now')}>{doing}</Row>}
-      {a.failure && <Row label={t('狀況', 'Issue')}>{a.failure.action}</Row>}
+      {a.failure && !a.resetsAt && <Row label={t('狀況', 'Issue')}>{a.failure.action}</Row>}
       <Row label={t('統計', 'Stats')}>
         <span className="num">
           {t(`${a.stats.tools} 個動作、${a.stats.commands} 個指令、${a.stats.filesChanged.length} 個檔案`, `${a.stats.tools} actions, ${a.stats.commands} commands, ${a.stats.filesChanged.length} files`)}

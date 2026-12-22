@@ -643,7 +643,7 @@ export function userAnswerPrompt(question: string, answer: string): string {
 }
 
 export function resumeAfterPause(): string {
-  return 'The user paused you in the middle of your work and has now resumed. Continue the task exactly where you left off (check the working directory if unsure what was already done), and finish it as instructed before (including calling the Aivenue submit tool if you were asked to).';
+  return 'You were paused in the middle of your work and now go on. Continue the task exactly where you left off (check the working directory if unsure what was already done), and finish it as instructed before (including calling the Aivenue submit tool if you were asked to).';
 }
 
 // ---------- Context compaction ----------

@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { L } from './i18n';
 import { trackWaiting } from './promptStats';
+import { resetsAt } from './quotaWait';
 import { readWhole, setAside, writeAtomic } from './sharedFile';
 import type { AgentEvent, RunHost, WorkflowPreset, WorkflowRun, WorkflowSummary } from './types';
 import { requestContext } from './windows';
@@ -175,7 +176,12 @@ export class RunStore {
           run.pending = undefined;
           // What it waited for from the user until then counts as waiting; the time it was closed does not.
           trackWaiting({ ...run, approvals: undefined }, run.interruptedAt);
-          for (const a of Object.values(run.agents)) if (a.status === 'running' || a.status === 'paused' || a.status === 'queued') Object.assign(a, { status: 'cancelled', waiting: undefined, activity: undefined, endedAt: a.endedAt ?? run.interruptedAt });
+          for (const a of Object.values(run.agents)) {
+            if (a.status === 'running' || a.status === 'paused' || a.status === 'queued') Object.assign(a, { status: 'cancelled', waiting: undefined, activity: undefined, endedAt: a.endedAt ?? run.interruptedAt });
+            // (That the workflow waits for a quota reset is kept in run.resets.)
+            a.resetsAt = undefined;
+            if (a.idle?.since) a.idle = { ms: a.idle.ms + Math.max(0, run.interruptedAt - a.idle.since) };
+          }
           this.saveLoaded(run);
         }
         out.push(run);
@@ -426,9 +432,10 @@ export class RunStore {
   }
 
   static summary(run: WorkflowRun): WorkflowSummary {
-    const waiting = run.pending ? (run.pending.question ? 'question' : 'decision') : run.status === 'waiting_human' ? 'decision' : run.status === 'running' && run.approvals?.length ? 'approval' : undefined;
+    const waiting = run.pending && !run.pending.auto ? (run.pending.question ? 'question' : 'decision') : run.status === 'waiting_human' ? 'decision' : run.status === 'running' && run.approvals?.length ? 'approval' : undefined;
+    const resumesAt = waiting ? undefined : resetsAt(run);
     const processes = run.processes?.filter((p) => p.alive !== false && !p.endedAt).length;
-    return { id: run.id, threadId: run.config.threadId ?? run.id, replacedBy: run.replacedBy, title: run.config.title, status: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt, cwd: run.worktree?.origCwd ?? run.config.cwd, ...(waiting ? { waiting } : {}), ...(run.worktree?.state === 'active' ? { copyLeft: true } : {}), ...(processes ? { processes } : {}) };
+    return { id: run.id, threadId: run.config.threadId ?? run.id, replacedBy: run.replacedBy, title: run.config.title, status: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt, cwd: run.worktree?.origCwd ?? run.config.cwd, ...(waiting ? { waiting } : {}), ...(resumesAt ? { resumesAt } : {}), ...(run.worktree?.state === 'active' ? { copyLeft: true } : {}), ...(processes ? { processes } : {}) };
   }
 
   /** Throws when they cannot be read now (readWhole). */

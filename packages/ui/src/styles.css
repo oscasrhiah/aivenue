@@ -2031,6 +2031,16 @@ details[open] > summary .fold-chev {
   overflow-wrap: anywhere;
 }
 
+/* One that Aivenue takes by itself later (it waits for a quota reset): nothing has to be pressed, so it is grey. */
+.decision.auto {
+  border-color: var(--line);
+  background: var(--surface);
+}
+
+.decision.auto .decision-q {
+  font-weight: 400;
+}
+
 .decision textarea {
   resize: vertical;
 }
@@ -7627,6 +7637,13 @@ label > input[type="radio"] {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+/* What it used of the accounts' quotas, last in the result (and first in the cost window). */
+.quota-used {
+  margin-top: var(--sp-3);
+}
+.cost-window .quota-used {
+  margin-top: 0;
+}
 .final-files {
   display: inline-flex;
   flex-wrap: wrap;
@@ -7710,6 +7727,12 @@ label > input[type="radio"] {
 }
 .topbar-title {
   flex: 1 1 140px;
+}
+@media (max-width: 400px) {
+  .topbar-title:has(.status.reset) {
+    flex-wrap: wrap;
+    row-gap: 0;
+  }
 }
 /* Cards in a narrow column (a sub-agent attempt inside a batch, VS Code's side bar): who stays on one line and is cut
    at its end (the model first; the full names are in the activity log), the state and time go to the next line when
@@ -7945,6 +7968,16 @@ label > input[type="radio"] {
 
 .side-state .ico {
   vertical-align: 0;
+}
+
+/* Until when it waits for a quota reset takes a line of its own, so the title keeps its room. */
+.side-item:has(.side-state.reset) {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
+.side-state.reset {
+  flex-basis: 100%;
 }
 
 .side-state.warn {

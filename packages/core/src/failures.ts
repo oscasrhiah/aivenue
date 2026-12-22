@@ -12,6 +12,8 @@ export function classifyFailure(text: string | undefined): FailureKind {
   // not the user's sign-in, so it is the model service whatever the status code says.
   if (/: (auth|provider|upstream|network|rate_limit|quota) — \[\d{3}\]/.test(t)) return /: quota — |\[402\]/.test(t) ? 'quota' : /: rate_limit — |\[429\]/.test(t) ? 'rate_limit' : 'model_service';
   if (/quota|insufficient[_ ]?(balance|credit|funds)|billing|credit balance|exceeded your (current )?plan|usage limit|out of credits|payment required|\b402\b/.test(t)) return 'quota';
+  // Claude Code names the plan's window instead: "You've hit your 5-hour limit", "Weekly limit reached". (Not a rate, context or token limit.)
+  if (/\b(hit|reached) your (?!.{0,30}(rate|context|token|output|request|concurren))([^.:\n]|\.\d){0,30}\blimit\b|\b(5-hour|session|daily|weekly|monthly) limit reached/.test(t)) return 'quota';
   if (/rate[ _-]?limit|too many requests|\b429\b|throttl|slow down|requests per (minute|min|hour)|tpm|rpm limit|try again in \d/.test(t)) return 'rate_limit';
   if (/unauthori[sz]ed|\b401\b|\b403\b|forbidden|not logged in|log ?in required|please (log|sign) ?in|invalid api key|api key.*(invalid|missing)|authentication|expired token|token expired/.test(t)) return 'auth';
   if (/econnreset|econnrefused|enotfound|etimedout|eai_again|socket hang up|network|fetch failed|connection (reset|refused|closed|error)|getaddrinfo|tls|certificate|proxy|disconnected|offline/.test(t)) return 'network';

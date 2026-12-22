@@ -19,7 +19,7 @@ const run = {
   endedAt: Date.now(),
   config: { title: '加標籤 <b>', goal: '幫筆記加上標籤', cwd: 'C:\proj' },
   agents: {
-    a1: { id: 'a1', role: 'executor', provider: 'opencode', model: 'opencode/big-pickle', status: 'completed', depth: 0, task: '', startedAt: Date.now() - 50000, endedAt: Date.now() - 1000, finalText: '完成了，金鑰 sk-abcdefghijklmnopqrstuv 不要外流' },
+    a1: { id: 'a1', role: 'executor', provider: 'opencode', model: 'opencode/big-pickle', status: 'completed', depth: 0, task: '', startedAt: Date.now() - 50000, endedAt: Date.now() - 1000, idle: { ms: 40000 }, finalText: '完成了，金鑰 sk-abcdefghijklmnopqrstuv 不要外流' },
   },
 };
 const events = { a1: [
@@ -36,6 +36,7 @@ test('匯出頁：你的訊息、agent 的角色與模型、說的話、工具�
   assert.match(h, /幫筆記加上標籤/);
   assert.match(h, /實作|Implementer/);
   assert.match(h, /opencode\/big-pickle/);
+  assert.match(h, / · completed · 9s</, 'without the time it waited for a quota reset');
   assert.match(h, /我先讀 store\.js/);
   assert.match(h, /Read src\/store\.js/);
   assert.match(h, /boom/);
