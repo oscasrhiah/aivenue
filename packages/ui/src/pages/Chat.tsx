@@ -23,7 +23,7 @@ import { defaultDraft, isAuto, RolePills, RoleSettings, useAssignPreview, type R
 import { saveSettings, useAppSettings, useT, type T } from '../i18n';
 import { draftInit, forNewConversations, type DraftInit } from '../draftInit';
 import { followUpGoal } from '../followUp';
-import { chatLines, deliverableRows, resultText, verificationStates, workItems, type ChatLine, type VerificationState } from '../timeline';
+import { chatLines, deliverableRows, isLive, resultText, verificationStates, workItems, type ChatLine, type VerificationState } from '../timeline';
 import { CheckRows } from '../components/Checks';
 import { FinalWho, ReviewResult, reviewShown } from '../components/ReviewResult';
 import { cx, duration, folderName, fullTime, modelLabel, providerName, recentFolders, roleLabel, saidOwner, waitKind, waitWord, wfStatus, type WaitKind } from '../util';
@@ -1731,8 +1731,8 @@ export function Chat({ id }: { id?: string }) {
               <Outputs run={run} onImage={setLightbox} />
               <DeniedActions run={run} providers={providers} />
               <OutsideChanges run={run} />
-              {/* Those no card of this message shows (an agent of another message, or one not listed). */}
-              <Approvals run={run} providers={providers} from={(id) => !run.agents[id]} />
+              {/* Those no agent's card shows: the agent has ended, or is not one of this message. */}
+              <Approvals run={run} providers={providers} from={(id) => !run.agents[id] || !isLive(run.agents[id])} />
               <WorktreeCard run={run} />
               <ContextAsk run={run} providers={providers} />
               <CompactFailedAsk run={run} providers={providers} />

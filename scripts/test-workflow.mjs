@@ -3532,6 +3532,8 @@ test('等你處理的說法：問題、核准、其他決定各一個詞，頁�
   // Waiting with the decision not loaded yet: still a decision, never nothing.
   assert.equal(W.waitKind({ status: 'waiting_human' }), 'decision');
   assert.equal(W.waitKind({ status: 'running', approvals: [{ id: 'a' }] }), 'approval');
+  // Its agent went on: the card is still yours to answer.
+  assert.equal(W.waitKind({ status: 'running', approvals: [{ id: 'a', abandoned: true }] }), 'approval');
   // Paused with an approval left over, or ended: not waiting for you.
   assert.equal(W.waitKind({ status: 'paused', approvals: [{ id: 'a' }] }), undefined);
   assert.equal(W.waitKind({ status: 'running', approvals: [] }), undefined);

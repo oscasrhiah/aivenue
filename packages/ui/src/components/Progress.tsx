@@ -314,9 +314,11 @@ export function blockers(run: WorkflowRun, providers: ProviderInfo[], t: ReturnT
     const word = waitWord(t, 'question');
     out.push({ text: who ? t(`${word} ${who} 的問題`, `${word} to ${who}'s question`) : word, icon: MessageCircleQuestionMark, word });
   } else if (run.pending) out.push({ text: `${waitWord(t, 'decision')} · ${run.pending.message}`, icon: Signpost, word: waitWord(t, 'decision'), rest: run.pending.message });
-  if (run.approvals?.length) {
+  // (Not those the agent no longer waits for: it went on.)
+  const approvals = (run.approvals ?? []).filter((a) => !a.abandoned).length;
+  if (approvals) {
     const word = waitWord(t, 'approval');
-    const rest = t(`${run.approvals.length} 個動作`, `${run.approvals.length} action(s)`);
+    const rest = t(`${approvals} 個動作`, `${approvals} action(s)`);
     out.push({ text: t(`${word} ${rest}`, `${word} on ${rest}`), icon: Hand, word, rest });
   }
   for (const a of Object.values(run.agents)) {
