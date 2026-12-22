@@ -116,13 +116,11 @@ test('流程選單：標出目前用的；換過流程後第一項才叫「原�
   // Deleted while it is in use: the way back is still there, and nothing is marked as the user's own.
   const gone = flowEntries((z) => z, pickFlow(own, solo), own, [], providers);
   assert.deepEqual([gone[0].label, gone.some((e) => e.on)], ['原本的設定', false]);
-  // The isolation too, both ways; while it runs, where it stays as it started, for the next message.
+  // The isolation too, both ways; not while it runs, where it stays as it started.
   const apart = { ...own, isolation: 'worktree' };
   assert.equal(list(apart)[3], '自己來｜1 個角色。實作：Codex；權限改成「手動核准」；不用隔離模式');
   assert.equal(list(pickFlow(apart, solo), apart)[0], `原本的設定｜${mine}；權限改成「全自動」；改用隔離模式`);
-  assert.match(list(apart, undefined, 'build')[3], /；下一則訊息起不用隔離模式$/);
-  assert.match(list(pickFlow(apart, solo), apart, 'build')[0], /；下一則訊息起改用隔離模式$/);
-  assert.doesNotMatch(list(own, undefined, 'build').join(), /隔離/);
+  assert.doesNotMatch(list(apart, undefined, 'build')[3], /隔離/);
 });
 
 test('輸入框的流程按鈕開啟選單，按鈕上的字照舊：標準時不寫「標準模式」，提示裡才有；沒有可以換的地方時照舊開設定視窗', () => {

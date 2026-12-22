@@ -3684,6 +3684,12 @@ textarea.code {
   margin-left: var(--sp-1);
 }
 
+/* Under the composer: what was chosen for the next message that the workflow at work does not take. */
+.next-line {
+  margin-top: var(--sp-1);
+  padding: 2px var(--sp-1);
+}
+
 /* Under the composer: an account of the next message nearly out of quota. A quiet line of text, a button for all of it. */
 .quota-line {
   display: flex;

@@ -1440,79 +1440,65 @@ test('停止的工作流先在輸入框下改了權限再接續：先把改過�
   assert.deepEqual(await p.at(calls), ['resumeInterrupted b ""']);
 });
 
-/** Where the agents work, as the controls under the message box say it: the folder, the permission with the isolation. */
-const WHERE = "document.querySelector('.composer .wf-folder .wf-text').textContent + ' ' + document.querySelector('.composer .perm-btn').title";
-
-test('停下後選了隔離模式或別的資料夾再接續：旁邊寫明從下一則訊息起生效；執行中畫面寫的是工作流真正的資料夾和隔離，中間改了別的設定，選過的也還在，結束後就換回來', onPage, async () => {
-  const over = (id, status, o) => Object.assign(working(), { id, status, endedAt: NOW, stages: { plan: { status: 'approved', rounds: [] }, implement: { status: 'cancelled', rounds: [] } }, ...o });
-  const p = await open({ runs: [over('a', 'cancelled'), over('b', 'interrupted', { interruptedFrom: 'running' })], providers: PROVIDERS }, { hash: '#/run/a' });
-  const said = "[...document.querySelectorAll('.chat .column .note [role=status]')].map((e) => e.textContent).join()";
-  const button = (label) => `[...document.querySelectorAll('.chat .note .btn')].find((b) => b.textContent.trim() === '${label}')`;
-  const isolate = async () => {
-    await p.click('.composer .perm-btn');
-    await p.click('.composer .perm-iso');
-    await p.press('Escape');
-  };
-  assert.equal(await p.at(said), '');
-  await isolate();
-  assert.equal(await p.until(`${WHERE}.includes('隔離') && ${WHERE}`), 'app 權限：全自動 · 隔離模式');
-  assert.equal(await p.at(said), '隔離模式的改動從下一則訊息起生效，這個工作流照原來的設定接續。');
-  await p.at(`${button('接續原工作流')}.click()`);
-  await p.until("window.calls.some((c) => c.method === 'workflows.resumeInterrupted')");
-  await p.at("window.show('a', { status: 'running', endedAt: undefined })");
-  await p.until(`${SEND} === '暫停'`);
-  assert.equal(await p.at(WHERE), 'app 權限：全自動');
-  await choose(p, '.perm-btn', '手動核准');
-  await p.until(`${patches} === '[{"permission":"ask"}]'`);
-  assert.equal(await p.until(`${WHERE}.includes('手動') && ${WHERE}`), 'app 權限：手動核准');
-  await p.at("window.show('a', { status: 'completed', endedAt: Date.now() })");
-  await p.until(`${SEND} !== '暫停'`);
-  assert.equal(await p.at(WHERE), 'app 權限：手動核准 · 隔離模式');
-
-  // An interrupted one; the folder is chosen in the settings window, which shows it again only once the workflow is over.
-  await p.at("location.hash = '#/run/b'");
-  await p.until(`!!${button('接續')}`);
-  const folder = "document.querySelector('.wf-modal [data-part=folder] input')";
+test('工作流停止後才選的隔離模式、資料夾、安全檢查，接續的工作流不會照著做：按之前就寫出來；執行中畫面寫的是它自己的，中途改別的設定、離開再回來都不會弄丟選好的；執行中重新送出會帶著，結束後選好的還在', onPage, async () => {
+  const run = Object.assign(working(), { status: 'cancelled', endedAt: NOW, stages: { plan: { status: 'approved', rounds: [] }, implement: { status: 'cancelled', rounds: [] } } });
+  const p = await open({ runs: [run], providers: PROVIDERS, next: chat('b', 'b', { run: LIVE }) }, { hash: '#/run/a' });
+  const shows = "[document.querySelector('.composer .perm-btn').title, document.querySelector('.composer .perm-btn').classList.contains('warn'), document.querySelector('.composer .wf-folder').title].join('|')";
+  await choose(p, '.perm-btn', '隔離模式');
+  await p.press('Escape');
   await p.click('.composer .wf-folder');
-  await p.until(`!!${folder}`);
-  await p.at(`${folder}.select()`);
+  await p.at("(() => { const e = document.querySelector('.wf-modal [data-part=folder] input'); e.focus(); e.select(); })()");
   await p.type('/work/other');
+  const check = "[...document.querySelectorAll('.wf-modal label.check')].find((e) => e.textContent.trim() === '安全檢查')";
+  await p.at(`${check}.click()`);
   await p.press('Escape');
-  assert.equal(await p.until(`${WHERE}.startsWith('other') && ${said}`), '工作資料夾的改動從下一則訊息起生效，這個工作流照原來的設定接續。');
-  await isolate();
-  assert.equal(await p.until(`${WHERE}.includes('隔離') && ${said}`), '隔離模式和工作資料夾的改動從下一則訊息起生效，這個工作流照原來的設定接續。');
-  await p.at(`${button('接續')}.click()`);
-  await p.at("window.show('b', { status: 'running', endedAt: undefined })");
+  assert.equal(await p.until(`${shows}.includes('other') && ${shows}`), '權限：全自動 · 隔離模式|false|資料夾：/work/other');
+  const waits = '改用隔離模式、工作資料夾改成 other、開啟安全檢查';
+  assert.ok((await p.at("document.querySelector('.chat .note').textContent")).includes(waits), 'said before it is pressed');
+  await p.at("[...document.querySelectorAll('.chat .note .btn')].find((b) => b.textContent.trim() === '接續原工作流').click()");
+  await p.until("window.calls.some((c) => c.method === 'workflows.resumeInterrupted')");
+  await p.at("window.show('a', { status: 'running' })");
   await p.until(`${SEND} === '暫停'`);
-  assert.equal(await p.at(WHERE), 'app 權限：全自動');
+  // What it has: not isolated, in its folder, without the check. Changing something else, or leaving, loses nothing.
+  assert.equal(await p.at(shows), '權限：全自動|true|資料夾：/work/app');
+  assert.ok((await p.at("document.querySelector('.dock').textContent")).includes(waits));
+  await choose(p, '.perm-btn', '自動編輯');
+  await p.at("location.hash = '#/new'");
+  await p.until("!!document.querySelector('.home')");
+  await p.at("location.hash = '#/run/a'");
+  await p.until(`!!document.querySelector('.topbar') && ${shows} === '權限：自動編輯|false|資料夾：/work/app'`);
   await p.click('.composer .wf-folder');
-  assert.deepEqual(await p.until(`${folder} && [${folder}.value, document.querySelector('.wf-modal .iso-check input')?.checked ?? false]`), ['/work/app', false]);
+  assert.equal(await p.until(`${check} && [document.querySelector('.wf-modal [data-part=folder] input').value, ${check}.querySelector('input').checked, ${check}.parentElement.querySelector('.note').textContent.slice(0, 17)].join('|')`), '/work/app|false|這次工作流開始時沒有開啟安全檢查，');
   await p.press('Escape');
-  await p.at("window.show('b', { status: 'cancelled', endedAt: Date.now() })");
-  await p.until(`${SEND} !== '暫停'`);
-  assert.equal(await p.at(WHERE), 'other 權限：全自動 · 隔離模式');
+  // Over: the next message has all of it.
+  await p.at("window.show('a', { status: 'completed' })");
+  assert.equal(await p.until(`${SEND} !== '暫停' && ${shows}`), '權限：自動編輯 · 隔離模式|false|資料夾：/work/other');
+  // Sent again while it runs: with what was chosen.
+  await p.at("window.show('a', { status: 'running' })");
+  await p.until(`${SEND} === '暫停'`);
+  await p.at("[...document.querySelectorAll('.user-actions button')].at(-1).click()");
+  await p.until("!!document.querySelector('[role=dialog] .btn, [role=alertdialog] .btn')");
+  await p.at("[...document.querySelectorAll('[role=dialog] .btn, [role=alertdialog] .btn')].find((b) => b.textContent.trim() !== '取消').click()");
+  assert.deepEqual(await p.until("window.calls.filter((c) => c.method === 'workflows.edit').map((c) => [c.params.config.isolation, c.params.config.securityReview, c.params.config.permission])[0]"), ['worktree', true, 'edit']);
 });
 
-test('執行中選了帶隔離模式的常用組合：選單寫明從下一則訊息起；畫面照工作流真正的樣子寫，結束後才是隔離模式；中途換回原本的設定就不隔離', onPage, async () => {
+test('執行中選了帶隔離模式的常用組合：權限那裡照工作流真正的樣子寫，輸入框下寫明隔離模式從下一則訊息起；結束後就是隔離模式；中途換回原本的設定就不寫，結束後也不隔離', onPage, async () => {
   const presets = [{ id: 'p1', name: '在副本裡做', config: { plan: { ...stage, enabled: false }, implement: stage, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' }, permission: 'auto', isolation: 'worktree' } }];
   const p = await open({ runs: [working()], providers: PROVIDERS, presets }, { hash: '#/run/a' });
-  const over = async (status) => {
+  const says = "document.querySelector('.composer .perm-btn').title + '｜' + (document.querySelector('.next-line')?.textContent ?? '')";
+  const now = async (status) => {
     await p.at(`window.show('a', { status: '${status}' })`);
     await p.until(`(${SEND} === '暫停') === ${status === 'running'}`);
-    return p.at(WHERE);
+    return p.at(says);
   };
-  await p.click('.composer .wf-btn');
-  const hint = await p.until("[...document.querySelectorAll('.flow-menu .perm-item')].find((e) => e.textContent.startsWith('在副本裡做'))?.querySelector('.perm-item-hint').textContent");
-  assert.match(hint, /；下一則訊息起改用隔離模式$/);
-  await p.press('Escape');
   await choose(p, '.wf-btn', '在副本裡做');
-  await p.until(`${patches} !== '[]'`);
-  assert.equal(await p.at(WHERE), 'app 權限：全自動');
-  assert.equal(await over('completed'), 'app 權限：全自動 · 隔離模式');
-  assert.equal(await over('running'), 'app 權限：全自動');
+  const waits = '權限：全自動｜從下一則訊息起生效：改用隔離模式。目前的工作流不受影響';
+  assert.equal(await p.until(`document.querySelector('.next-line') && ${says}`), waits);
+  assert.equal(await now('completed'), '權限：全自動 · 隔離模式｜');
+  assert.equal(await now('running'), waits);
   await choose(p, '.wf-btn', '原本的設定');
-  await p.until(`${patches} === '[]' || JSON.parse(${patches}).length > 1`);
-  assert.equal(await over('completed'), 'app 權限：全自動');
+  await p.until("!document.querySelector('.next-line')");
+  assert.equal(await now('completed'), '權限：全自動｜');
 });
 
 test('執行中的改動被拒絕時，設定視窗恢復成工作流真正的設定，並在視窗裡寫出原因；下一次改成功或關掉視窗，原因就消失', onPage, async () => {
