@@ -2108,6 +2108,24 @@ test('關著的時間不算工作時間：十小時後接續的工作流，耗�
   assert.match(orch.incompleteWhy.get(first.id), /time limit/);
 });
 
+test('0.4.3 留下的時間：它關閉時暫停、又被它開過一次的工作流，等待時間只算到中斷為止；換回 0.4.3 用過再回來，中斷時間是它最後存檔的時候，不是這一版上次關閉的時候', async () => {
+  const first = await working();
+  const at = Date.now() - 96 * HOUR;
+  first.put({ status: 'interrupted', interruptedFrom: 'paused', interruptedAt: at, createdAt: at - 20 * 60000, updatedAt: at, timing: { waitingMs: 0, waitingSince: at - 5 * 60000 } });
+  const c = setup({ dir: first.dir }).orch.costOf(first.id);
+  assert.deepEqual([Math.round(c.wallMs / 60000), Math.round(c.waitingMs / 60000)], [20, 5]);
+
+  // 0.4.3 keeps the `stoppedAt` it does not know.
+  const second = await working();
+  const now = Date.now();
+  second.put({ stoppedAt: now - 120 * HOUR, updatedAt: now });
+  const back = setup({ dir: second.dir });
+  assert.equal(back.orch.runs.get(second.id).interruptedAt, now);
+  fakeAgents(back.orch, {});
+  assert.deepEqual(back.orch.autoResume(), [second.id]);
+  await settle(back.orch, second.id);
+});
+
 test('試跑只讀回自己那一份紀錄：其他正在跑的工作流在硬碟上不會被標成已中斷', async () => {
   const other = await working();
   const dry = await settle(other.orch, other.orch.start(config(other.cwd, { dryRun: true })).id);

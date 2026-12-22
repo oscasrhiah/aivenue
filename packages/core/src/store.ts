@@ -170,7 +170,8 @@ export class RunStore {
           // Kept so it can be resumed where it stopped (by itself, or when the user continues a paused one).
           run.interruptedFrom = run.status;
           // When Aivenue closed; after a crash, its last save is the nearest there is.
-          run.interruptedAt = run.stoppedAt ?? run.updatedAt;
+          // (The later one: 0.4.3, used again meanwhile, leaves an older stoppedAt as it is.)
+          run.interruptedAt = Math.max(run.stoppedAt ?? 0, run.updatedAt);
           run.stoppedAt = undefined;
           run.status = 'interrupted';
           run.pending = undefined;
@@ -184,6 +185,8 @@ export class RunStore {
           }
           this.saveLoaded(run);
         }
+        // Cut off by 0.4.3, which went on counting the wait.
+        else if (run.status === 'interrupted' && run.timing?.waitingSince !== undefined) trackWaiting({ ...run, approvals: undefined }, run.interruptedAt ?? run.updatedAt);
         out.push(run);
       } catch {
         // its folder went meanwhile
