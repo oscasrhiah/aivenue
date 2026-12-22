@@ -6,6 +6,7 @@ import { resetsAt } from './quotaWait';
 import { readWhole, renameOver, setAside, writeAtomic } from './sharedFile';
 import type { AgentEvent, RunHost, WorkflowPreset, WorkflowRun, WorkflowSummary } from './types';
 import { requestContext } from './windows';
+import { copyPath } from './worktree';
 
 /** A workflow run (an answer that is one is kept as a reference, see endOp). */
 const isRun = (v: unknown): v is WorkflowRun => !!v && typeof v === 'object' && typeof (v as WorkflowRun).id === 'string' && !!(v as WorkflowRun).config && !!(v as WorkflowRun).stages;
@@ -20,6 +21,9 @@ const OP_RESULT_MAX = 16 * 1024;
 
 /** Run and agent ids are used as folder and file names. */
 const SAFE_ID = /^[A-Za-z0-9][\w-]{0,79}$/;
+
+/** A record's folder on its way out (delete): no valid id, so it is never opened as a workflow. */
+const GONE = '.deleted-';
 
 const isInside = (parent: string, child: string) => {
   const rel = path.relative(path.resolve(parent), path.resolve(child));
@@ -44,6 +48,13 @@ const readText = (file: string) => {
   }
 };
 
+/**
+ * What renews the copy of a run besides its stages (write): what the user decided and said, what was done outside this
+ * computer, and where the result is (and whether it can be taken back). Older than any of these, the copy would work against the user's last word, do a
+ * thing twice, or lose a result that was kept.
+ */
+const KEPT = (run: WorkflowRun) => [run.config, run.projectMemory?.mode, run.worktree?.state, run.changes?.why, run.sideEffects?.length, run.deniedActions, run.userMessages?.length];
+
 /** A date and time as the page writes them: "2026/12/22 23:15". */
 const when = (ts: number) => {
   const d = new Date(ts);
@@ -59,8 +70,8 @@ const startOf = (id: string) => {
 
 /**
  * Persists workflow runs (run.json) and per-agent event logs (events/<agentId>.jsonl). Beside run.json, run.prev.json is
- * the run as it was at its last change of stage or at its end: put onto the disk there and then, for when a crash or a
- * power loss leaves run.json damaged.
+ * the run as it was at its last change of stage, at its end, or when something changed that must not be lost (KEPT): put
+ * onto the disk there and then, for when a crash or a power loss leaves run.json damaged.
  */
 export class RunStore {
   /** Workflows whose record cannot be read, nor the copy beside it: listed as damaged. There is no run of them to save, so nothing is ever written over their files. */
@@ -119,7 +130,10 @@ export class RunStore {
       }
     }
     const until = when(copy.updatedAt);
-    (copy.log ??= []).push({ ts: Date.now(), level: 'warn', chat: true, text: L(`這段對話的紀錄檔讀不出來，已改用備份，內容到 ${until} 為止；讀不出來的檔案改名留在紀錄資料夾`, `This chat's record could not be read; its backup is used instead, which goes up to ${until}. The unreadable file was renamed and kept in the records folder`) });
+    // Not over yet: what happened after the copy was made is not known, so it goes on only when the user says so.
+    if (!copy.endedAt) copy.fromCopy = true;
+    const [zh, en] = copy.fromCopy ? ['。備份是上次換階段或改設定時留下的，之後做了什麼不知道，所以不會自己接續：看過之後按「接續」', '. The backup is from the last change of stage or settings and does not know what was done after it, so the workflow does not go on by itself: look it over, then press Resume'] : ['', ''];
+    (copy.log ??= []).push({ ts: Date.now(), level: 'warn', chat: true, text: L(`這段對話的紀錄檔讀不出來，已改用備份，內容到 ${until} 為止；讀不出來的檔案改名留在紀錄資料夾${zh}`, `This chat's record could not be read; its backup is used instead, which goes up to ${until}. The unreadable file was renamed and kept in the records folder${en}`) });
     this.saveLoaded(copy);
     return copy;
   }
@@ -147,7 +161,7 @@ export class RunStore {
     const host = /"host":"(app|vscode)"/.exec(readText(path.join(dir, 'run.json')) + readText(path.join(dir, 'run.prev.json')))?.[1];
     if (host && host !== this.host) return;
     const at = startOf(id) ?? fs.statSync(dir).mtimeMs;
-    this.damaged.set(id, { id, threadId: id, title: `${held ? L('現在讀不出來', 'Cannot be read now') : L('紀錄損壞', 'Damaged record')} ${when(at)}`, status: 'interrupted', createdAt: at, updatedAt: at, cwd: '', damaged: dir, ...(held ? { held } : {}) });
+    this.damaged.set(id, { id, threadId: id, title: `${held ? L('現在讀不出來', 'Cannot be read now') : L('紀錄損壞', 'Damaged record')} ${when(at)}`, status: 'interrupted', createdAt: at, updatedAt: at, cwd: '', damaged: dir, ...(held ? { held } : {}), ...(fs.existsSync(copyPath(path.dirname(this.runsDir), id)) ? { copyLeft: true } : {}) });
   }
 
   /** A run listed as damaged is looked at once more: undefined when it still is, or is the other hub's, or gone. */
@@ -159,6 +173,8 @@ export class RunStore {
     const out: WorkflowRun[] = [];
     for (const id of ids) {
       try {
+        // (What a deletion could not remove any more.)
+        if (id.startsWith(GONE)) fs.rmSync(path.join(this.runsDir, id), { recursive: true, force: true });
         if (!SAFE_ID.test(id)) continue;
         const run = this.load(id);
         if (run === 'damaged' || run === 'held') this.listDamaged(id, run === 'held');
@@ -173,12 +189,12 @@ export class RunStore {
         for (const o of run.ops ?? []) if (Date.now() - o.at < OP_KEEP_MS) this.opIndex.set(o.op, o);
         if (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human') {
           // Kept so it can be resumed where it stopped (by itself, or when the user continues a paused one).
-          run.interruptedFrom = run.status;
+          run.interruptedFrom = run.stopAsked ? undefined : run.status;
           // When Aivenue closed; after a crash, its last save is the nearest there is.
           // (The later one: 0.4.3, used again meanwhile, leaves an older stoppedAt as it is.)
           run.interruptedAt = Math.max(run.stoppedAt ?? 0, run.updatedAt);
           run.stoppedAt = undefined;
-          run.status = 'interrupted';
+          run.status = run.stopAsked ? 'cancelled' : 'interrupted';
           run.pending = undefined;
           // What it waited for from the user until then counts as waiting; the time it was closed does not.
           trackWaiting({ ...run, approvals: undefined }, run.interruptedAt);
@@ -187,6 +203,13 @@ export class RunStore {
             // (That the workflow waits for a quota reset is kept in run.resets.)
             a.resetsAt = undefined;
             if (a.idle?.since) a.idle = { ms: a.idle.ms + Math.max(0, run.interruptedAt - a.idle.since) };
+          }
+          // Stopped by the user just before: as the workflow's own end would have left it.
+          if (run.stopAsked) {
+            run.endedAt = run.interruptedAt;
+            run.resets = undefined;
+            for (const st of Object.values(run.stages)) if (st && (st.status === 'running' || st.status === 'pending')) st.status = 'cancelled';
+            (run.log ??= []).push({ ts: run.endedAt, level: 'warn', chat: true, text: L('工作流已停止', 'Workflow stopped') });
           }
           this.saveLoaded(run);
         }
@@ -309,10 +332,13 @@ export class RunStore {
     if (failed) throw failed;
   }
 
-  /** Throws when it cannot be written (a full disk, say): it is told then (onUnsaved), and tried again until it is. */
-  saveNow(run: WorkflowRun): void {
+  /**
+   * Throws when it cannot be written (a full disk, say): it is told then (onUnsaved), and tried again until it is.
+   * `closing`: also after freeze(), for what git has already done for this run.
+   */
+  saveNow(run: WorkflowRun, closing = false): void {
     this.markOp(run);
-    if (this.frozen) return;
+    if (this.frozen && !closing) return;
     clearTimeout(this.saveTimers.get(run.id));
     this.saveTimers.delete(run.id);
     this.waiting.delete(run.id);
@@ -333,13 +359,13 @@ export class RunStore {
     fs.mkdirSync(this.runDir(run.id), { recursive: true });
     const file = path.join(this.runDir(run.id), 'run.json');
     const text = JSON.stringify(run);
-    const stage = JSON.stringify([run.status, run.endedAt, ...Object.values(run.stages ?? {}).map((st) => [st?.status, st?.rounds?.length])]);
+    const stage = JSON.stringify([run.status, run.endedAt, ...Object.values(run.stages ?? {}).map((st) => [st?.status, st?.rounds?.length]), KEPT(run)]);
     if (this.lastStage.get(run.id) === stage) {
       fs.writeFileSync(file + '.tmp', text);
       renameOver(file + '.tmp', file);
       return;
     }
-    // Another stage, round or state, or the end: onto the disk now, with a copy that the saves until the next one leave alone.
+    // Another stage, round or state, the end, or what must not be lost: onto the disk now, with a copy that the saves until the next one leave alone.
     try {
       writeAtomic(path.join(this.runDir(run.id), 'run.prev.json'), text);
     } catch {
@@ -349,7 +375,7 @@ export class RunStore {
     this.lastStage.set(run.id, stage);
   }
 
-  /** Each run's stages, rounds and state as last put onto the disk with its copy. */
+  /** Each run's stages, rounds, state and KEPT as last put onto the disk with its copy. */
   private lastStage = new Map<string, string>();
 
   /** App shutdown: write what is waiting to be saved, then keep the files as they are. */
@@ -424,19 +450,49 @@ export class RunStore {
     for (const k of [...this.events.keys()]) if (k.startsWith(runId + '/')) this.events.delete(k);
   }
 
-  delete(runId: string): void {
-    this.release(runId);
-    // A save still waiting would write the run back after it was deleted.
-    const t = this.saveTimers.get(runId);
-    if (t) clearTimeout(t);
-    this.saveTimers.delete(runId);
-    this.waiting.delete(runId);
-    this.unsaved.delete(runId);
-    // The copy first: should the rest fail half way (a file in use), what is left does not open as this workflow again.
-    fs.rmSync(path.join(this.runDir(runId), 'run.prev.json'), { force: true });
-    fs.rmSync(this.runDir(runId), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
-    this.lastStage.delete(runId);
-    this.damaged.delete(runId);
+  /**
+   * Deletes the records of these runs: all of them, or none. Their folders are renamed first, which Windows refuses
+   * while another program has a file in one of them open (tried for a second, then it throws).
+   */
+  async delete(ids: string[]): Promise<void> {
+    for (const until = Date.now() + 1000; ; await new Promise((r) => setTimeout(r, 100))) {
+      try {
+        this.putAway(ids);
+        break;
+      } catch (e) {
+        if (Date.now() > until) throw e;
+      }
+    }
+    for (const id of ids) {
+      this.release(id);
+      // A save still waiting would write the run back after it was deleted.
+      clearTimeout(this.saveTimers.get(id));
+      this.saveTimers.delete(id);
+      this.waiting.delete(id);
+      this.unsaved.delete(id);
+      this.lastStage.delete(id);
+      this.damaged.delete(id);
+      try {
+        fs.rmSync(path.join(this.runsDir, GONE + id), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch {
+        // no longer listed; the rest goes at the next start (loadAll)
+      }
+    }
+  }
+
+  /** Renames these runs' folders, or none of them. (A run may have none: it was never saved.) */
+  private putAway(ids: string[]) {
+    const moved: string[] = [];
+    try {
+      for (const id of ids) {
+        if (!fs.existsSync(this.runDir(id))) continue;
+        fs.renameSync(this.runDir(id), path.join(this.runsDir, GONE + id));
+        moved.push(id);
+      }
+    } catch (e) {
+      for (const id of moved) fs.renameSync(path.join(this.runsDir, GONE + id), this.runDir(id));
+      throw e;
+    }
   }
 
   static summary(run: WorkflowRun): WorkflowSummary {

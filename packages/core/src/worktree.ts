@@ -89,7 +89,7 @@ export function gitStamp(cwd: string): string {
   }
 }
 
-async function git(cwd: string, args: string[], o: { input?: string; encoding?: BufferEncoding } = {}) {
+async function git(cwd: string, args: string[], o: { input?: string; encoding?: BufferEncoding; env?: Record<string, string> } = {}) {
   const r = await safeGit(cwd, args, o);
   if (r.error) throw new Error(r.error);
   if (r.code !== 0) throw new Error(`git ${args.find((a, i) => a !== '-c' && args[i - 1] !== '-c')}: ${(r.stderr || r.stdout).trim().split('\n').slice(-3).join(' / ')}`);
@@ -106,6 +106,10 @@ export interface Worktree {
   /** The filter programs git was set up with when the copy was made (filtersOf); none: made by an earlier version. */
   filters?: string;
 }
+
+/** Where a workflow's isolated copy is, and its branch. */
+export const copyPath = (dataDir: string, runId: string) => path.join(dataDir, 'worktrees', runId);
+const branchOf = (runId: string) => `aivenue/${runId}`;
 
 /** A commit of Aivenue's own: as itself, without the project's hooks and without a signature. */
 const commit = (cwd: string, message: string) => git(cwd, ['-c', 'user.name=Aivenue', '-c', 'user.email=aivenue@localhost', '-c', 'commit.gpgSign=false', 'commit', '--no-verify', '--allow-empty', '-q', '-m', message]);
@@ -128,8 +132,8 @@ export async function createWorktree(cwd: string, dataDir: string, runId: string
   });
   const stash = await git(repo, ['stash', 'create']).catch(() => '');
   const base = stash || head;
-  const wtPath = path.join(dataDir, 'worktrees', runId);
-  const branch = `aivenue/${runId}`;
+  const wtPath = copyPath(dataDir, runId);
+  const branch = branchOf(runId);
   // A folder or branch already there under this name holds an earlier result: not this call's to clean up.
   const taken = fs.existsSync(wtPath) || !!(await git(repo, ['branch', '--list', branch]));
   try {
@@ -199,11 +203,18 @@ async function patchOf(wt: Worktree, eol: string[]): Promise<string> {
   return r.stdout;
 }
 
-/** Apply the agents' changes to the user's working tree as uncommitted changes. */
-export async function applyWorktree(wt: Worktree): Promise<string> {
+/**
+ * Apply the agents' changes to the user's working tree as uncommitted changes. `done` is called the moment they are
+ * there, before the copy goes: what became of the copy is to be on record by then (removing it takes a while).
+ */
+export async function applyWorktree(wt: Worktree, done?: (note: string) => void | Promise<void>): Promise<string> {
   const eol = await readyToStore(wt);
   const input = await patchOf(wt, eol);
-  if (!input.trim()) return L('沒有需要套用的變更', 'Nothing to apply');
+  if (!input.trim()) {
+    const nothing = L('沒有需要套用的變更', 'Nothing to apply');
+    await done?.(nothing);
+    return nothing;
+  }
   try {
     await git(wt.repo, [...eol, 'apply', '--whitespace=nowarn', '-'], { input, encoding: 'latin1' });
   } catch {
@@ -211,18 +222,25 @@ export async function applyWorktree(wt: Worktree): Promise<string> {
     await git(wt.repo, [...eol, 'apply', '--3way', '--whitespace=nowarn', '-'], { input, encoding: 'latin1' });
   }
   // The changes are in the user's project now; a copy that can't be removed yet must not make this look failed.
+  const note = L('已套用到你的專案（尚未 commit，可在 git 中檢視差異）', 'Applied to your project (uncommitted; review the diff in git)');
+  await done?.(note);
   await removeWorktree(wt).catch(() => undefined);
-  return L('已套用到你的專案（尚未 commit，可在 git 中檢視差異）', 'Applied to your project (uncommitted; review the diff in git)');
+  return note;
 }
 
-/** Keep the result on its branch (committed) and remove the worktree folder. */
-export async function keepWorktree(wt: Worktree): Promise<string> {
+/** Keep the result on its branch (committed) and remove the worktree folder. `done`: as for applyWorktree. */
+export async function keepWorktree(wt: Worktree, done?: (note: string) => void): Promise<string> {
   await git(wt.path, [...(await readyToStore(wt)), 'add', '-A']);
   await commit(wt.path, 'Aivenue: result');
   // The result is on its branch now; a folder that can't be removed yet must not make this look failed.
+  const note = L(`已保留在分支 ${wt.branch}，可以用 git merge 或 cherry-pick 取用`, `Kept on branch ${wt.branch}; merge or cherry-pick it with git`);
+  done?.(note);
   await removeFolder(wt).catch(() => undefined);
-  return L(`已保留在分支 ${wt.branch}，可以用 git merge 或 cherry-pick 取用`, `Kept on branch ${wt.branch}; merge or cherry-pick it with git`);
+  return note;
 }
+
+/** For taking a copy out of a repository: nothing is fetched for that, so no program the configuration names for it runs. */
+const LOCAL = { env: { GIT_ALLOW_PROTOCOL: 'none', GIT_NO_LAZY_FETCH: '1' } };
 
 /**
  * Remove the worktree folder and its entry in the user's repository. Its link to the repository goes first: a copy
@@ -242,7 +260,8 @@ async function removeFolder(wt: Pick<Worktree, 'repo' | 'path'>): Promise<void> 
     await fs.promises.rm(wt.path, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
   } finally {
     // Its entry alone; where that is refused (the folder is still there in part), the entries of all missing folders.
-    await git(wt.repo, ['worktree', 'remove', '--force', wt.path]).catch(() => git(wt.repo, ['worktree', 'prune'])).catch(() => undefined);
+    // (Forced twice: git locks a copy while it makes it, and leaves it so when it was ended in the middle.)
+    await git(wt.repo, ['worktree', 'remove', '--force', '--force', wt.path], LOCAL).catch(() => git(wt.repo, ['worktree', 'prune'], LOCAL)).catch(() => undefined);
   }
 }
 
@@ -251,6 +270,27 @@ export async function removeWorktree(wt: Pick<Worktree, 'repo' | 'path' | 'branc
   try {
     await removeFolder(wt);
   } finally {
-    await git(wt.repo, ['branch', '-D', wt.branch]).catch(() => undefined);
+    await git(wt.repo, ['branch', '-D', wt.branch], LOCAL).catch(() => undefined);
+  }
+}
+
+/**
+ * Remove the copy stored under a workflow's id, with its branch, when the workflow's record does not know it: closed
+ * while it was being made (`cwd`: the project), or the record is damaged. Then the copy's own link says whose it is;
+ * an agent could have changed that, so all git does there is to forget this one copy and its branch.
+ */
+export async function removeLeftCopy(dataDir: string, runId: string, cwd?: string): Promise<void> {
+  const wtPath = copyPath(dataDir, runId);
+  const repo = cwd ? await git(cwd, ['rev-parse', '--show-toplevel']).catch(() => undefined) : linkedRepo(wtPath);
+  if (repo || fs.existsSync(wtPath)) await removeWorktree({ repo: repo ?? path.dirname(wtPath), path: wtPath, branch: branchOf(runId) });
+}
+
+/** The git folder a copy's `.git` link leads to. */
+function linkedRepo(wtPath: string): string | undefined {
+  try {
+    const gitdir = path.resolve(wtPath, /gitdir:\s*(.+)/.exec(fs.readFileSync(path.join(wtPath, '.git'), 'utf8'))![1].trim());
+    return path.resolve(gitdir, fs.readFileSync(path.join(gitdir, 'commondir'), 'utf8').trim());
+  } catch {
+    return undefined;
   }
 }

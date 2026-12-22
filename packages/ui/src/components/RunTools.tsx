@@ -200,7 +200,7 @@ export async function deleteConversation(t: T, ids: string[], copyLeft?: boolean
   });
   if (!sure) return false;
   try {
-    for (const id of ids) await hub.call('workflows.delete', { id });
+    await hub.call('workflows.delete', { ids });
     return true;
   } catch (e) {
     await ask(t('對話沒有刪除', 'The chat was not deleted'), { detail: (e as Error).message, ok: t('知道了', 'OK'), cancel: false });

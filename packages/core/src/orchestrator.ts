@@ -107,7 +107,7 @@ import { CliPool } from './cliPool';
 import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneLine, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexCalls, codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
-import { applyWorktree, createWorktree, gitStamp, keepWorktree, lineEnds, noFilters, removeWorktree, safeGit } from './worktree';
+import { applyWorktree, copyPath, createWorktree, gitStamp, keepWorktree, lineEnds, noFilters, removeLeftCopy, removeWorktree, safeGit } from './worktree';
 import { deleteNulFile, isNulFile } from './nulFiles';
 import * as P from './prompts';
 import { advisorPairing } from './advisorPairing';
@@ -116,6 +116,9 @@ import { aroundApply, copyChanges, copyFileChange, forgetStart, liveChange, plan
 import type { Worktree } from './worktree';
 import type { GraphifyService } from './graphify';
 import { CODEGRAPH_TOOLS, type CodeGraphService, type CodeGraphStatus, type CodeGraphTool } from './codegraph';
+
+/** Whether its isolated copy may have been left half made: the record knows none, and no agent has worked there. */
+const copyUnfinished = (run: WorkflowRun) => run.config.isolation === 'worktree' && !run.worktree && !Object.keys(run.agents).length;
 
 const unended = (run: WorkflowRun) => (run.processes ?? []).filter(stillRuns).map((p) => p.pid);
 
@@ -826,6 +829,7 @@ export class Orchestrator {
     run.timing = { ...(run.timing ?? { waitingMs: 0 }), idleMs: (run.timing?.idleMs ?? 0) + idle };
     run.lastProgressAt = now();
     run.stoppedAt = undefined;
+    run.stopAsked = undefined;
     if (stopped) this.reopenApprovals(run);
     // What a sub-agent waited for counts until then only: the agent that started it goes on now.
     if (!held && !Object.values(run.resets ?? {}).some((r) => r.at > now())) run.resets = undefined;
@@ -849,6 +853,7 @@ export class Orchestrator {
       true,
     );
     run.interruptedFrom = undefined;
+    run.fromCopy = undefined;
     this.touch(run);
     const execution = this.execute(run, from, held).finally(() => this.executions.delete(id));
     this.executions.set(id, execution);
@@ -859,6 +864,7 @@ export class Orchestrator {
    * At startup: workflows that were running (or waiting for an answer) when Aivenue closed go on by themselves; paused
    * ones wait for the user. Only recent interruptions (a day), the newest message of each conversation, at most three
    * resumes each, so a crash does not loop. One the user let wait for a quota reset goes on however long ago that was.
+   * One opened from the older copy of its record waits for the user: what it did after that is not known.
    */
   autoResume(): string[] {
     const latest = new Map<string, WorkflowRun>();
@@ -868,7 +874,7 @@ export class Orchestrator {
     }
     const resumed: string[] = [];
     for (const r of latest.values()) {
-      if (r.status !== 'interrupted' || !r.interruptedFrom || r.interruptedFrom === 'paused') continue;
+      if (r.status !== 'interrupted' || !r.interruptedFrom || r.interruptedFrom === 'paused' || r.fromCopy) continue;
       if (!r.resets && (now() - (r.interruptedAt ?? 0) > 24 * 3600000 || (r.resumes ?? 0) >= 3)) continue;
       try {
         this.resumeInterrupted(r.id);
@@ -2071,6 +2077,12 @@ export class Orchestrator {
   cancel(id: string): void {
     const run = this.runs.get(id);
     if (!run) throw new Error(L('找不到工作流', 'Workflow not found'));
+    // Its agents take a while to end: closed before they have, it must not go on by itself. (Not what stops here because
+    // Aivenue closes, or at a limit, which says so at the next start again.)
+    if (this.aborts.has(id) && !this.closing && !this.incompleteWhy.has(id)) {
+      run.stopAsked = true;
+      this.saveNow(run);
+    }
     this.aborts.get(id)?.abort();
     for (const a of Object.values(run.agents)) if (a.status === 'running') this.agentAborts.get(a.id)?.abort();
     // A paused workflow's agents are waiting to resume: let them go so they see the cancel.
@@ -2113,37 +2125,66 @@ export class Orchestrator {
     return !!run || this.d.store.readable(id);
   }
 
-  async delete(id: string): Promise<void> {
-    const run = this.runs.get(id);
-    if (!run && !this.d.store.damaged.has(id)) return;
-    if (!run && this.reread(id)) throw new Error(L('這段對話的紀錄現在讀得出來了，剛才可能有別的程式正在使用，所以沒有刪除。對話清單已經更新', "This chat's record can be read now (another program may have been using it), so it was not deleted. The list of chats is up to date again"));
-    if (run && (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human')) throw new Error(L('請先停止這個工作流', 'Stop this workflow first'));
-    this.assertCopyFree(id);
-    this.runs.delete(id);
-    // An isolated copy never applied, kept or discarded goes with it: nothing else would lead to it any more. (The run
-    // is out of the list by now: nobody can go on with it, or apply the copy, while it is being removed.)
+  /**
+   * Deletes a conversation: all these messages of it, or none. First what can refuse is checked, then what can fail is
+   * removed (the isolated copies), and only then the records. When something fails, every message is still there.
+   */
+  async delete(ids: string | string[]): Promise<void> {
+    const all = [ids].flat().filter((id) => this.runs.has(id) || this.d.store.damaged.has(id));
+    if (!all.length) return;
+    // (Each is looked at, so that the list is right for all of them.)
+    if (all.filter((id) => !this.runs.has(id) && this.reread(id)).length) throw new Error(L('這段對話的紀錄現在讀得出來了，剛才可能有別的程式正在使用，所以沒有刪除。對話清單已經更新', "This chat's record can be read now (another program may have been using it), so it was not deleted. The list of chats is up to date again"));
+    const runs = all.flatMap((id) => this.runs.get(id) ?? []);
+    if (runs.some((r) => LIVE.has(r.status))) throw new Error(L('請先停止這個工作流', 'Stop this workflow first'));
+    for (const id of all) this.assertCopyFree(id);
+    // Out of the list from here on: nobody can go on with them, or apply a copy that is being removed. Their background
+    // processes stay registered: a CLI that served them leaves those alone when it is closed.
+    for (const r of runs) this.runs.delete(r.id);
+    const processes = runs.flatMap(unended);
+    this.keptRunning.push(...processes);
+    try {
+      // Stopped just now, they still finish up (what they changed is being kept), and save themselves.
+      await Promise.allSettled(runs.map((r) => this.executions.get(r.id)));
+      for (const id of all) await this.removeCopy(id, runs.find((r) => r.id === id));
+      await this.d.store.delete(all).catch((e: NodeJS.ErrnoException) => {
+        const dir = e.path ?? this.d.store.dirOf(all[0]);
+        throw new Error(L(`紀錄刪不掉，可能有檔案正被其他程式開著。紀錄都還在；關閉那個程式，再刪除一次對話：${dir}`, `The records could not be deleted: another program may have a file of them open. They are all still there; close that program, then delete the chat again: ${dir}`));
+      });
+    } catch (e) {
+      this.keptRunning = this.keptRunning.filter((pid) => !processes.includes(pid));
+      for (const r of runs) {
+        this.runs.set(r.id, r);
+        this.touch(r, r.updatedAt);
+      }
+      this.d.push({ topic: 'workflows', data: this.summaries() });
+      throw e;
+    }
+    // Every window: the list, and a page open on one of them (it shows it was deleted).
+    for (const id of all) this.d.push({ topic: 'deleted', data: { id } });
+    this.d.push({ topic: 'workflows', data: this.summaries() });
+  }
+
+  /** An isolated copy never applied, kept or discarded goes with its conversation: nothing else would lead to it any more. */
+  private async removeCopy(id: string, run: WorkflowRun | undefined) {
     const wt = run?.worktree;
-    if (run && wt?.state === 'active') {
-      try {
-        // Stopped just now: its last steps still save it.
-        await this.executions.get(id);
+    if (wt && wt.state !== 'active') return;
+    const dir = wt?.path ?? copyPath(this.d.dataDir, id);
+    try {
+      if (run && wt) {
         await this.closeClis(run);
         await removeWorktree(wt);
-      } catch (e) {
-        this.runs.set(id, run);
-        this.d.push({ topic: 'workflows', data: this.summaries() });
-        const why = (e as NodeJS.ErrnoException).code ?? (e as Error).message;
-        throw new Error(L(`它的隔離副本刪不掉（${why}），可能有程式還在使用。關閉那個程式，或自己刪除這個資料夾，再刪除一次對話：${wt.path}`, `Its isolated copy could not be removed (${why}); a program may still be using it. Close that program, or delete this folder yourself, then delete the chat again: ${wt.path}`));
-      }
+      } else if (!run) await removeLeftCopy(this.d.dataDir, id);
+      else if (copyUnfinished(run)) await removeLeftCopy(this.d.dataDir, id, run.config.cwd);
+    } catch (e) {
+      const why = (e as NodeJS.ErrnoException).code ?? (e as Error).message;
+      throw new Error(L(`它的隔離副本刪不掉（${why}），可能有程式還在使用。關閉那個程式，或自己刪除這個資料夾，再刪除一次對話：${dir}`, `Its isolated copy could not be removed (${why}); a program may still be using it. Close that program, or delete this folder yourself, then delete the chat again: ${dir}`));
     }
-    if (run) this.keptRunning.push(...unended(run));
-    // Stopped just now, it still finishes up (what it changed is being kept): its records go after that.
-    const ending = this.executions.get(id);
-    if (ending) await ending.catch(() => undefined);
-    this.d.store.delete(id);
-    // Every window: the list, and a page open on this workflow (it shows it was deleted).
-    this.d.push({ topic: 'deleted', data: { id } });
-    this.d.push({ topic: 'workflows', data: this.summaries() });
+    if (!run || !wt) return;
+    // (Seen only when the deletion fails after this.)
+    const note = L('已捨棄隔離副本', 'Isolated copy discarded');
+    run.worktree = { ...wt, state: 'discarded', note };
+    run.config.cwd = wt.origCwd;
+    this.log(run, note, 'info', true);
   }
 
   /**
@@ -3498,20 +3539,27 @@ export class Orchestrator {
     const w = { cwd: wt.cwd, path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, filters: wt.filters };
     this.assertCopyFree(id);
     this.copyBusy.add(id);
-    let note: string;
+    // On record at once, also while Aivenue is closing: a kept result asked about again could be discarded, and with it
+    // the only branch that holds it.
+    const done = (state: 'applied' | 'kept' | 'discarded') => (note: string) => {
+      run.worktree = { ...wt, state, note };
+      // Follow-ups and "open folder" now point back at the user's project.
+      run.config.cwd = wt.origCwd;
+      if (state === 'applied') for (const o of run.outputs ?? []) o.abs = path.join(wt.origCwd, o.path);
+      this.log(run, note, 'info', true);
+      this.saveNow(run, true);
+    };
     try {
       await this.closeClis(run);
-      note = action === 'apply' ? await this.applyCopy(run, w) : action === 'keep' ? await keepWorktree(w) : (await removeWorktree(w), L('已捨棄隔離副本', 'Isolated copy discarded'));
+      if (action === 'apply') return await this.applyCopy(run, w, done('applied'));
+      if (action === 'keep') return await keepWorktree(w, done('kept'));
+      await removeWorktree(w);
+      const note = L('已捨棄隔離副本', 'Isolated copy discarded');
+      done('discarded')(note);
+      return note;
     } finally {
       this.copyBusy.delete(id);
     }
-    run.worktree = { ...wt, state: action === 'apply' ? 'applied' : action === 'keep' ? 'kept' : 'discarded', note };
-    // Follow-ups and "open folder" now point back at the user's project.
-    run.config.cwd = wt.origCwd;
-    if (action === 'apply') for (const o of run.outputs ?? []) o.abs = path.join(wt.origCwd, o.path);
-    this.log(run, note, 'info', true);
-    this.touch(run);
-    return note;
   }
 
   /** One file's changed lines since this message's workflow started; while it runs (or was cut off), up to now. */
@@ -3521,7 +3569,7 @@ export class Orchestrator {
     if (!run.changes || run.changes.why) return { none: true, note: run.changes?.why ?? L('這則訊息的工作流沒有留下開始時的內容，所以沒有比較。', "This message's workflow kept no content from its start, so there is no comparison.") };
     const cwd = run.config.cwd;
     // (One that was cut off is looked at as it is now until its end is recorded, see endCutOff.)
-    const cut = run.status === 'interrupted' && !run.outputs?.some((o) => o.restore);
+    const cut = this.isCutOff(run) && !run.outputs?.some((o) => o.restore);
     const base = this.baselines.get(id) ?? (cut ? this.startFiles(run, true) : undefined);
     const abs = path.resolve(cwd, file);
     if (!base) return (await savedChange(this.changesDir(run), cwd, file)) ?? { none: true, note: L('這個檔案在這則訊息裡沒有改動。', 'This message did not change this file.') };
@@ -3547,6 +3595,9 @@ export class Orchestrator {
     return run;
   }
 
+  /** Aivenue closed before its end was recorded: it was at work, or being stopped. */
+  private isCutOff = (run: WorkflowRun) => run.status === 'interrupted' || (run.status === 'cancelled' && !!run.stopAsked && !this.executions.has(run.id));
+
   /**
    * A workflow Aivenue's closing cut off lists only what earlier turns changed, and has no recorded end: its files as
    * they are now stand for it (whoever changed them last is not known). Without `only`: every such workflow that does
@@ -3555,13 +3606,13 @@ export class Orchestrator {
   private async endCutOff(only?: WorkflowRun): Promise<void> {
     for (const run of only ? [only] : [...this.runs.values()]) {
       const dir = this.changesDir(run);
-      if (run.status !== 'interrupted' || !run.changes || run.changes.why || run.outputs?.some((o) => o.restore) || !fs.existsSync(run.config.cwd)) continue;
+      if (!this.isCutOff(run) || !run.changes || run.changes.why || run.outputs?.some((o) => o.restore) || !fs.existsSync(run.config.cwd)) continue;
       const base = this.startFiles(run, true);
       const files = snapshot(run.config.cwd);
       const outputs = diffSnapshots(run.config.cwd, base, files);
       const why = await recordEnd(dir, run.config.cwd, base, files, outputs, { goesOn: true }).catch((e) => (e as Error).message);
       // (It may have been resumed, or deleted, meanwhile.)
-      if (run.status !== 'interrupted' || this.runs.get(run.id) !== run) continue;
+      if (!this.isCutOff(run) || this.runs.get(run.id) !== run) continue;
       run.outputs = outputs;
       if (why) run.changes = { why };
       this.touch(run, run.updatedAt);
@@ -3572,7 +3623,7 @@ export class Orchestrator {
   async restorePlan(id: string, row?: RestoreRow): Promise<RestorePlan> {
     const run = this.restorable(id);
     const dir = this.changesDir(run);
-    const cut = run.status === 'interrupted';
+    const cut = this.isCutOff(run);
     await this.endCutOff(run);
     const plan = await planRestore(dir, run.config.cwd, row);
     // A workflow of another conversation that changed files in this folder in the same span: they cannot be told apart.
@@ -3651,7 +3702,7 @@ export class Orchestrator {
    * Brings the copy's changes into the project, keeping the files it changes there as they were before and as they are
    * after: from then on these are what the message changed, and 還原 takes them out of the project again.
    */
-  private async applyCopy(run: WorkflowRun, wt: Worktree): Promise<string> {
+  private async applyCopy(run: WorkflowRun, wt: Worktree, done: (note: string) => void): Promise<string> {
     const dir = this.changesDir(run);
     const cwd = run.worktree!.origCwd;
     let after: ((rows: OutputFile[]) => Promise<void>) | undefined;
@@ -3663,10 +3714,16 @@ export class Orchestrator {
     } catch {
       // Not kept: it is applied all the same, only without 還原.
     }
-    const note = await applyWorktree(wt);
-    for (const o of run.outputs ?? []) delete o.restore;
-    if (after) await after(run.outputs ?? []).then(() => (run.changes = {}), () => undefined);
-    return note;
+    return applyWorktree(wt, async (note) => {
+      for (const o of run.outputs ?? []) delete o.restore;
+      // (Until the files are kept as they are now, there is nothing 還原 could go by.)
+      if (after) run.changes = { why: L('套用時沒有留下可以還原的內容', 'Nothing that could be brought back was kept when it was applied') };
+      done(note);
+      if (!after || !(await after(run.outputs ?? []).then(() => true, () => false))) return;
+      run.changes = {};
+      this.touch(run);
+      this.saveNow(run, true);
+    });
   }
 
   /** `held`: resumed while it waited for a quota reset, so where it goes on (`from`) is found after that. */
@@ -3677,6 +3734,8 @@ export class Orchestrator {
     this.gitStamps.set(run.id, gitStamp(run.config.cwd));
     if (run.config.isolation === 'worktree' && !run.worktree) {
       try {
+        // Closed while it was being made: anew, what is there of it goes first.
+        if ((from ?? held) && copyUnfinished(run)) await removeLeftCopy(this.d.dataDir, run.id, run.config.cwd);
         const wt = await createWorktree(run.config.cwd, this.d.dataDir, run.id);
         run.worktree = { path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, filters: wt.filters, origCwd: run.config.cwd, cwd: wt.cwd, state: 'active' };
         run.config.cwd = wt.cwd;
@@ -3773,6 +3832,7 @@ export class Orchestrator {
       for (const w of [...this.waits.values()]) if (w.run === run) this.stopWaiting(w.info);
       run.resets = undefined;
       run.pending = undefined;
+      run.stopAsked = undefined;
       run.endedAt = now();
       this.aborts.delete(run.id);
       this.touch(run);
@@ -7060,9 +7120,9 @@ export class Orchestrator {
   }
 
   /** False when it could not be saved: the conversation says so, and it is tried again (RunStore.saveNow). */
-  private saveNow(run: WorkflowRun): boolean {
+  private saveNow(run: WorkflowRun, closing = false): boolean {
     try {
-      this.d.store.saveNow(run);
+      this.d.store.saveNow(run, closing);
       return true;
     } catch {
       return false;

@@ -75,9 +75,9 @@ function standInHub(data) {
       data.runs.find((r) => r.id === id).config.title = title;
       window.push('workflows', lists());
     },
-    'workflows.delete': ({ id }) => {
-      data.runs = data.runs.filter((r) => r.id !== id);
-      window.push('deleted', { id });
+    'workflows.delete': ({ ids }) => {
+      data.runs = data.runs.filter((r) => !ids.includes(r.id));
+      for (const id of ids) window.push('deleted', { id });
       window.push('workflows', lists());
     },
     'attachments.upload': ({ name }) => ({ name, path: `/up/${name}`, size: 1 }),

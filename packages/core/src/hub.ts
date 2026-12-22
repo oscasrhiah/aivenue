@@ -566,7 +566,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     'workflows.decide': (p: { id: string; decisionId: string; optionId: string; text?: string }) => orchestrator.decide(p.id, p.decisionId, p.optionId, p.text),
     'workflows.approve': (p: { id: string; approvalId: string; decision: 'allow' | 'always' | 'deny'; message?: string }) => orchestrator.approve(p.id, p.approvalId, p.decision, p.message),
     'workflows.worktree': (p: { id: string; action: 'apply' | 'discard' | 'keep' }) => orchestrator.worktreeAction(p.id, p.action),
-    'workflows.delete': (p: { id: string }) => orchestrator.delete(p.id),
+    'workflows.delete': (p: { id?: string; ids?: string[] }) => orchestrator.delete(p.ids ?? p.id!),
     'workflows.rename': (p: { id: string; title: string }) => orchestrator.rename(p.id, p.title),
     'agents.events': (p: { workflowId: string; agentId: string }) => orchestrator.events(p.workflowId, p.agentId),
     'agents.stop': (p: { workflowId: string; agentId: string }) => (orchestrator.stopAgent(p.workflowId, p.agentId), true),

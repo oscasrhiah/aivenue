@@ -53,7 +53,7 @@ export const NOT_REPLAYED = new Set([
 /**
  * Calls that change a workflow: the operation and its answer are written into that workflow's run.json with the change
  * (store.ts), so a resend after a hub stop gets the answer instead of running again. (workflows.delete removes the
- * run: a resend finds no workflow and changes nothing.)
+ * runs: a resend finds no workflow and changes nothing.)
  */
 export const RECORDED_WITH_RUN = new Set([
   'workflows.start',
