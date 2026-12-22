@@ -3470,6 +3470,44 @@ test('子 agent 在等重置時：等它的 agent 也停下，不會每幾分鐘
   assert.equal(s.r.resets, undefined);
 });
 
+test('子 agent 在等你回答，或還沒開始就在等你決定它的額度時：等它的 agent 也停下，再上一層的也是，不會每幾分鐘問一次；你決定之後，都從原本的對話接著做', async () => {
+  for (const why of ['asks', 'at its cap', 'a level deeper']) {
+    const { orch, cwd } = setup({ resumable: true, windows: quota(85).windows, caps: why === 'at its cap' ? { fake: { '300:': 80 } } : {} });
+    const last = why === 'a level deeper' ? 2 : 1;
+    const turns = [];
+    const children = {};
+    let asked = 0;
+    const agent = async (o, secret, a) => {
+      const me = r.agents[o.sessions.get(secret).agentId];
+      const session = `s${me.depth}`;
+      if (me.depth === last) {
+        if (a.resumeSessionId || why === 'at its cap') return ended('the child is done');
+        await o.callTool(secret, 'ask_user', { question: 'Which port?', options: ['8080'] });
+        return { ...(await stoppedTurn(a, session)), answered: true };
+      }
+      turns.push(`${me.depth} ${a.resumeSessionId}`);
+      children[me.id] ??= await spawnChild(o, secret);
+      // Does what the answer says: calls again, or ends its turn. (Not for ever, should it never be told to.)
+      for (let said; asked < 20 && (!said || ['running', 'queued', 'paused'].includes(said.status)); asked++) {
+        said = toolJson(await o.callTool(secret, 'wait_subagent', { subagent_id: children[me.id], timeout_sec: 1 }));
+        if (said.status === 'waiting') return { ...(await stoppedTurn(a, session)), answered: true };
+      }
+      if (!me.parentId) await o.callTool(secret, 'submit_work', { summary: 'done' });
+      return ended('report', { sessionId: session });
+    };
+    fakeAgents(orch, { executor: [agent], subagent: [agent] });
+    const { id } = orch.start(config(cwd, { ...noPlan, implement: { enabled: true, author: { provider: 'fake2' }, reviewer: null, maxRounds: 1, humanGate: false }, subagents: { enabled: true, allowed: ['fake'], maxDepth: 2, maxConcurrent: 3 } }));
+    const r = orch.runs.get(id);
+    await until(() => r.pending && turns.length === last && Object.values(r.agents).every((x) => x.depth === last || x.status === 'paused'));
+    const before = asked;
+    await new Promise((res) => setTimeout(res, 1300));
+    assert.deepEqual([asked, turns.length], [before, last], why);
+    orch.decide(id, r.pending.id, ...(why === 'at its cap' ? ['raise', '95'] : ['answer:0']));
+    assert.equal((await settle(orch, id)).status, 'completed', why);
+    assert.deepEqual(turns.sort(), ['0 s0', '0 undefined', '1 s1', '1 undefined'].slice(0, 2 * last), `${why}: each went on once, in its own conversation`);
+  }
+});
+
 test('只有子 agent 在等重置時，其他 agent 照常工作：它們的提問先給你看，回答後才換回等待；它們自己的帳號也照樣受上限管；同一個帳號再有 agent 碰到上限，一起等，不再問', async () => {
   let free;
   let more;

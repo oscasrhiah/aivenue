@@ -1453,9 +1453,12 @@ export class Orchestrator {
   private questions = new Map<string, { question: string; options: string[] }>();
   /** One question at a time per workflow (sub-agents may ask while another waits). */
   private askLocks = new Map<string, Promise<unknown>>();
+  /** Agents that go on only once the user has answered: a question of their own or about their account, or one of the sub-agent they wait for. */
+  private asking = new Set<string>();
 
   /** Runs `fn` once no other question of this workflow is waiting for the user; not for an agent stopped by then. */
   private async oneAsk<T>(run: WorkflowRun, info: AgentRunInfo, fn: () => Promise<T>): Promise<T | undefined> {
+    this.asking.add(info.id);
     const before = this.askLocks.get(run.id) ?? Promise.resolve();
     let done!: () => void;
     const mine = new Promise<void>((r) => (done = r));
@@ -1464,6 +1467,7 @@ export class Orchestrator {
     try {
       return this.stoppedByUser.has(info.id) ? undefined : await fn();
     } finally {
+      this.asking.delete(info.id);
       done();
     }
   }
@@ -1803,12 +1807,17 @@ export class Orchestrator {
   }
 
   /**
-   * An agent whose turn waitSubagent ended, because its sub-agent's account has no quota until later: it goes on once that
-   * sub-agent does (or is stopped), and earlier for a message.
+   * An agent whose turn waitSubagent ended, because its sub-agent waits for the user, or its account has no quota until
+   * later: it goes on once that sub-agent does (or is stopped), and earlier for a message.
    */
   private async untilChildGoesOn(run: WorkflowRun, info: AgentRunInfo) {
     const child = run.agents[this.heldForChild.get(info.id) ?? ''];
     this.heldForChild.delete(info.id);
+    if (child && this.asking.has(child.id)) {
+      this.asking.add(info.id);
+      while (this.asking.has(child.id) && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.hasNews(info) && !this.agentNotes.has(info.id)) await sleep(500);
+      this.asking.delete(info.id);
+    }
     if (!child?.resetsAt) return;
     const account = child.provider;
     const saved = () => run.resets?.[account];
@@ -5767,21 +5776,21 @@ export class Orchestrator {
     // (Paused: it asked the user something, or the user decides about its quota. It goes on after that.)
     const ended = () => !['running', 'queued', 'paused'].includes(child.status);
     if (!ended() || child.resetsAt) await this.waitOrMail(run, info, timeout, call, { done: this.agentDone.get(id) });
-    // It waits for a quota reset: this agent's turn ends too, instead of asking again every few minutes until then.
-    const noQuota = child.resetsAt && `It waits for a quota reset at ${new Date(child.resetsAt).toISOString()}.`;
-    if (noQuota && !this.hasNews(info) && !call.gone.aborted && this.resumes(info.provider)) {
+    // It waits for a quota reset, or for the user, who may be away all night: this agent's turn ends too, instead of asking again every few minutes until then.
+    const held = child.resetsAt ? `It waits for a quota reset at ${new Date(child.resetsAt).toISOString()}.` : this.asking.has(id) ? 'It waits for the user.' : undefined;
+    if (held && !this.hasNews(info) && !call.gone.aborted && this.resumes(info.provider)) {
       this.heldForChild.set(info.id, id);
       this.pausedAgents.add(info.id);
       const turn = this.agentAborts.get(info.id);
       setTimeout(() => turn?.abort(), 400);
-      return JSON.stringify({ subagent_id: id, status: 'waiting', hint: `${noQuota} Stop here and end your turn now: Aivenue continues you when it goes on.` });
+      return JSON.stringify({ subagent_id: id, status: 'waiting', hint: `${held} Stop here and end your turn now: Aivenue continues you when it goes on.` });
     }
-    const finished = ended() && !noQuota;
+    const finished = ended() && !held;
     return JSON.stringify({
       subagent_id: id,
       provider: child.provider,
       status: child.status,
-      ...(finished ? { ...this.subagentResult(run, child, Number(args.page) || 1), error: child.error } : { activity: child.activity, hint: noQuota ? `${noQuota} Call wait_subagent again later.` : child.status === 'paused' ? 'It waits for the user; call wait_subagent again.' : 'Still running; call wait_subagent again.' }),
+      ...(finished ? { ...this.subagentResult(run, child, Number(args.page) || 1), error: child.error } : { activity: child.activity, hint: held ? `${held} Call wait_subagent again later.` : 'Still running; call wait_subagent again.' }),
       ...(child.status === 'failed' ? { failure: child.failure?.kind, next: 'Decide: retry it (spawn_subagent again), adjust the task, or replace it with another provider (list_providers).' } : {}),
       files_changed: child.stats.filesChanged,
       // Every edit of these failed: they may or may not have changed.
