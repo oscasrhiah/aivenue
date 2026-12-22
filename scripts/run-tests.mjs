@@ -5,6 +5,7 @@
 // AIVENUE_TEST_JOBS: how many processes at once (default: the number of cores).
 // AIVENUE_TEST_SHARDS: split every file into this many processes (default: from each file's cost and the core count).
 // AIVENUE_TEST_VERBOSE: also print every process's own output.
+// The tests write to a temporary folder of this run's own, removed at the end, also when tests fail or on Ctrl+C.
 // Prints a line per file and the totals in node --test's own form (ℹ tests / pass / fail / skipped / todo); exits 1
 // on any failure and prints the output of each process that failed.
 import { spawn } from 'node:child_process';
@@ -50,7 +51,28 @@ const only = nodeFlags.includes('--test-only');
 const SHARDS = new Map(files.map((f) => [f, only ? 1 : Math.max(1, Math.min(guess(f), forced ?? Math.ceil((cost(f) / total) * jobs * 1.25)))]));
 const weight = (file) => cost(file) / SHARDS.get(file);
 
-const reports = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-tests-'));
+// Everything the tests leave in the temporary folder goes with the run. In the system's folder by its long name (GitHub's
+// Windows gives a short one, RUNNER~1, which is not how git and others answer), and short itself: Windows limits paths.
+const tmp = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'avt-'));
+const reports = path.join(tmp, 'reports');
+fs.mkdirSync(reports);
+// Removed however the run ends: passed, failed, stopped, or an error in this script. On Windows a program that still runs
+// keeps the folder it works in: tried again for a moment (one just ended lets go a little later), then said in one line.
+process.on('exit', () => {
+  const left = () => (fs.existsSync(tmp) ? fs.readdirSync(tmp) : []);
+  for (let i = 0; i < 10 && fs.existsSync(tmp); i++) {
+    if (i) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+    for (const name of left()) {
+      try {
+        fs.rmSync(path.join(tmp, name), { recursive: true, force: true });
+      } catch {
+        // still in use: the others go now, this one is tried again
+      }
+    }
+    if (!left().length) fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  if (fs.existsSync(tmp)) console.log(`not removed, still in use: ${left().length} of the tests' folders in ${tmp}`);
+});
 let jobId = 0;
 const plan = [];
 for (const file of files) {
@@ -68,13 +90,33 @@ const KEYS = { tests: 'tests', pass: 'passed', fail: 'failed', cancelled: 'cance
 // outside (AIVENUE_TEST_SHARD=1/2 with --test-only, say) would make that process skip tests and still pass. So does
 // NODE_TEST_CONTEXT, which node sets when the runner itself is started from a test and which changes how a child reports.
 const INHERITED = new Set(['AIVENUE_TEST_SHARD', 'AIVENUE_TEST_PHASE', 'AIVENUE_TEST_REPORT', 'NODE_TEST_CONTEXT']);
-const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !INHERITED.has(k)));
+// (Windows takes Temp and TEMP for the same variable: none of the old ones may stay beside the new.)
+const baseEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !INHERITED.has(k) && !/^(temp|tmp|tmpdir)$/i.test(k))), TEMP: tmp, TMP: tmp, TMPDIR: tmp };
 const topLevelReporter = pathToFileURL(path.join(root, 'scripts', 'lib', 'test-top-level.mjs')).href;
 // Names in `ran` that the wrapper did not register (counting repeats): tests made straight from node:test.
 function unregistered(ran, names) {
   const left = new Map();
   for (const n of names) left.set(n, (left.get(n) ?? 0) + 1);
   return ran.filter((n) => (left.get(n) ?? 0) > 0 ? (left.set(n, left.get(n) - 1), false) : true);
+}
+/** The test processes running now. */
+const running = new Set();
+let stopping = false;
+// Ctrl+C, a closed terminal, a cancelled CI job: end the tests first (each with what it started), then leave, which
+// removes their folder. Asked twice, it leaves at once.
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  process.on(signal, async () => {
+    const code = 128 + os.constants.signals[signal];
+    if (stopping) process.exit(code);
+    stopping = true;
+    await Promise.all([...running].map((child) => new Promise((resolve) => {
+      child.once('close', resolve);
+      setTimeout(resolve, 5000);
+      if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      else child.kill('SIGTERM');
+    })));
+    process.exit(code);
+  });
 }
 function run(job) {
   return new Promise((resolve) => {
@@ -85,10 +127,14 @@ function run(job) {
     const env = { ...baseEnv, ...job.env, AIVENUE_TEST_REPORT: reportFile };
     const reporters = ['--test-reporter=spec', '--test-reporter-destination=stdout', `--test-reporter=${topLevelReporter}`, `--test-reporter-destination=${topFile}`];
     const child = spawn(process.execPath, ['--test', ...reporters, ...nodeFlags, job.file], { cwd: root, env });
+    running.add(child);
     let out = '';
     child.stdout.setEncoding('utf8').on('data', (d) => (out += d));
     child.stderr.setEncoding('utf8').on('data', (d) => (out += d));
     child.on('close', (code) => {
+      running.delete(child);
+      // Stopped: nothing is counted and nothing more is started (the signal's handler ends the run).
+      if (stopping) return;
       let report = null;
       try {
         report = JSON.parse(fs.readFileSync(reportFile, 'utf8'));
@@ -147,7 +193,6 @@ const t1 = Date.now();
 const exclusive = only ? [] : files.filter((f) => parallel.some((r) => r.file === f && (r.report?.exclusives > 0 || !r.report))).map((file) => ({ file, env: { AIVENUE_TEST_PHASE: 'exclusive' } }));
 const ran = [...parallel, ...(await pool(exclusive, 1))];
 const t2 = Date.now();
-fs.rmSync(reports, { recursive: true, force: true });
 const results = ran.filter((r) => {
   if (!empty(r)) return true;
   const same = ran.filter((o) => o.file === r.file);
