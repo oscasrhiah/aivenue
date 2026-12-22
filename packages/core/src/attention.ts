@@ -2,8 +2,9 @@ import { L } from './i18n';
 import type { AppSettings, Notice, WorkflowRun } from './types';
 
 /*
- * What Aivenue says outside its page: a system notification of the app, a message in VS Code, a mark in the chat list.
- * One rule for both shells and the page; they only decide how to show it, and whether the user sees it anyway.
+ * What Aivenue says outside its page: a system notification of the app, a message in VS Code, a mark in the chat list,
+ * the question before the app closes. One rule for both shells and the page; they only decide how to show it, and
+ * whether the user sees it anyway.
  */
 
 type Kind = Notice['kind'];
@@ -60,3 +61,19 @@ export function noticer(runs: Map<string, WorkflowRun>): (run: WorkflowRun) => N
 
 /** Whether the setting (Settings → 一般 → 通知) lets a notice leave the page. Silent agents count as something for the user to look at. */
 export const mayNotify = (setting: AppSettings['notify'], kind: Kind): boolean => setting !== 'off' && !(setting === 'waiting' && ['completed', 'incomplete', 'failed'].includes(kind));
+
+/** Working while nobody has to do anything: running, or waiting for a quota reset by itself. Not one that waits for the user's approval. */
+const atWork = (run: WorkflowRun) => !!run.pending?.auto || (run.status === 'running' && !run.approvals?.some((a) => !a.abandoned));
+
+/** What the app asks before its window closes: how many workflows are at work, and what becomes of them. Undefined: none is. */
+export function closeQuestion(runs: Iterable<WorkflowRun>, autoResume: boolean): { message: string; detail: string; buttons: [close: string, cancel: string] } | undefined {
+  const n = [...runs].filter(atWork).length;
+  if (!n) return undefined;
+  return {
+    message: L(`還有 ${n} 個工作流在執行`, n === 1 ? '1 workflow is still running' : `${n} workflows are still running`),
+    detail: autoResume
+      ? L('關閉後會停下來。一天內再開啟 Aivenue 時會自己接續；沒有接續的，在對話裡按「接續」。', 'Closing stops the work. Opened again within a day, Aivenue resumes it by itself; if it does not, press Resume in the chat.')
+      : L('關閉後會停下來。下次開啟 Aivenue 時，在對話裡按「接續」才會繼續。', 'Closing stops the work. To go on after opening Aivenue again, press Resume in the chat.'),
+    buttons: [L('關閉', 'Close'), L('取消', 'Cancel')],
+  };
+}

@@ -148,3 +148,42 @@ test('桌面版：系統不能顯示通知時照樣閃爍；視窗關閉後才�
   d.app.emit('second-instance');
   assert.equal(d.notes.length, 0);
 });
+
+test('桌面版：有工作流在執行時，關閉視窗先問一次；取消就留著，按關閉才停；沒有在執行的不問；關機、登出、被要求結束，或問不出來時都不擋', async () => {
+  const question = { message: '還有 2 個工作流在執行', detail: '…', buttons: ['關閉', '取消'] };
+  let d = await start();
+  d.win.close();
+  await tick();
+  assert.deepEqual([d.asked.length, d.did.slice(-2)], [0, ['hub closed', 'quit']]);
+
+  d = await start();
+  d.question = question;
+  d.win.close();
+  // Pressed again while it is open.
+  d.win.close();
+  assert.equal(d.asked.length, 1);
+  const { message, buttons, cancelId, defaultId } = d.asked[0].q;
+  assert.deepEqual([message, buttons, buttons[cancelId], buttons[defaultId]], [question.message, question.buttons, '取消', '取消']);
+  d.asked[0].press(cancelId);
+  await tick();
+  assert.deepEqual([d.win.gone, d.did.includes('hub closed')], [undefined, false]);
+  d.win.close();
+  d.asked[1].press(0);
+  await tick();
+  assert.deepEqual([d.win.gone, d.asked.length, d.did.slice(-2)], [true, 2, ['hub closed', 'quit']]);
+
+  // The system logs out or shuts down, a signal or the app itself quits: never held up. Nor by a question that cannot be shown.
+  for (const [who, what] of [['win', 'session-end'], ['app', 'before-quit']]) {
+    d = await start();
+    d.question = question;
+    d[who].emit(what);
+    d.win.close();
+    assert.deepEqual([d.win.gone, d.asked.length], [true, 0], what);
+  }
+  d = await start();
+  d.question = question;
+  d.win.close();
+  d.asked[0].fail(new Error('no dialog'));
+  await tick();
+  assert.equal(d.win.gone, true);
+});

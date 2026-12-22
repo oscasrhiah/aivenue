@@ -44,6 +44,7 @@ const bundled = await build({
       export { doingNow } from './packages/ui/src/timeline';
       export { quietText } from './packages/ui/src/timeline';
       export * as Attention from './packages/core/src/attention';
+      export { setLocale } from './packages/core/src/i18n';
       export { matchesFilter, relativeDay } from './packages/ui/src/util';
       export { feed, preview as feedPreview, liveLine, turnSummary, reworkLine, plainPreview, stepState, isSubmissionText, groupLabel, groupCount, groupNames, checkRow, fullPath, errorPreview, isInternal, deliverableRows, batchesOf, batchCounts, runOverview, byFolder, shortTitle, deliverables, verificationStates, resultText, activityCounts, activityLabel, chatLines, issueCounts, verdictWords, reviseReason, talkOf, talkHead, talkState, workItems } from './packages/ui/src/timeline';
       export { actionsLink, ciDiagnosisBlock, diagnoseCi, failureSnippet, failureFocus, wantsCiDiagnosis } from './packages/core/src/ciDiagnose';
@@ -4327,6 +4328,27 @@ test('視窗外要說的事：問題、核准、決定開始等你，工作流�
   const kinds = ['question', 'approval', 'decision', 'stalled', 'completed', 'incomplete', 'failed'];
   assert.deepEqual([undefined, 'all', 'waiting', 'off'].map((s) => kinds.filter((k) => mayNotify(s, k)).length), [7, 7, 4, 0]);
   assert.ok(mayNotify('waiting', 'stalled'));
+});
+
+test('關閉前的提問：寫出幾個工作流在執行（自己等額度重置的也算），以及之後怎麼接續，照設定的語言；只有暫停或等你處理的不問', () => {
+  const { closeQuestion } = W.Attention;
+  const run = (status, o = {}) => ({ status, ...o });
+  const idle = [run('completed'), run('interrupted'), run('paused'), run('waiting_human', { pending: { id: 'd' } }), run('running', { approvals: [{ id: 'a' }] })];
+  assert.equal(closeQuestion(idle, true), undefined);
+  // The agent of this card went on without the answer: it is at work.
+  const busy = [...idle, run('running', { approvals: [{ id: 'a', abandoned: true }] }), run('waiting_human', { pending: { id: 'd', auto: { at: 1, optionId: 'x' } } })];
+  const q = closeQuestion(busy, true);
+  assert.equal(q.message, '還有 2 個工作流在執行');
+  assert.match(q.detail, /自己接續/);
+  assert.deepEqual(q.buttons, ['關閉', '取消']);
+  assert.match(closeQuestion(busy, false).detail, /按「接續」才會繼續/);
+  W.setLocale('en');
+  try {
+    assert.equal(closeQuestion([run('running')], true).message, '1 workflow is still running');
+    assert.deepEqual(closeQuestion(busy, false).buttons, ['Close', 'Cancel']);
+  } finally {
+    W.setLocale('zh-TW');
+  }
 });
 
 test('☰ 的數字：等你處理（含等你核准）和一天內失敗的對話一起算，名稱分開說；更早的失敗不算；沒有就只說「對話紀錄」', () => {

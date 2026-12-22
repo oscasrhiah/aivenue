@@ -9,7 +9,7 @@ import { AttachmentStore } from './attachments';
 import type { ExtensionId, PackSkillId, PonytailLevel } from './types';
 import type { MemoryPatch } from './memoryStore';
 import type { AppSettings, Attachment, CapabilitiesConfig, HostInfo, InstructionRole, McpServerConfig, Notice, ProviderSpec, PushMessage, RpcRequest, RpcResponse, WorkflowConfig, WorkflowPreset } from './types';
-import { mayNotify, noticer } from './attention';
+import { closeQuestion, mayNotify, noticer } from './attention';
 import { CapabilityStore } from './capabilities';
 import { GithubService } from './github';
 import { AntigravityQuota } from './antigravityQuota';
@@ -95,6 +95,8 @@ export interface Hub {
   orchestrator: Orchestrator;
   /** Windows connected (the shared VS Code hub) and workflows still going. */
   status(): { windows: number; active: number };
+  /** What to ask before the app's window closes (attention.ts); undefined when no workflow is at work. */
+  closeQuestion(): ReturnType<typeof closeQuestion>;
   close(): Promise<void>;
 }
 
@@ -763,6 +765,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
       windows: opts.windows?.count ?? 0,
       active: [...orchestrator.runs.values()].filter((r) => r.status === 'running' || r.status === 'paused' || r.status === 'waiting_human').length,
     }),
+    closeQuestion: () => closeQuestion(orchestrator.runs.values(), settings.get().autoResume !== false),
     close: () =>
       new Promise((resolve) => {
         // Stop agent processes so no CLI keeps running after the app exits; the workflows stay resumable.

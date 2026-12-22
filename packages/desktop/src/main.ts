@@ -45,6 +45,34 @@ function notify(n: Notice) {
   note.show();
 }
 
+/** The app is on its way out: the user said so, or the system or a signal ends it. Nothing is asked any more. */
+let leaving = false;
+app.on('before-quit', () => (leaving = true));
+
+/** Closing the window stops the workflows at work: asked once. */
+function askToClose(w: BrowserWindow) {
+  let asking = false;
+  // (Windows ends the session: never held up.)
+  w.on('session-end', () => (leaving = true));
+  w.on('close', (e) => {
+    const q = leaving ? undefined : hub?.closeQuestion();
+    if (!q) return;
+    e.preventDefault();
+    if (asking) return;
+    asking = true;
+    void dialog
+      .showMessageBox(w, { type: 'question', title: 'Aivenue', message: q.message, detail: q.detail, buttons: q.buttons, defaultId: 1, cancelId: 1, noLink: true })
+      // (A question that cannot be shown does not keep the window open.)
+      .then(({ response }) => response === 0, () => true)
+      .then((close) => {
+        asking = false;
+        if (!close) return;
+        leaving = true;
+        w.close();
+      });
+  });
+}
+
 // Files that external processes (agent CLIs) must execute cannot live inside app.asar.
 const unpacked = (p: string) => p.replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
 
@@ -134,6 +162,7 @@ if (!app.requestSingleInstanceLock()) {
       clearNotifications();
     });
     win.on('closed', clearNotifications);
+    askToClose(win);
     win.webContents.setWindowOpenHandler(({ url }) => {
       if (/^https?:\/\//.test(url)) void shell.openExternal(url);
       return { action: 'deny' };
