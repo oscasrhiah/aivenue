@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Circle, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleMinus, CircleX, Hand, Lock, MessageCircleQuestionMark, Pause, RefreshCw, Signpost, Target, type LucideIcon } from 'lucide-react';
 import { Ico } from '../icons';
 import type { AgentRole, AgentRunInfo, ProviderInfo, StageKey, Verification, WorkflowRun } from '../../../core/src/types';
-import { useT } from '../i18n';
+import { saveSettings, useAppSettings, useT } from '../i18n';
 import { askerOf, cx, modelLabel, providerName, subTitle, waitWord } from '../util';
 import { batchCounts, runBatches, runOverview, stepState, verdictWords } from '../timeline';
 import { AgentWindow, GpuWindow, ProcessWindow, Window } from './DetailWindows';
@@ -332,17 +332,30 @@ export function blockers(run: WorkflowRun, providers: ProviderInfo[], t: ReturnT
  * The workflow's progress above the input: open while it runs, folded to its one line once it ended. When it completed
  * with every step done and a result card is shown (`resultShown`), there is nothing left to say here: the panel goes, and
  * the result's header carries the same list behind a quiet "進度 7/7" (ProgressToggle). `beside`: the work panel is open
- * and lists the agents at work and the background processes, so they are not listed here too.
+ * and lists the agents at work and the background processes, so they are not listed here too. `side`: whose choice of
+ * open or folded is kept (the app and VS Code each have their own); `wide`: a wide window, open without a choice.
  */
-export function ProgressPanel({ run, providers, onGo, resultShown = false, beside = false }: { run: WorkflowRun; providers: ProviderInfo[]; onGo: (a: AgentRunInfo) => void; resultShown?: boolean; beside?: boolean }) {
+export function ProgressPanel({ run, providers, onGo, resultShown = false, beside = false, wide, side, onError }: { run: WorkflowRun; providers: ProviderInfo[]; onGo: (a: AgentRunInfo) => void; resultShown?: boolean; beside?: boolean; wide: boolean; side: 'app' | 'vscode'; onError: (message: string) => void }) {
   const t = useT();
   const isLive = run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human';
-  const [open, setOpen] = useState(isLive);
+  // While it runs: as the user left the panel last, else open in a wide window. `own`: what they did with this one. One
+  // that is over is only looked at: opening it does not change what is kept.
+  const saved = useAppSettings().progressPanel?.[side];
+  const [own, setOwn] = useState<boolean>();
+  const open = own ?? (isLive && (saved ?? wide));
+  const toggle = () => {
+    setOwn(!open);
+    if (isLive)
+      saveSettings({ progressPanel: { [side]: !open } }).catch((e: Error) => {
+        setOwn(undefined);
+        onError(t(`進度面板的開合沒有存下來，已恢復原狀：${e.message}`, `The progress panel's change was not saved and was undone: ${e.message}`));
+      });
+  };
   // When the workflow ends, the panel folds to its one line: the final result is what is read then, and the space
   // above the input is freed. A step not reported done is still said on that line; the list is one click away.
   const wasLive = useRef(isLive);
   useEffect(() => {
-    if (wasLive.current && !isLive) setOpen(false);
+    if (wasLive.current && !isLive) setOwn(undefined);
     wasLive.current = isLive;
   }, [isLive]);
   // A detail window opened from a tag: an agent, the GPUs or a background process.
@@ -369,7 +382,7 @@ export function ProgressPanel({ run, providers, onGo, resultShown = false, besid
   return (
     <div className="progress-panel">
       <div className="pp-headrow">
-        <button className="pp-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <button className="pp-head" onClick={toggle} aria-expanded={open}>
           <Ico i={open ? ChevronDown : ChevronRight} size={14} className="pp-chev" />
           <span className="pp-title">{t('進度', 'Progress')}</span>
           <span className="muted small pp-summary" title={lineTitle}>

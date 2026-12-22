@@ -1796,7 +1796,7 @@ export function Chat({ id }: { id?: string }) {
                   </button>
                 </div>
               )}
-              <ProgressPanel key={run.id} run={run} providers={providers} onGo={showCard} resultShown={resultShown(run)} beside={panel && isWide} />
+              <ProgressPanel key={run.id} run={run} providers={providers} onGo={showCard} resultShown={resultShown(run)} beside={panel && isWide} wide={isWide} side={host?.host === 'vscode' ? 'vscode' : 'app'} onError={setError} />
               {composer}
             </div>
           </div>

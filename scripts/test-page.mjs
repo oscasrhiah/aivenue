@@ -195,6 +195,51 @@ test('對話多於 8 段時清單上方有篩選欄：比對標題與資料夾�
   assert.equal(await p.until(`${LIST}.split('|').length < 11 && ${LIST}`), '今天|PDF 匯出');
 });
 
+test('進度面板記得上次的開合（桌面版和 VS Code 各自一份）：沒選過時寬視窗展開、窄視窗收合；工作流結束時自己收合不算選擇，看結束的工作流也不算；沒存成會恢復並說明', onPage, async () => {
+  const live = (id) => chat(id, id, { run: { status: 'running', endedAt: undefined, stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'running', rounds: [] } } } });
+  const data = () => ({ runs: [live('a'), live('b'), chat('over', 'over', { run: { steps: [{ id: '1', title: 'x', status: 'in_progress' }] } })] });
+  const open_ = "document.querySelector('.pp-head').getAttribute('aria-expanded')";
+  const go = async (p, id) => {
+    await p.at(`location.hash = '#/run/${id}'`);
+    await p.until(`document.querySelector('.title-text')?.textContent === '${id}' && !!document.querySelector('.pp-head')`);
+    return p.at(open_);
+  };
+  // Narrow, nothing chosen: folded, and that is not saved. Opened by the user: the next one is open too.
+  let p = await open(data(), { width: 900, hash: '#/run/a' });
+  assert.equal(await p.at(open_), 'false');
+  await p.click('.pp-head');
+  await p.until(`${open_} === 'true' && window.saved.length`);
+  assert.deepEqual(await p.at('window.saved'), [{ progressPanel: { app: true } }]);
+  assert.equal(await go(p, 'b'), 'true');
+  // It ends: folded by itself. Looking at one that is over keeps nothing.
+  await p.at("window.push('workflow', { ...window.hub.runs[1], status: 'incomplete', endedAt: Date.now() })");
+  await p.until(`${open_} === 'false'`);
+  assert.equal(await go(p, 'over'), 'false');
+  await p.click('.pp-head');
+  await p.until(`${open_} === 'true'`);
+  await p.click('.pp-head');
+  await p.until(`${open_} === 'false'`);
+  assert.equal(await go(p, 'a'), 'true');
+  assert.equal(await p.at('window.saved.length'), 1);
+  // Wide, nothing chosen: open. A choice that could not be saved is undone, with the reason.
+  p = await open(data(), { hash: '#/run/a' });
+  assert.equal(await p.at(open_), 'true');
+  await p.at("window.refuse = 'settings are being saved'");
+  await p.click('.pp-head');
+  assert.match(await p.until("document.querySelector('.dock .note.err')?.textContent"), /settings are being saved/);
+  assert.equal(await p.at(open_), 'true');
+  await p.at("window.refuse = ''");
+  await p.click('.pp-head');
+  await p.until(`${open_} === 'false'`);
+  assert.equal(await go(p, 'b'), 'false');
+  // VS Code keeps its own.
+  p = await open({ ...data(), vscode: true, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', progressPanel: { app: false } } }, { hash: '#/run/a' });
+  assert.equal(await p.at(open_), 'true');
+  await p.click('.pp-head');
+  await p.until('window.saved.length');
+  assert.deepEqual(await p.at('window.saved'), [{ progressPanel: { vscode: false } }]);
+});
+
 test('窄視窗的對話清單蓋住頁面時，Tab 只在清單裡繞；Esc 一次關一層：篩選的字、選單、重新命名、刪除確認，最後才是清單；工作面板也一樣', onPage, async () => {
   const runs = Array.from({ length: 9 }, (_, i) => chat(`c${i}`, `對話 ${i}`));
   const p = await open({ runs }, { width: 900, hash: '#/run/c0' });
