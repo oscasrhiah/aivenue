@@ -1501,6 +1501,41 @@ test('執行中選了帶隔離模式的常用組合：權限那裡照工作流�
   assert.equal(await now('completed'), '權限：全自動｜');
 });
 
+test('專案記憶在停下後或執行中改了，都交給工作流照著用：接續前先交，交不成就不接續並說出原因；常用組合帶來的也一樣，沒有改到就不交', onPage, async () => {
+  const run = Object.assign(working(), { status: 'cancelled', endedAt: NOW, stages: { plan: { status: 'approved', rounds: [] }, implement: { status: 'cancelled', rounds: [] } } });
+  const presets = [{ id: 'p1', name: '有記憶的', config: { ...working().config, permission: 'auto', memory: { mode: 'full' } } }];
+  const p = await open({ runs: [run], providers: PROVIDERS, presets }, { hash: '#/run/a' });
+  const calls = "window.calls.filter((c) => /setMemoryMode|resumeInterrupted/.test(c.method)).map((c) => [c.method.slice(10), c.params.id, c.params.mode].filter(Boolean).join(' ')).join()";
+  const memory = async (label) => {
+    const row = "[...document.querySelectorAll('.wf-modal .sect-fold')].find((e) => /專案記憶/.test(e.querySelector('.sect-toggle').textContent))";
+    await p.click('.composer .wf-folder');
+    await p.until(`!!${row}`);
+    await p.at(`${row}.querySelector('.radio-item') ? undefined : ${row}.querySelector('.sect-toggle').click()`);
+    await p.until(`[...${row}.querySelectorAll('[role=radio]')].some((b) => b.textContent.startsWith('${label}') && (b.click(), true))`);
+    await p.until(`${row}.querySelector('.sect-value').textContent.startsWith('${label}')`);
+    await p.press('Escape');
+  };
+  const goOn = () => p.at("[...document.querySelectorAll('.chat .note .btn')].find((b) => b.textContent.trim() === '接續原工作流').click()");
+  await memory('完全不用');
+  assert.equal(await p.at(calls), '', 'it does not work now');
+  await p.at("window.refused['workflows.setMemoryMode'] = '記憶現在用不了'");
+  await goOn();
+  assert.equal(await p.until(NOTE), '記憶現在用不了');
+  assert.equal(await p.at(calls), 'setMemoryMode a off');
+  await p.at("window.refused = {}; window.calls = []");
+  await goOn();
+  await p.until(`${calls} === 'setMemoryMode a off,resumeInterrupted a'`);
+  await p.at("window.show('a', { status: 'running' }); window.calls = []");
+  await p.until(`${SEND} === '暫停'`);
+  await choose(p, '.perm-btn', '手動核准');
+  await p.until(`${patches} !== '[]'`);
+  assert.equal(await p.at(calls), '', 'another change');
+  await memory('只讀');
+  await p.until(`${calls} === 'setMemoryMode a readonly'`);
+  await choose(p, '.wf-btn', '有記憶的');
+  await p.until(`${calls} === 'setMemoryMode a readonly,setMemoryMode a full'`);
+});
+
 test('執行中的改動被拒絕時，設定視窗恢復成工作流真正的設定，並在視窗裡寫出原因；下一次改成功或關掉視窗，原因就消失', onPage, async () => {
   const p = await open({ runs: [working()], providers: PROVIDERS }, { hash: '#/run/a' });
   await p.click('.composer .wf-folder');

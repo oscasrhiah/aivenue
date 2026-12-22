@@ -50,6 +50,8 @@ for (const ev of ['pointerdown', 'keydown']) window.addEventListener(ev, (e) => 
 
 /** The conversation a workflow belongs to: what is written for it is kept by this, the same for each of its messages. */
 const threadOf = (run: WorkflowRun) => run.config.threadId ?? run.id;
+/** How it uses the project memory. A workflow at work takes another mode by a call of its own, not with its settings. */
+const memoryMode = (c: Pick<WorkflowConfig, 'memory'>) => c.memory?.mode ?? 'full';
 
 type Item = { ts: number; key: string } & ({ type: 'user'; text: string; midRun?: boolean; files?: Attachment[]; delivered?: number; replies?: Reply[]; planUpdated?: boolean } | { type: 'agent'; agent: AgentRunInfo } | { type: 'divider'; line: ChatLine });
 
@@ -1457,6 +1459,7 @@ export function Chat({ id }: { id?: string }) {
     // (Whole-computer access for the next message shows here only: it is not kept.)
     setNext(!active && d.permission === 'full' ? { ...later, permission: 'full' } : later);
     keepUnsent(draftKey, () => ({ settings: later, picked: d, ...(own ? { own: setupOf(own) } : {}) }));
+    if (active && memoryMode(d) !== memoryMode(shown)) hub.call('workflows.setMemoryMode', { id: run.id, mode: memoryMode(d) }).catch((e) => setError((e as Error).message));
     const patch = active ? runChange(shown, d, run.config) : {};
     if (!Object.keys(patch).length) return;
     const change = { settings: Object.fromEntries(Object.keys(patch).map((k) => [k, d[k as keyof RoleDraft]])) };
@@ -1494,6 +1497,7 @@ export function Chat({ id }: { id?: string }) {
     const patch = runChange(run.config, now, run.config);
     try {
       if (Object.keys(patch).length) await hub.call('workflows.updateConfig', { id: run.id, patch });
+      if (memoryMode(now) !== memoryMode(run.config)) await hub.call('workflows.setMemoryMode', { id: run.id, mode: memoryMode(now) });
       await hub.call('workflows.resumeInterrupted', { id: run.id });
       const later = forNextMessage(now, run.config, true);
       setNext(later);
