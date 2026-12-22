@@ -169,6 +169,9 @@ export function addObserved(t: ObservedTotals | undefined, u: TokenUsage): Obser
 /** When a workflow started, for how long it took by `at`: later by the time it lay interrupted or stopped before it was resumed, or waited for a quota reset. */
 export const startedAt = (run: Pick<WorkflowRun, 'createdAt' | 'timing'>, at = Date.now()) => run.createdAt + (run.timing?.idleMs ?? 0) + (run.timing?.idleSince !== undefined ? Math.max(0, at - run.timing.idleSince) : 0);
 
+/** How long it has waited on the user by `at` (trackWaiting). */
+export const waitedMs = (run: Pick<WorkflowRun, 'timing'>, at = Date.now()) => (run.timing?.waitingMs ?? 0) + (run.timing?.waitingSince !== undefined ? Math.max(0, at - run.timing.waitingSince) : 0);
+
 /**
  * Waiting on the user (a decision, an approval an agent waits for, a pause): counted apart from working time (A2). While
  * nothing but the reset of an account's quota is waited for, the time does not count at all.
@@ -265,13 +268,11 @@ export function costBreakdown(run: WorkflowRun, at = Date.now()): CostBreakdown 
     if (a.snapshot?.model && a.model && a.snapshot.model !== a.model) m.changed = true;
     models.set(mkey, m);
   }
-  const t = run.timing;
-  const waitingMs = (t?.waitingMs ?? 0) + (t?.waitingSince !== undefined ? Math.max(0, at - t.waitingSince) : 0);
   const end = run.endedAt ?? (run.status === 'interrupted' ? (run.interruptedAt ?? run.updatedAt) : at);
   return {
     wallMs: Math.max(0, end - startedAt(run, end)),
     agentMs,
-    waitingMs,
+    waitingMs: waitedMs(run, at),
     rows: [...rows.values()],
     models: [...models.values()].sort((a, b) => b.agentMs - a.agentMs || a.key.localeCompare(b.key)),
     total,

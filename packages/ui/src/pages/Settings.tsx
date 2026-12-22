@@ -292,11 +292,16 @@ function UsageCard({ u, name, drag, caps }: { u: ProviderUsage; name: string; dr
 
       {u.official ? (
         <div className="stack">
-          {u.official.windows.map((w) => (
-            <Meter key={`${w.minutes}-${w.label ?? ''}`} used={w.usedPercent} label={w.label ?? t(`${windowLabel(w.minutes)}額度`, `${windowLabel(w.minutes)} limit`)} sub={resets(w.resetsAt)} detail={w.detail} cap={caps?.[`${w.minutes}:${w.label ?? ''}`]}>
-              <CapInput providerId={u.providerId} window={`${w.minutes}:${w.label ?? ''}`} cap={caps?.[`${w.minutes}:${w.label ?? ''}`]} used={w.usedPercent} />
-            </Meter>
-          ))}
+          {u.officialError && <div className="note warn small">{t(`這次沒有讀到額度，下面是上一次讀到的。原因：${u.officialError}`, `The quota could not be read this time; below is the last reading. Reason: ${u.officialError}`)}</div>}
+          {u.official.windows.map((w) => {
+            // (quotaWindowKey in core/src/usage.ts)
+            const key = `${w.minutes}:${w.id ?? w.label ?? ''}`;
+            return (
+              <Meter key={key} used={w.usedPercent} label={w.label ?? t(`${windowLabel(w.minutes)}額度`, `${windowLabel(w.minutes)} limit`)} sub={resets(w.resetsAt)} detail={w.detail} cap={caps?.[key]}>
+                <CapInput providerId={u.providerId} window={key} cap={caps?.[key]} used={w.usedPercent} />
+              </Meter>
+            );
+          })}
           {u.official.limitReached && <div className="note warn small">{t('目前已達用量上限，要等上面的重置時間。', 'The plan limit is reached right now; wait for the reset time above.')}</div>}
           {!!u.official.resetCredits && <div className="muted tiny">{t(`帳號還有 ${u.official.resetCredits} 次免費「額度重置」可用，在 Codex 裡使用。`, `The account has ${u.official.resetCredits} free limit reset(s) left; use them in Codex.`)}</div>}
           <div className="muted tiny">

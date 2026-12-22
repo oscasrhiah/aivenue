@@ -747,8 +747,8 @@ export interface ProviderUsage {
   /** Official plan quota: read live from the CLI (codex-live) or from its local logs (codex-sessions, as of its last run). */
   official?: {
     plan?: string;
-    /** minutes: the window length (0 = per model); label: shown instead of a window name (e.g. a model). */
-    windows: { minutes: number; usedPercent: number; resetsAt?: number; label?: string; /** A second line under the meter (the models in a shared pool, request counts…). */ detail?: string }[];
+    /** minutes: the window length (0 = per model); label: shown instead of a window name (e.g. a model); id: its name for a usage cap where the label changes. */
+    windows: { minutes: number; usedPercent: number; resetsAt?: number; label?: string; id?: string; /** A second line under the meter (the models in a shared pool, request counts…). */ detail?: string }[];
     updatedAt: number;
     source: 'codex-sessions' | 'codex-live' | 'antigravity-live' | 'copilot-live' | 'claude-live';
     /** The account the numbers belong to (when known). */

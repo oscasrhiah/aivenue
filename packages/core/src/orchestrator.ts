@@ -87,7 +87,7 @@ import { classifyFailure, recoveryFor } from './failures';
 import { exportBundle, distilProjectSkill, projectSkillsDir } from './bundle';
 import { exportRunPdf } from './runReport';
 import { skillsReminder } from './capabilities';
-import { addCall, addObserved, addTurn, costBreakdown, promptTurn, roleParts, startedAt, trackWaiting } from './promptStats';
+import { addCall, addObserved, addTurn, costBreakdown, promptTurn, roleParts, startedAt, trackWaiting, waitedMs } from './promptStats';
 import { memoryContentDigest, MemoryStore, type MemoryCandidate, type MemoryPatch } from './memoryStore';
 import { findProject, listProjects, normalizePath, relinkProject, resolveProject } from './memoryProject';
 import { fingerprint, recordEvent, stateDetail, WHOLE_CHECKOUT } from './memoryVerify';
@@ -999,8 +999,12 @@ export class Orchestrator {
     return waiting.some((a) => !a.parentId);
   }
 
+  /** Agents asked to answer words of the user that are no message of their own: given with Continue, or typed at a question. */
+  private owesReply = new Set<string>();
+
   /** The user's words as an agent reads them in its next turn. */
   private userSays(run: WorkflowRun, info: AgentRunInfo, text: string): string {
+    if (!run.userMessages?.some((m) => m.text && text.includes(m.text.slice(0, 200)))) this.owesReply.add(info.id);
     return `\n\n${P.userMessagePrompt(text, { planner: info.role === 'executor' && run.config.plan.enabled && !!run.plan })}`;
   }
 
@@ -1484,13 +1488,15 @@ export class Orchestrator {
    * The same from a reading. `until`: when every window over its cap has reset, if that is known; `still`: whether the
    * caps stop the account with that reading, as they are when it is asked.
    */
-  private capOver(providerId: string, u: ProviderUsage | undefined): { key: string; name: string; used: number; cap: number; resetsAt?: number; until?: number; still: () => boolean } | undefined {
+  private capOver(providerId: string, u: ProviderUsage | undefined): { key: string; name: string; nameZh: string; used: number; cap: number; resetsAt?: number; until?: number; still: () => boolean } | undefined {
     const caps = () => this.d.registry.quotaCaps?.(providerId) ?? {};
     // A window past its reset time starts over (the reading is older than that).
     const windows = (u?.official?.windows ?? []).filter((w) => !w.resetsAt || w.resetsAt > now());
     const over = () => windows.filter((w) => w.usedPercent >= (caps()[quotaWindowKey(w)] ?? Infinity));
     const [w] = over();
-    return w && { key: quotaWindowKey(w), name: quotaWindowName(w), used: w.usedPercent, cap: caps()[quotaWindowKey(w)], resetsAt: w.resetsAt, until: lastReset(over()), still: () => over().length > 0 };
+    const name = w && quotaWindowName(w);
+    // (After 「的」 a name that begins with a number or in Latin letters stands apart: 「的 5 小時額度」, 「的每週額度」.)
+    return w && { key: quotaWindowKey(w), name, nameZh: `${/^[!-~]/.test(name) ? ' ' : ''}${name}`, used: w.usedPercent, cap: caps()[quotaWindowKey(w)], resetsAt: w.resetsAt, until: lastReset(over()), still: () => over().length > 0 };
   }
 
   /** Why an account at a cap cannot be used, for an agent that wanted something from it. */
@@ -1544,12 +1550,12 @@ export class Orchestrator {
         const who = `${name} · ${roleLabel(info.role)}`;
         const used = Math.round(hit.used);
         const when = hit.resetsAt ? L(`，${resetTime(hit.resetsAt)} 重置`, `; it resets at ${resetTime(hit.resetsAt)}`) : '';
-        this.log(run, L(`${name} 的${hit.name}已用 ${used}%，達到你設的上限 ${hit.cap}%：${who} 先停下`, `${name}'s ${hit.name} is ${used}% used, at the cap of ${hit.cap}% you set: ${who} stops`), 'warn', true);
+        this.log(run, L(`${name} 的${hit.nameZh}已用 ${used}%，達到你設的上限 ${hit.cap}%：${who} 先停下`, `${name}'s ${hit.name} is ${used}% used, at the cap of ${hit.cap}% you set: ${who} stops`), 'warn', true);
         const dec = await this.ask(
           run,
           info.stage ?? 'run',
           L(
-            `${name} 的${hit.name}已用 ${used}%，達到你設的上限 ${hit.cap}%${when}。${who} 要怎麼繼續？`,
+            `${name} 的${hit.nameZh}已用 ${used}%，達到你設的上限 ${hit.cap}%${when}。${who} 要怎麼繼續？`,
             `${name}'s ${hit.name} is ${used}% used, at the cap of ${hit.cap}% you set${when}. How should ${who} go on?`,
           ),
           hit.until ? withWait(options, hit.until) : options,
@@ -1652,11 +1658,11 @@ export class Orchestrator {
   }
 
   /** The cap changed to the number the user gave. */
-  private raiseCap(run: WorkflowRun, provider: string, hit: { key: string; name: string }, text = '') {
+  private raiseCap(run: WorkflowRun, provider: string, hit: { key: string; name: string; nameZh: string }, text = '') {
     const n = Number(text.match(/\d+(?:\.\d+)?/)?.[0]);
     if (n > 0 && n <= 100) {
       this.d.registry.setQuotaCap(provider, hit.key, n);
-      this.log(run, L(`${this.providerName(provider)} 的${hit.name}上限改為 ${n}%`, `${this.providerName(provider)}'s ${hit.name} cap is now ${n}%`), 'info', true);
+      this.log(run, L(`${this.providerName(provider)} 的${hit.nameZh}上限改為 ${n}%`, `${this.providerName(provider)}'s ${hit.name} cap is now ${n}%`), 'info', true);
       // Others that wait for this account's reset may not have to any more.
       this.checkResets();
     } else this.log(run, L('沒有讀到 1 到 100 之間的數字，上限沒有改', 'No number from 1 to 100 was given; the cap is unchanged'), 'warn', true);
@@ -3113,6 +3119,12 @@ export class Orchestrator {
       case 'reply_user': {
         const text = String(args.text ?? '').trim().slice(0, 1000);
         if (!text) throw new Error('text is required');
+        // (Those words stand in the conversation already; so does the answer then.)
+        if (this.owesReply.delete(info.id)) {
+          this.log(run, L(`${this.label(info)} 回覆你：${text}`, `${this.label(info)} answers you: ${text}`), 'info', true);
+          this.touch(run);
+          return 'Answer shown to the user. Now follow what they wrote and continue your task.';
+        }
         const msgs = run.userMessages ?? [];
         // The newest message this agent got and has not answered yet.
         const m = [...msgs].reverse().find((x) => x.deliveredTo?.includes(info.id) && !x.replies?.some((r) => r.agentId === info.id)) ?? msgs[msgs.length - 1];
@@ -4028,7 +4040,7 @@ export class Orchestrator {
   /** One more fix / re-plan cycle; stops the run as incomplete when a limit is reached. */
   private nextCycle(run: WorkflowRun) {
     run.cycles = (run.cycles ?? 0) + 1;
-    const hit = limitHit(run.config.limits, { startedAt: startedAt(run), now: now(), costUsd: this.runCost(run), cycles: run.cycles });
+    const hit = limitHit(run.config.limits, { startedAt: startedAt(run) + waitedMs(run), now: now(), costUsd: this.runCost(run), cycles: run.cycles });
     if (hit) throw new Incomplete(hit);
     this.touch(run);
   }
@@ -6767,8 +6779,9 @@ export class Orchestrator {
     const all = this.withPause(options);
     const stopped = () => !!info && this.stoppedByUser.has(info.id);
     for (;;) {
-      // (An agent stopped while the workflow is paused: what next is asked once it goes on.)
-      await this.waitIfPaused(run, false, info);
+      // (An agent stopped while the workflow is paused: what next is asked once it goes on.) One question at a time: a
+      // sub-agent's may be open, and its agent would wait for ever if this one took its place.
+      for (await this.waitIfPaused(run, false, info); run.pending && !run.pending.auto && !this.aborted(run) && !stopped(); await this.waitIfPaused(run, false, info)) await sleep(250);
       const dec = stopped() ? { optionId: 'stop' } : await this.askOnce(run, stage, message, all, allowText, question, info);
       if (dec.optionId !== 'pause') return dec;
       const retry = options.some((o) => o.id === 'retry');
@@ -7036,7 +7049,7 @@ export class Orchestrator {
     if (changed || asks.length) run.lastProgressAt = now();
     const lim = run.config.limits;
     // Time and cost: the run stops as incomplete (a cycle limit is checked between cycles).
-    const hit = run.status !== 'paused' ? limitHit(lim ? { ...lim, maxCycles: undefined } : undefined, { startedAt: startedAt(run), now: now(), costUsd: this.runCost(run), cycles: 0 }) : undefined;
+    const hit = run.status !== 'paused' ? limitHit(lim ? { ...lim, maxCycles: undefined } : undefined, { startedAt: startedAt(run) + waitedMs(run), now: now(), costUsd: this.runCost(run), cycles: 0 }) : undefined;
     if (hit) {
       this.incompleteWhy.set(run.id, hit);
       this.cancel(run.id);

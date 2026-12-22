@@ -3297,6 +3297,90 @@ async function waitingChild(parent, o = {}) {
 const spawnChild = async (o, secret, task = 'read the docs') => JSON.parse(await o.callTool(secret, 'spawn_subagent', { provider: 'fake', task })).subagent_id;
 const stoppedTurn = async (a, sessionId = 'p1') => (a.signal.aborted || (await new Promise((res) => a.signal.addEventListener('abort', res))), { lastSeq: 1, exitCode: 1, sessionId, resumed: false, finalText: '', error: 'Cancelled' });
 
+test('子 agent 的問題還開著時，工作流自己的詢問排在它後面：兩題都答得到', async () => {
+  const { orch, cwd } = setup();
+  let told;
+  let id;
+  fakeAgents(orch, {
+    subagent: [async (o, secret, a) => (await o.callTool(secret, 'ask_user', { question: 'Which port?', options: ['8080'] }), stoppedTurn(a)), async (_o, _s, a) => void (told = a.prompt)],
+    executor: [
+      async (o, secret) => {
+        const sub = await spawnChild(o, secret);
+        await until(() => o.runs.get(id).pending?.question);
+        await o.callTool(secret, 'stop_subagent', { subagent_id: sub, handoff: 'it finishes by itself' });
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  id = orch.start(withSubs(cwd, { implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: true }, subagents: { enabled: true, allowed: ['fake'], maxDepth: 1, maxConcurrent: 2 } })).id;
+  const run = orch.runs.get(id);
+  await until(() => run.stages.implement.rounds[0]?.submission);
+  await new Promise((r) => setTimeout(r, 600));
+  assert.match(run.pending.message, /Which port/, 'its card is still there');
+  orch.decide(id, run.pending.id, 'answer:0');
+  await until(() => told && run.pending);
+  assert.match(told, /8080/);
+  assert.match(run.pending.message, /請確認結果|check the result/);
+  orch.decide(id, run.pending.id, 'continue');
+  assert.equal((await settle(orch, id)).status, 'completed');
+});
+
+test('按「繼續」時寫的話，agent 用 reply_user 回覆得了，回覆出現在對話裡', async () => {
+  const { orch, cwd } = setup({ resumable: true });
+  let said;
+  fakeAgents(orch, {
+    executor: [
+      async (_o, _s, a) => stoppedTurn(a),
+      async (o, secret, a) => {
+        assert.match(a.prompt, /leave the database alone/);
+        said = await o.callTool(secret, 'reply_user', { text: 'Only the page changes.' });
+        await assert.rejects(o.callTool(secret, 'reply_user', { text: 'Once more.' }), /no message/);
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const id = orch.start(implOnly(cwd)).id;
+  const run = orch.runs.get(id);
+  await until(() => Object.values(run.agents)[0]?.status === 'running');
+  orch.pause(id);
+  await until(() => Object.values(run.agents)[0].status === 'paused');
+  orch.resume(id, 'leave the database alone');
+  const r = await settle(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.match(said, /shown to the user/);
+  assert.equal(r.log.filter((l) => l.chat && /回覆你：Only the page changes\./.test(l.text)).length, 1);
+});
+
+test('等你回答和暫停的時間不算進執行限制：放了一晚再回答，工作流照常做完，不會變成「未完成」', async () => {
+  const { orch, cwd } = setup();
+  let works;
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => (await o.callTool(secret, 'ask_user', { question: 'Which port?', options: ['8080'] }), stoppedTurn(a)),
+      async (_o, _s, a) => ((works = true), stoppedTurn(a)),
+      async (o, secret) => void (await o.callTool(secret, 'submit_work', { summary: 'done' })),
+    ],
+  });
+  const id = orch.start(implOnly(cwd, { limits: { enabled: true, maxMinutes: 60 } })).id;
+  const run = orch.runs.get(id);
+  /** Eight hours go by; then its limits are looked at. */
+  const night = () => {
+    run.createdAt -= 8 * HOUR;
+    run.timing.waitingSince -= 8 * HOUR;
+    orch.watch(run);
+    assert.equal(orch.incompleteWhy.get(id), undefined, run.status);
+  };
+  await until(() => run.pending);
+  night();
+  orch.decide(id, run.pending.id, 'answer:0');
+  await until(() => works);
+  orch.pause(id);
+  night();
+  orch.resume(id);
+  orch.watch(run);
+  assert.equal((await settle(orch, id)).status, 'completed', run.error);
+});
+
 test('子 agent 在等重置時：等它的 agent 也停下，不會每幾分鐘問一次；你的訊息會叫醒它；子 agent 做完就從原本的對話接著做；這段時間不算工作', async () => {
   let sub;
   const wait = async (o, secret, a) => {
@@ -3377,7 +3461,7 @@ test('只有子 agent 在等重置時，其他 agent 照常工作：它們的提
   s.orch.d.usage.summary = async (specs) => (specs[0].id === 'fake2' ? [{ providerId: 'fake2', official: { updatedAt: Date.now(), windows: [{ minutes: 300, usedPercent: 60 }] } }] : windows(specs));
   await s.orch.checkCaps();
   await until(() => s.r.pending && s.r.pending !== card);
-  assert.match(s.r.pending.message, /fake2 的5 小時額度已用 60%/);
+  assert.match(s.r.pending.message, /fake2 的 5 小時額度已用 60%/);
   s.orch.cancel(s.id);
   await until(() => s.r.status === 'cancelled');
   assert.deepEqual([s.r.resets, Object.values(s.r.agents).filter((a) => a.resetsAt).length], [undefined, 0]);

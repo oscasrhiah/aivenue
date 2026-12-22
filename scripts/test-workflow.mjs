@@ -39,7 +39,7 @@ const bundled = await build({
       export { lastReset, resetTime, usedUp, whileWaiting, withWait } from './packages/core/src/quotaWait';
       export { msgTime, duration, resetAt, resetWord, waitKind, waitWord, askerOf, attention, attentionLabel, wfStatus, summaryWait, recentFolders, folderName, RECENT_FAILURE_MS } from './packages/ui/src/util';
       export { lowQuotas, quotaLeft, quotaText, quotaUsed, quotaUsers } from './packages/ui/src/quota';
-      export { UsageTracker } from './packages/core/src/usage';
+      export { UsageTracker, quotaWindowKey } from './packages/core/src/usage';
       export { parseMarkdown, plain as mdPlain } from './packages/ui/src/markdown';
       export { resolveTarget as shotTarget, readPort, Cdp } from './packages/core/src/screenshot';
       export { doingNow } from './packages/ui/src/timeline';
@@ -1011,6 +1011,25 @@ test('供應商清單的剩餘額度：寫最少的那一項；平常讀得到�
   // The menu of a used-up quota's decision lists every window that still holds.
   assert.equal(W.quotaText(zhT, reading('codex', [300, 20, quotaAt(23, 0)], [10080, 50, quotaAt(8, 0, 25)]), quotaNow), '5 小時剩 80% · 每週剩 50%');
   assert.equal(W.quotaText(zhT, reading('codex', [300, 100, quotaAt(22, 0)], [10080, 50, quotaAt(8, 0, 25)]), quotaNow), '每週剩 50%');
+});
+
+test('讀不到額度時照上一次讀到的算（你設的用量上限照樣有效），畫面同時說讀不到的原因；中斷連結後就沒有了。每月額度的名稱帶著剩餘數字，上限仍認得是同一個', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-usage-'));
+  const u = new W.UsageTracker(dir, () => undefined);
+  const windows = [{ minutes: 300, usedPercent: 85 }];
+  let answer = async () => ({ windows, updatedAt: 1, source: 'antigravity-live' });
+  u.antigravity = { read: () => answer() };
+  const read = async () => (await u.summary([{ id: 'antigravity', name: 'Antigravity', quota: { reader: 'antigravity' } }], { refresh: true }))[0];
+  await read();
+  answer = async () => { throw new Error('HTTP 503'); };
+  let now = await read();
+  assert.deepEqual([now.official?.windows, now.official?.updatedAt, now.officialError], [windows, 1, 'HTTP 503']);
+  answer = async () => undefined;
+  now = await read();
+  assert.deepEqual([now.official, now.officialError], [undefined, undefined]);
+  const monthly = (label) => W.quotaWindowKey({ minutes: 43200, id: 'credits', label });
+  assert.equal(monthly('每月額度 800 / 1000 credits'), monthly('每月額度 750 / 1000 credits'));
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('額度查詢：頁面在背景服務第一次查詢還沒完時開啟，用同一次查詢，不另外再問一次；之後開的頁面拿上次的數字，再舊也不去問；要求重新查詢的照樣重新查', async (ctx) => {

@@ -385,7 +385,7 @@ function Detail({ t, run, agent, providers, onOpen }: { t: T; run: WorkflowRun; 
         <div className="am-section">
           <div className="am-label">{t('正在做', 'Doing now')}</div>
           <div className="working">
-            <Ico i={LoaderCircle} size={14} className="spark spin" /> {[quietText(t, run, agent), agent.activity?.replace(/^\S+\s/, '')].filter(Boolean).join(' · ') || t('啟動中…', 'Starting…')}
+            <Ico i={LoaderCircle} size={14} className="spark spin" /> {[quietText(t, run, agent), agent.activity?.replace(/^\S+\s/, '')].filter(Boolean).join(' · ') || (agent.lastEventAt ? t('正在處理', 'working') : t('啟動中…', 'Starting…'))}
           </div>
         </div>
       )}

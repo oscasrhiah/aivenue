@@ -564,7 +564,7 @@ function LimitsSection({ value, onChange, disabled }: { value: LimitsConfig; onC
       </div>
       {value.enabled && (
         <div className="sect-body">
-          {num('maxMinutes', t('總時間上限', 'Time limit'), t('分鐘', 'min'))}
+          {num('maxMinutes', t('總時間上限', 'Time limit'), t('分鐘，等你的時間不算', 'min, without the time it waits for you'))}
           {num('maxCostUsd', t('費用上限', 'Cost limit'), t('美元，CLI 有回報費用時', 'USD, when the CLI reports cost'))}
           {num('maxCycles', t('修正／重新規劃次數', 'Fix / re-plan cycles'), t('次', 'times'))}
           {num('noProgressMinutes', t('沒有進展多久就問我', 'Ask me after no progress for'), t('分鐘', 'min'))}

@@ -49,8 +49,8 @@ function day(ts = Date.now()): string {
 type QuotaWindow = NonNullable<ProviderUsage['official']>['windows'][number];
 
 /** Names one quota window of an account, for the usage caps the user sets per window ("10080:" = the weekly one). */
-export function quotaWindowKey(w: Pick<QuotaWindow, 'minutes' | 'label'>): string {
-  return `${w.minutes}:${w.label ?? ''}`;
+export function quotaWindowKey(w: Pick<QuotaWindow, 'minutes' | 'label' | 'id'>): string {
+  return `${w.minutes}:${w.id ?? w.label ?? ''}`;
 }
 
 /** "5 小時額度", "每週額度", "每月額度" or the window's own label (a model). */
@@ -263,6 +263,8 @@ export class UsageTracker {
       // Ask Codex for the live numbers; its session logs only change when Codex runs.
       value = (await readCodexQuotaLive(spec).catch(() => undefined)) ?? safe(() => readCodexQuota(accountEnv(spec).CODEX_HOME));
     }
+    // (One that failed says nothing new: what was read last still holds, a usage cap on it too, until its windows reset.)
+    if (error) value ??= this.official.get(spec.id)?.value;
     this.official.set(spec.id, { value, readAt: Date.now(), error });
     return value;
   }
