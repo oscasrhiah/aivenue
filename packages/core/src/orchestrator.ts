@@ -2495,6 +2495,8 @@ export class Orchestrator {
   /** Every stop in progress is over, and a workflow that had just ended has kept what it changed, in five seconds at most (Aivenue is closing). */
   async stopsDone(): Promise<void> {
     await Promise.allSettled([...this.stops.values()]);
+    // (First the CLIs: such a workflow waits for those of its sub-agents.)
+    await allEnded();
     const ending = [...this.executions].filter(([id]) => !this.runs.get(id)?.stoppedAt).map(([, done]) => done);
     await within<unknown>(5000, Promise.allSettled(ending), () => undefined);
     await allEnded();
@@ -3190,7 +3192,7 @@ export class Orchestrator {
         if (typeof args.handoff === 'string' && args.handoff.trim()) {
           child.handoff = args.handoff.trim().slice(0, 300);
           this.touch(run);
-          return `${id} keeps running after your turn; hand-off noted.`;
+          return `${id} keeps running after your turn, until the workflow ends at the latest; hand-off noted.`;
         }
         if (child.status === 'running' || child.status === 'queued' || child.status === 'paused') {
           this.agentAborts.get(id)?.abort();
@@ -3908,7 +3910,9 @@ export class Orchestrator {
       const procs = (run.processes ?? []).filter((p) => p.alive).length;
       // The batches as the screen shows them (batches.ts): blocked when the latest attempt of one failed.
       const blocked = batchCounts(runBatches(Object.values(run.agents), (a) => a.title ?? a.task ?? '')).blocked;
-      const rest = [procs ? L(`背景程序 ${procs} 個仍在執行`, `${procs} background process(es) still running`) : '', blocked ? L(`${blocked} 個子 agent 批次最後一次嘗試失敗`, `${blocked} sub-agent batch(es) failed on their last attempt`) : ''].filter(Boolean).join(L('；', '; '));
+      // (Stopped below, see endAgents.)
+      const cut = Object.values(run.agents).filter((a) => a.handoff && ['running', 'queued', 'paused'].includes(a.status)).length;
+      const rest = [procs ? L(`背景程序 ${procs} 個仍在執行`, `${procs} background process(es) still running`) : '', cut ? L(`${cut} 個交接出去的子 agent 還沒做完，已停止`, `${cut} handed-off sub-agent(s) had not finished and were stopped`) : '', blocked ? L(`${blocked} 個子 agent 批次最後一次嘗試失敗`, `${blocked} sub-agent batch(es) failed on their last attempt`) : ''].filter(Boolean).join(L('；', '; '));
       this.log(run, `${run.config.verify?.enabled ? L('本輪工作流完成 ✅ 目標驗收通過', 'This round of the workflow is complete ✅ goal verified') : L('本輪工作流完成 ✅', 'This round of the workflow is complete ✅')}${rest ? L(`（${rest}）`, ` (${rest})`) : ''}`, 'info', true);
     } catch (e) {
       const why = e instanceof Incomplete ? e.message : this.incompleteWhy.get(run.id);
@@ -3927,18 +3931,12 @@ export class Orchestrator {
         true,
       );
       for (const st of Object.values(run.stages)) if (st && (st.status === 'running' || st.status === 'pending')) st.status = cancelled || why ? 'cancelled' : 'failed';
-      for (const a of Object.values(run.agents)) {
-        if (a.status === 'running' || a.status === 'queued' || a.status === 'paused') {
-          this.agentAborts.get(a.id)?.abort();
-          a.status = 'cancelled';
-          a.endedAt ??= now();
-        }
-      }
     } finally {
       // Saved together with its state: Aivenue may be closed before the rest here is done, and it would then never have
       // ended, or go on waiting for the user's answer.
       run.pending = undefined;
       run.endedAt = now();
+      await this.endAgents(run);
       await this.memoryEnd(run);
       this.endRunResources(run);
       // The idle countdown of the CLIs it kept starts now.
@@ -6781,6 +6779,23 @@ export class Orchestrator {
         this.stopWaiting(a);
       }
     }
+  }
+
+  /**
+   * The workflow is over: whoever still works or waits for it (a sub-agent that was handed off) is stopped, and has ended
+   * before the files it changed are listed. But what organizes the notes of a completed one may finish: it changes no file,
+   * and the next message reads its result.
+   */
+  private async endAgents(run: WorkflowRun) {
+    const left = Object.values(run.agents).filter((a) => ['running', 'queued', 'paused'].includes(a.status) && (a.role !== 'compactor' || run.status !== 'completed'));
+    for (const a of left) {
+      this.agentAborts.get(a.id)?.abort();
+      this.stopWaiting(a);
+      a.status = 'cancelled';
+      a.endedAt ??= now();
+    }
+    // (A CLI that does not end is given up on after seven seconds: agentRunner.ts.)
+    await within<unknown>(10_000, Promise.all(left.map((a) => this.agentDone.get(a.id))), () => undefined);
   }
 
   // ---------- helpers ----------

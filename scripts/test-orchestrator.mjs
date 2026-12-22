@@ -3410,6 +3410,53 @@ test('子 agent 的問題還開著時，工作流自己的詢問排在它後面�
   assert.equal((await settle(orch, id)).status, 'completed');
 });
 
+test('工作流完成、失敗或被你停止時，交接出去、還沒做完的子 agent 一起停止：在工作、等背景程序、排在壓縮後面、等你回答的都一樣，之後不會再啟動；它停下之前寫的檔案，算在這則訊息裡', async () => {
+  for (const [what, end] of [['works', 'completed'], ['a job', 'completed'], ['a compaction', 'completed'], ['an answer', 'completed'], ['a job', 'failed'], ['a compaction', 'failed'], ['works', 'cancelled']]) {
+    const { orch, cwd } = setup({ resumable: true });
+    const begun = [];
+    let ready = false;
+    let compacted = () => undefined;
+    fakeAgents(orch, {
+      executor: [
+        async (o, secret, a) => {
+          begun.push(r.status);
+          if (what === 'a compaction') o.maybeAutoCompact = () => ((ready = true), new Promise((res) => (compacted = res)));
+          const sub = await spawnChild(o, secret);
+          await o.callTool(secret, 'stop_subagent', { subagent_id: sub, handoff: 'the user' });
+          await until(() => ready && (what !== 'an answer' || r.pending));
+          if (end === 'cancelled') return o.cancel(id), stoppedTurn(a);
+          if (end === 'failed') o.maybeOrganize = () => { throw new Error('broken'); };
+          await o.callTool(secret, 'submit_work', { summary: 'done' });
+        },
+      ],
+      subagent: [
+        async (o, secret, a) => {
+          begun.push(r.status);
+          if (what === 'a job') await o.callTool(secret, 'track_process', { pid: shortJob(cwd, 'job.log', 'built', 60000), purpose: 'build', cleanup: 'aivenue', log: 'job.log', notify_when_done: true });
+          if (what === 'an answer') await o.callTool(secret, 'ask_user', { question: 'Which port?', options: ['8080'] });
+          ready = true;
+          if (what === 'a job') return ended('waiting for the build', { sessionId: 'c1' });
+          const stopped = await stoppedTurn(a, 'c1');
+          await new Promise((res) => setTimeout(res, 100));
+          fs.writeFileSync(path.join(a.cwd, 'last.md'), 'half');
+          return stopped;
+        },
+      ],
+    });
+    const { id } = orch.start(config(cwd, { ...noPlan, implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false }, subagents: { enabled: true, allowed: ['fake'], maxDepth: 1, maxConcurrent: 1 } }));
+    const r = orch.runs.get(id);
+    await until(() => ['completed', 'failed', 'cancelled'].includes(r.status));
+    await orch.executions.get(id);
+    const child = Object.values(r.agents).find((x) => x.role === 'subagent');
+    const over = await orSoon(orch.agentDone.get(child.id).then(() => 'over'), 100);
+    compacted();
+    await new Promise((res) => setTimeout(res, 50));
+    assert.deepEqual([r.status, child.status, over, r.pending, begun.filter((x) => x === end)], [end, 'cancelled', 'over', undefined, []], `${what}, ${end}`);
+    if (what === 'works') assert.ok(r.outputs.some((o) => o.path === 'last.md'), `${end}: ${JSON.stringify(r.outputs)}`);
+    if (end === 'completed') assert.ok(r.log.some((l) => l.chat && /本輪工作流完成 ✅（.*1 個交接出去的子 agent 還沒做完，已停止）/.test(l.text)), JSON.stringify(r.log.at(-1)));
+  }
+});
+
 test('按「繼續」時寫的話，agent 用 reply_user 回覆得了，回覆出現在對話裡', async () => {
   const { orch, cwd } = setup({ resumable: true });
   let said;
