@@ -329,7 +329,19 @@ export class RunStore {
       if (i >= 0) list[i] = { ...e };
     } else list.push({ ...e });
     fs.mkdirSync(dir, { recursive: true });
-    fs.appendFile(file, start + JSON.stringify(e) + '\n', () => undefined);
+    const line = start + JSON.stringify(e) + '\n';
+    const written = (this.writing.get(key) ?? Promise.resolve()).then(() => new Promise<void>((done) => fs.appendFile(file, line, () => done())));
+    this.writing.set(key, written);
+    void written.then(() => this.writing.get(key) === written && this.writing.delete(key));
+  }
+
+  /** The record lines still being written, by agent: one after another (a step and its end are two lines of one number, and the later one counts). */
+  private writing = new Map<string, Promise<void>>();
+
+  /** Aivenue is closing: the lines being written are on disk. Two seconds at most, for a disk that does not answer. */
+  async eventsWritten(): Promise<void> {
+    const until = Date.now() + 2000;
+    while (this.writing.size && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
   }
 
   getEvents(runId: string, agentId: string): AgentEvent[] {

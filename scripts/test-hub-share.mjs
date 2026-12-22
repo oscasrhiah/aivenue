@@ -590,6 +590,49 @@ test('hub 關閉時，還沒存的用量一起寫進去（平常每秒存一次�
   assert.deepEqual(Object.values(days.fake ?? {}).map((d) => d.runs), [1], id);
 });
 
+test('hub 關閉時，等 agent 紀錄還在寫的那幾行寫完（VS Code 的背景服務關閉後立刻結束）；同一筆的新舊狀態照順序寫；硬碟卡住時最多等兩秒', async () => {
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { appendFile } = nfs;
+  const dir = tmp('events-close');
+  const events = (id) => path.join(dir, 'runs', id, 'events');
+  const work = async (window, slow) => {
+    const { hub, ep } = await sharedHub(dir);
+    const a = await windowOf(ep, window, path.join(dir, 'projA'));
+    const va = new View(ep, a.id);
+    let say;
+    const speaks = new Promise((r) => (say = r));
+    globalThis.__fakeAgent = async (opts) => {
+      say(opts.onEvent);
+      await new Promise((r) => opts.signal.addEventListener('abort', r));
+      // Its last words, while it is being stopped.
+      opts.onEvent({ seq: 3, ts: 3, kind: 'message', text: 'stopping here' }, false);
+      return { lastSeq: 3, exitCode: 1, resumed: false, finalText: '', error: 'Cancelled' };
+    };
+    const id = await va.call('workflows.start', { config: cfg(a.cwd) });
+    const emit = await speaks;
+    // A slow disk: the first line takes longest, so lines written side by side would come out in another order.
+    nfs.appendFile = slow;
+    const tool = { id: 't', name: 'shell', category: 'command', title: 'npm test' };
+    emit({ seq: 1, ts: 1, kind: 'tool', tool: { ...tool, status: 'running' } }, false);
+    emit({ seq: 1, ts: 1, kind: 'tool', tool: { ...tool, status: 'ok', output: '12 passing' } }, true);
+    emit({ seq: 2, ts: 2, kind: 'message', text: 'all green' }, false);
+    const t0 = Date.now();
+    await hub.close();
+    return { id, took: Date.now() - t0 };
+  };
+  try {
+    const left = [400, 100, 100, 100];
+    const { id } = await work('win-a', (file, text, done) => setTimeout(() => appendFile(file, text, done), left.shift() ?? 0));
+    // Read as the next process finds it, right after the hub closed.
+    const lines = fs.readdirSync(events(id)).flatMap((f) => fs.readFileSync(path.join(events(id), f), 'utf8').trim().split('\n').map((l) => JSON.parse(l)));
+    assert.deepEqual(lines.map((e) => [e.seq, e.tool?.status ?? e.text]), [[1, 'running'], [1, 'ok'], [2, 'all green'], [3, 'stopping here']]);
+    const stuck = await work('win-b', () => undefined);
+    assert.ok(stuck.took >= 1500 && stuck.took < 4000, `${stuck.took} ms`);
+  } finally {
+    nfs.appendFile = appendFile;
+  }
+});
+
 // ---------- the connection an agent's tool call waits on (/bridge/call, packages/bridge) ----------
 
 const PUSH = { kind: 'push', target: 'origin main', details: 'git push origin main' };
