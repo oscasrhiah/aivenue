@@ -49,7 +49,7 @@ if on stop; then
   part stop-control node "$T/stop-check.mjs" "$V/old" "$OUT/stop-control" --control
 fi
 on crash && part crash node "$T/crash-check.mjs" "$V/src" "$OUT/crash"
-on attention && part attention python3 "$T/attention-check.py" "$(ls -d "$V"/app/*/ | head -n 1)" "$T" "$OUT/attention"
+on attention && part attention node "$T/attention-check.mjs" "$(ls -d "$V"/app/*/ | head -n 1)" "$OUT/attention"
 
 F=$HERE/results-$(date +%Y%m%d-%H%M).tar.gz
 tar -czf "$F" --exclude=node_modules --exclude=src --exclude=old --exclude=app --exclude='*.tar.gz' -C "$HERE" results
