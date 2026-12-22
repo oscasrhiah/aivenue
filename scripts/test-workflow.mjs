@@ -480,6 +480,10 @@ test('停止的途中：剛開出來的程式也會結束；PID 已經換成別�
   const more = computer({ stubborn: [140], onSignal: (c) => c.sent.length === 1 && c.start(140, 1, 100) });
   assert.equal(await W.End.endProcesses(100, () => [], { graceMs: 200, sys: more }), true);
   assert.ok(!more.pids().includes(140) && more.sent.includes('SIGKILL -100'), more.sent.join());
+  // The same when the command runs in a group of its own (its shell 110 leads it), with a job in there that is registered.
+  const apart = computer({ onSignal: (c, pid) => pid === 110 && c.start(140, 1, 110) });
+  assert.equal(await W.End.endProcesses(100, () => [112], { graceMs: 200, sys: apart }), true);
+  assert.deepEqual(apart.pids(), [1, 50, 112, 130, 200, 201]);
   // While 104 refuses to end, the PID of one that did (105) goes to another program, and so does the launcher's.
   const taken = computer({ stubborn: [104], onSignal: (c, pid, s) => s === 'SIGTERM' && pid === -100 && (c.start(105, 1, 105, 900000), c.start(100, 1, 100, 900000)) });
   assert.equal(await W.End.endProcesses(100, () => [], { graceMs: 200, sys: taken }), true);

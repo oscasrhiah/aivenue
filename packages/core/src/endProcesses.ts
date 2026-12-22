@@ -111,8 +111,9 @@ export function endProcesses(pid: number, registered: () => number[] = () => [],
       // Without the list, only the program itself.
       const rows = sys.rows() ?? (sys.alive(pid) && !ended ? [{ pid, ppid: 0, pgid: 0, startedAt: 0 }] : []);
       const roots = rows.filter((r) => Math.abs(r.startedAt - (told.get(r.pid)?.startedAt ?? NaN)) < 3000).map((r) => r.pid);
-      // The program itself; or, once nobody has its PID, the group it led.
-      if (!rows.some((r) => r.pid === pid) || (!told.size && !ended)) roots.push(pid);
+      // The program itself; and the groups that it and those told to end led, once nobody has their PID.
+      if (!told.size && !ended) roots.push(pid);
+      roots.push(...[pid, ...told.keys()].filter((p) => !rows.some((r) => r.pid === p)));
       const left = familyOf(rows, roots, registered());
       if (left && !left.length) return true;
       if (!left || killed) return false;
