@@ -4837,6 +4837,73 @@ test('標準模式：不開計畫階段，實作後進入程式審查，通過�
   assert.ok(prompts[0].includes('There is no planning stage in this workflow'));
 });
 
+test('計畫的詢問還開著時選了「標準」：在那一題寫的話交給實作者，退回修改、重試、再進行幾輪、暫停後按「繼續」寫的都一樣；沒有寫話就不多說', async () => {
+  const WORDS = '用 SQLite';
+  const revise = { tool: 'submit_review', args: { verdict: 'revise', summary: 'no', issues: [{ id: 'R1', severity: 'major', title: 'name the files' }] } };
+  const f = { provider: 'fake' };
+  const g = { provider: 'fake2' };
+  for (const [how, plan, script, option] of [
+    ['sent back at the gate', { humanGate: true }, {}, 'revise'],
+    ['the planner tried again', {}, { planner: [{ error: 'boom' }] }, 'retry'],
+    ['more rounds', { reviewer: g, maxRounds: 1 }, { plan_reviewer: [revise] }, 'more'],
+    ['paused, then Continue', {}, { planner: [{ error: 'boom' }] }, 'pause'],
+  ]) {
+    for (const words of [WORDS, undefined]) {
+      const { orch, cwd } = setup();
+      const read = [];
+      const does = (r) => [async (o, secret, a) => (read.push([r, a.prompt]), void (await o.callTool(secret, defaults[r].tool, defaults[r].args)))];
+      fakeAgents(orch, { ...script, executor: does('executor'), code_reviewer: does('code_reviewer') });
+      const id = orch.start(config(cwd, { verify: undefined, plan: { enabled: true, author: f, reviewer: null, maxRounds: 3, humanGate: false, ...plan }, implement: { enabled: true, author: g, reviewer: f, maxRounds: 3, humanGate: false } })).id;
+      const r = await waitPending(orch, id);
+      orch.updateConfig(id, { plan: { enabled: false } });
+      orch.decide(id, r.pending.id, option, option === 'pause' ? undefined : words);
+      if (option === 'pause') {
+        await until(() => r.status === 'paused');
+        orch.resume(id, words);
+      }
+      assert.equal((await settle(orch, id)).status, 'completed', `${how}: ${r.error ?? r.pending?.message}`);
+      assert.deepEqual(read.map(([who, p]) => [who, p.split(WORDS).length - 1]), [['executor', words ? 1 : 0], ['code_reviewer', words ? 1 : 0]], how);
+      assert.doesNotMatch(read[0][1], /Please improve it further|THE USER SENT YOU A MESSAGE[^\n]*\n\n/, how);
+    }
+  }
+});
+
+test('驗收沒達成、交回計畫者時選了「標準」：計畫者沒交出新計畫，實作者拿到的是驗收找到的問題，不會說計畫改過；真的交了新計畫才說；這時重新啟動也由實作者接著做，不當成完成', async () => {
+  const f = { provider: 'fake' };
+  const g = { provider: 'fake2' };
+  for (const how of ['fails', 'hands in a new plan', 'restart', 'restart, verification off too']) {
+    const s = setup();
+    let release;
+    const free = new Promise((res) => (release = res));
+    const prompts = [];
+    const script = {
+      planner: [defaults.planner, async (o, secret, a) => (await Promise.race([free, stoppedTurn(a)]), how === 'hands in a new plan' ? void (await o.callTool(secret, 'submit_plan', { ...defaults.planner.args, summary: 'another way' })) : ended('', { exitCode: 1, error: 'boom' }))],
+      executor: [async (o, secret, a) => (prompts.push(a.prompt), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))],
+      verifier: verify(verdict('not_met', false), verdict('met', true)),
+    };
+    fakeAgents(s.orch, script);
+    const id = s.orch.start(config(s.cwd, { plan: { enabled: true, author: f, reviewer: null, maxRounds: 3, humanGate: false }, implement: { enabled: true, author: g, reviewer: null, maxRounds: 3, humanGate: false }, verify: { enabled: true, by: 'independent', verifier: g } })).id;
+    const r = s.orch.runs.get(id);
+    await until(() => Object.values(r.agents).filter((a) => a.role === 'planner').length === 2 && Object.values(r.agents).at(-1).status === 'running');
+    s.orch.updateConfig(id, { plan: { enabled: false }, ...(how.endsWith('off too') ? { verify: { ...r.config.verify, enabled: false } } : {}) });
+    let n = { ...s, id, r };
+    if (how.startsWith('restart')) {
+      n = reopen(n);
+      fakeAgents(n.orch, { ...script, verifier: verify(verdict('met', true)) });
+      assert.deepEqual(n.orch.autoResume(), [id]);
+    } else release();
+    assert.equal((await settle(n.orch, id)).status, 'completed', `${how}: ${n.r.error ?? n.r.pending?.message}`);
+    assert.equal(prompts.length, 2, `${how}: the implementer goes on`);
+    if (how === 'hands in a new plan') assert.match(prompts[1], /The PLAN WAS REVISED/);
+    else {
+      assert.doesNotMatch(prompts[1], /PLAN WAS REVISED/, how);
+      assert.match(prompts[1], /M1[^\n]*NOT met|NOT met[^\n]*M1/i, how);
+      assert.match(prompts[1], /there is no planning stage: change the approach yourself/, how);
+    }
+    assert.equal(n.r.stages.verify.rounds.length, how.endsWith('off too') ? 1 : 2, `${how}: verified once more, after the work`);
+  }
+});
+
 test('計畫階段中途改用「標準」：正在工作的計畫者、審查者做完就接著實作，不再審查或修改計畫；計畫者沒做完也不問你', async () => {
   const revise = { verdict: 'revise', summary: 'no', issues: [{ id: 'P1', severity: 'major', title: 'step missing' }] };
   for (const [when, planned] of [['planner', ['planner']], ['plan_reviewer', ['planner', 'plan_reviewer']], ['failed', ['planner']]]) {

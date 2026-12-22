@@ -247,6 +247,9 @@ const afterRestart = (o: { sentBack?: string; revise?: string; submitted?: strin
   sentBack: o.sentBack,
   prompt: (alone = true) => (alone ? P.resumeAfterRestartPrompt(o) : [o.sentBack, P.resumeAfterRestartPrompt({ submitted: o.submitted })].filter(Boolean).join('\n\n')),
 });
+/** What an author is told when the user sent the work back without a word. */
+const IMPROVE = 'Please improve it further.';
+
 /** Where a resumed workflow starts: the stage, and what its first agent is told. 'done': every stage that is on is over. */
 type ResumeFrom = { stage: StageKey | 'verify' | 'done'; entry?: Entry };
 
@@ -785,7 +788,13 @@ export class Orchestrator {
       if (!run.stages.implement.rounds.at(-1)!.review) run.stages.implement.rounds.pop();
       return { stage: 'implement', entry: afterRestart({}) };
     }
-    if (!stage) return { stage: order.includes('verify') ? 'verify' : 'done' };
+    if (!stage) {
+      // Sent back by the verification, and nobody took it up since: planning was switched off while the planner was at it.
+      const last = Object.values(run.agents).filter((a) => a.stage && a.stage !== 'plan' && !a.parentId).at(-1);
+      const again = last?.stage === 'verify' && order.includes('implement') ? this.backToWork(run) : undefined;
+      if (again) return { stage: 'implement', entry: afterRestart({ sentBack: again.prompt(false), revise: again.prompt() }) };
+      return { stage: order.includes('verify') ? 'verify' : 'done' };
+    }
     if (stage === 'verify') {
       const st = run.stages.verify!;
       if (st.rounds.length && !st.rounds[st.rounds.length - 1].verification) st.rounds.pop();
@@ -4135,7 +4144,7 @@ export class Orchestrator {
       if (!skipPlan && (first || planEntry)) {
         await this.runStage(run, 'plan', planEntry);
         // After a re-plan the implementer gets the revised plan (also after resuming one, once it had implemented).
-        if (planEntry && (!from || run.stages.implement.rounds.length)) implEntry = { prompt: (alone) => P.implementRevisedPrompt(run.plan, alone) };
+        if (planEntry) implEntry = this.backToWork(run);
         planEntry = undefined;
       }
       const impl = skipImpl ? {} : await this.runStage(run, 'implement', implEntry);
@@ -4153,12 +4162,27 @@ export class Orchestrator {
       this.nextCycle(run);
       if (next === 'plan') {
         planEntry = { prompt: (alone) => P.replanPrompt(run.config, route.reason, P.verificationText(verification), !!route.rediagnose, alone) };
-      } else {
-        // No planning stage: the implementer also changes the approach.
-        const r = route.to === 'planner' ? { ...route, reason: `${route.reason} (there is no planning stage: change the approach yourself)` } : route;
-        implEntry = { prompt: (alone) => P.verifyFixPrompt(verification, r, undefined, alone) };
-      }
+      } else implEntry = this.backToWork(run);
     }
+  }
+
+  /**
+   * What brings the implementer back to work it had done: the revised plan, or when none came (the planner failed, or
+   * planning was switched off) what had asked for one, a review whose issue kept coming back or the goal verification.
+   */
+  private backToWork(run: WorkflowRun): Entry | undefined {
+    const { plan, implement, verify } = run.stages;
+    const main = Object.values(run.agents).filter((a) => a.stage && !a.parentId);
+    const since = main.slice(main.map((a) => a.stage === 'plan').lastIndexOf(false) + 1);
+    if (!implement.rounds.length) return undefined;
+    if (plan.rounds.some((r) => r.submission?.plan && since.some((a) => a.id === r.authorAgentId))) return { prompt: (alone) => P.implementRevisedPrompt(run.plan, alone) };
+    const last = implement.rounds.at(-1)!;
+    if (last.route?.to === 'planner' && last.review) return { prompt: (alone) => P.fixPrompt(last.review, undefined, alone) };
+    const { verification, route } = verify?.rounds.at(-1) ?? {};
+    if (!verification || !route || route.to === 'done') return undefined;
+    // No planning stage: the implementer also changes the approach.
+    const r = route.to === 'planner' ? { ...route, reason: `${route.reason} (there is no planning stage: change the approach yourself)` } : route;
+    return { prompt: (alone) => P.verifyFixPrompt(verification, r, undefined, alone) };
   }
 
   /** One more fix / re-plan cycle; stops the run as incomplete when a limit is reached. */
@@ -4570,6 +4594,8 @@ export class Orchestrator {
           stage.authorSessionId = undefined;
           this.log(run, L(`改由 ${this.providerName(cfg.author.provider)} 擔任${roleLabel(a.info.role)}`, `${this.providerName(cfg.author.provider)} takes over as ${roleLabel(a.info.role)}`), 'info', true);
         }
+        // (No planner reads it any more: whoever implements does.)
+        if (off()) this.tellNext(run, dec.text);
         note = dec.text ? `\n\nUSER NOTE: ${dec.text}` : '';
       }
 
@@ -4686,7 +4712,7 @@ export class Orchestrator {
           const dismissed = new Set(rulings.filter((x) => x.ruling === 'dismiss').map((x) => x.issue_id));
           const upheld = rulings.filter((x) => x.ruling === 'uphold');
           if (dismissed.size) review!.issues = review!.issues.filter((i) => !dismissed.has(i.id));
-          if (upheld.length) userFeedback = [userFeedback, `An independent adjudicator UPHELD these issues; fix them, do not rebut them again:\n${upheld.map((x) => `- ${x.issue_id}: ${x.reason}`).join('\n')}`].filter(Boolean).join('\n\n');
+          if (upheld.length && !off()) userFeedback = [userFeedback, `An independent adjudicator UPHELD these issues; fix them, do not rebut them again:\n${upheld.map((x) => `- ${x.issue_id}: ${x.reason}`).join('\n')}`].filter(Boolean).join('\n\n');
           if (!review!.issues.length) {
             review!.verdict = 'approve';
             review!.summary += L('（裁定者駁回了剩下的爭議問題）', ' (the adjudicator dismissed the remaining disputed issues)');
@@ -4729,6 +4755,11 @@ export class Orchestrator {
       }
       prevIssueKey = issueKey;
       pendingReview = review;
+    }
+    // What the user wrote for the planner who does not go on: for the implementer.
+    if (off() && userFeedback && userFeedback !== IMPROVE) {
+      this.keepWords(run, userFeedback);
+      this.tellNext(run, userFeedback);
     }
     if (off()) this.log(run, L('計畫階段已關閉：不再審查或修改計畫，接著實作', 'Planning was switched off: no more plan review or revision, on to the implementation'), 'info', true);
     stage.status = off() && !run.plan ? 'skipped' : 'approved';
@@ -4901,7 +4932,7 @@ export class Orchestrator {
       { id: 'abort', label: L('停止工作流', 'Stop the workflow') },
     ]);
     if (dec.optionId === 'abort') throw new Cancelled();
-    if (dec.optionId === 'revise') return { revise: dec.text || 'Please improve it further.' };
+    if (dec.optionId === 'revise') return { revise: dec.text || IMPROVE };
     this.tellNext(run, dec.text);
     return {};
   }
