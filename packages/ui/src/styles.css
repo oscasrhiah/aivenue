@@ -3441,6 +3441,7 @@ textarea.code {
 /* It starts with " · ": kept (a grid item would drop its leading space). */
 .wf-sum-folder {
   grid-column: 4;
+  text-align: left;
   white-space: pre;
 }
 
