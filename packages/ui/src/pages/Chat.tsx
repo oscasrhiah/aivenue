@@ -7,6 +7,7 @@ import { QuotaLine, SwitchChoices } from '../components/AccountSwitch';
 import { quotaLeft, quotaText, quotaUsers } from '../quota';
 import { profileForInputs, readability, type Reason } from '../../../core/src/readability';
 import { decideProblemText, decideProblems } from '../../../core/src/reviewDecide';
+import { heldBy } from '../../../core/src/quotaWait';
 import { goOn, navigate, pageNow, useWide } from '../App';
 import { AgentMap } from '../components/AgentMap';
 import { WorkDetailWindow, WorkPanel, type WorkDetail } from '../components/WorkPanel';
@@ -2041,7 +2042,11 @@ export function Chat({ id }: { id?: string }) {
                       ` 中斷時有 ${(run.waits ?? []).filter((w) => w.state === 'waiting').length} 個條件在等待：${(run.waits ?? []).filter((w) => w.state === 'waiting').map((w) => w.check.slice(0, 40)).join('、')}。接續時會交給 agent 用同一個 wait_id 繼續等，原本的逾時時間不變。`,
                       ` ${(run.waits ?? []).filter((w) => w.state === 'waiting').length} condition wait(s) were open; continuing hands them to the agents to keep waiting with the same wait_id and deadline.`,
                     )}
-                  {Object.entries(run.resets ?? {}).map(([id, r]) => t(` 中斷時在等 ${providerName(providers, id)} 的額度重置（${msgTime(r.at)}），接續後還沒到就繼續等。`, ` It was waiting for ${providerName(providers, id)}'s quota to reset (${msgTime(r.at)}); if that is still to come, it waits on.`))}
+                  {Object.entries(run.resets ?? {}).map(([id, r]) =>
+                    heldBy(run)?.account === id
+                      ? t(` 中斷時在等 ${providerName(providers, id)} 的額度重置（${msgTime(r.at)}），接續後還沒到就繼續等。`, ` It was waiting for ${providerName(providers, id)}'s quota to reset (${msgTime(r.at)}); if that is still to come, it waits on.`)
+                      : t(` 中斷時有子 agent 在等 ${providerName(providers, id)} 的額度重置（${msgTime(r.at)}）；接續後，派它的 agent 會馬上開始。`, ` A sub-agent was waiting for ${providerName(providers, id)}'s quota to reset (${msgTime(r.at)}); on Resume, the agent that started it begins at once.`),
+                  )}
                   {!!doneOutside && t(` 已做過的 ${doneOutside} 個對外動作不會重做。`, ` The ${doneOutside} external action(s) already done will not be repeated.`)}
                   {!!run.interruptedFrom && (
                     <div className="row gap" style={{ marginTop: 8 }}>

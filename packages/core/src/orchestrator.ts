@@ -96,7 +96,7 @@ import { fromNote, fromRuling, fromUserMessage, fromVerification, goalVersionOf,
 import { classifyTool } from './providers/parsers';
 import { L } from './i18n';
 import { LIMIT_PATTERN, quotaWindowKey, quotaWindowName, type UsageTracker } from './usage';
-import { lastReset, readingOf, resetsAt, resetTime, usedUp, whileWaiting, withWait } from './quotaWait';
+import { heldBy, lastReset, readingOf, resetsAt, resetTime, usedUp, whileWaiting, withWait } from './quotaWait';
 import type { CapabilityStore, ResolvedMcpServer } from './capabilities';
 import { attachmentsBlock, isImage, type AttachmentStore } from './attachments';
 import { profileForInputs } from './readability';
@@ -877,7 +877,8 @@ export class Orchestrator {
   /**
    * At startup: workflows that were running (or waiting for an answer) when Aivenue closed go on by themselves; paused
    * ones wait for the user. Only recent interruptions (a day), the newest message of each conversation, at most three
-   * resumes each, so a crash does not loop. One the user let wait for a quota reset goes on however long ago that was.
+   * resumes each, so a crash does not loop. One held up by a quota reset the user chose to wait for goes on waiting however
+   * long ago that was: no agent of it starts before then. (Where only a sub-agent waits, the agent that started it would.)
    * One opened from the older copy of its record waits for the user: what it did after that is not known.
    */
   autoResume(): string[] {
@@ -889,7 +890,7 @@ export class Orchestrator {
     const resumed: string[] = [];
     for (const r of latest.values()) {
       if (r.status !== 'interrupted' || !r.interruptedFrom || r.interruptedFrom === 'paused' || r.fromCopy) continue;
-      if (!r.resets && (now() - (r.interruptedAt ?? 0) > 24 * 3600000 || (r.resumes ?? 0) >= 3)) continue;
+      if (!this.heldFor(r) && (now() - (r.interruptedAt ?? 0) > 24 * 3600000 || (r.resumes ?? 0) >= 3)) continue;
       try {
         this.resumeInterrupted(r.id);
         resumed.push(r.id);
@@ -1703,6 +1704,8 @@ export class Orchestrator {
   private wentOnWith = new Map<string, { run: string; at: number }>();
   /** Agents whose turn ended because the sub-agent they wait for waits for a quota reset: that sub-agent's id. */
   private heldForChild = new Map<string, string>();
+  /** While they stand still for it, the account that is waited for: that sub-agent's, or the one it stands still for itself. */
+  private waitedFor = new Map<string, string>();
 
   /**
    * Wait for an account's quota to reset at `at`, as the user chose: a card with the question's other options stays open,
@@ -1810,12 +1813,14 @@ export class Orchestrator {
     const child = run.agents[this.heldForChild.get(info.id) ?? ''];
     this.heldForChild.delete(info.id);
     if (!child?.resetsAt) return;
-    const account = child.provider;
+    const account = this.waitedFor.get(child.id) ?? child.provider;
     const saved = () => run.resets?.[account];
+    this.waitedFor.set(info.id, account);
     if (saved() && !info.parentId) saved()!.agentId ??= info.id;
     this.standStill(info, child.resetsAt);
     this.touch(run);
     while (child.resetsAt && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.hasNews(info) && !this.agentNotes.has(info.id)) await sleep(500);
+    this.waitedFor.delete(info.id);
     this.standStill(info, undefined);
     if (saved()?.agentId === info.id) saved()!.agentId = undefined;
     this.touch(run);
@@ -1855,11 +1860,7 @@ export class Orchestrator {
   }
 
   /** The account whose reset a main agent of an interrupted workflow waits for: nothing of the workflow starts before then. */
-  private heldFor(run: WorkflowRun): { account: string; at: number; info: AgentRunInfo } | undefined {
-    if (run.status !== 'interrupted') return undefined;
-    for (const [account, { at, agentId }] of Object.entries(run.resets ?? {})) if (agentId && run.agents[agentId]) return { account, at, info: run.agents[agentId] };
-    return undefined;
-  }
+  private heldFor = (run: WorkflowRun) => (run.status === 'interrupted' ? heldBy(run) : undefined);
 
   /**
    * Resumed while a main agent waited for a quota reset: the rest of that comes first, with the card as before, as far as

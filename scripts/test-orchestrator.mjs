@@ -3524,6 +3524,44 @@ test('等重置的子 agent 被停止、上層已經結束、或交接後工作�
   }
 });
 
+test('重新啟動時只有子 agent 在等重置：主 agent 照一般規則，中斷超過一天或已經自己接續三次就不會自己開始；主 agent 等的子 agent 又在等另一個子 agent 時，照樣先等完', async () => {
+  const day = 24 * HOUR;
+  for (const [put, goesOn] of [[{ stoppedAt: Date.now() - 3 * day, updatedAt: Date.now() - 3 * day }, false], [{ resumes: 3 }, false], [{}, true]]) {
+    const s = reopen(await waitingChild([async (o, secret, a) => (await spawnChild(o, secret), stoppedTurn(a))]), { resumable: true }, { put: () => put });
+    assert.deepEqual([s.r.resets.fake.agentId, s.r.resets.fake.at], [undefined, s.q.at], 'only a sub-agent waits');
+    const calls = fakeAgents(s.orch, { executor: [async (_o, _s, a) => stoppedTurn(a)] });
+    assert.deepEqual(s.orch.autoResume(), goesOn ? [s.id] : []);
+    if (goesOn) await until(() => calls.length);
+    assert.deepEqual([calls.length, s.r.status], goesOn ? [1, 'running'] : [0, 'interrupted']);
+    if (goesOn) s.orch.cancel(s.id);
+  }
+
+  // The implementer (fake2) waits for its sub-agent (fake3), and that one for its own, whose account (fake) is at its cap.
+  const { q, windows } = quota(85);
+  const ids = ['fake', 'fake2', 'fake3'];
+  const s = setup({ resumable: true, ids, caps: { fake: { '300:': 80 } }, windows });
+  const waitsFor = (provider) => async (o, secret, a) => {
+    const { subagent_id } = JSON.parse(await o.callTool(secret, 'spawn_subagent', { provider, task: `read with ${provider}` }));
+    while (JSON.parse(await o.callTool(secret, 'wait_subagent', { subagent_id, timeout_sec: 1 })).status !== 'waiting');
+    return stoppedTurn(a, `s-${provider}`);
+  };
+  fakeAgents(s.orch, { executor: [waitsFor('fake3')], subagent: [waitsFor('fake')] });
+  const id = s.orch.start(config(s.cwd, { ...noPlan, implement: { enabled: true, author: { provider: 'fake2' }, reviewer: null, maxRounds: 1, humanGate: false }, subagents: { enabled: true, allowed: ['fake', 'fake3'], maxDepth: 2, maxConcurrent: 3 } })).id;
+  const r = await waitPending(s.orch, id);
+  s.orch.decide(id, r.pending.id, 'wait');
+  const main = () => Object.values(r.agents).find((a) => a.role === 'executor');
+  await until(() => main().resetsAt);
+  assert.equal(r.resets.fake?.agentId, main().id);
+  const n = reopen({ ...s, id, r, q, windows }, { resumable: true, ids }, { put: () => ({ stoppedAt: Date.now() - 3 * day }) });
+  const began = [];
+  // (The Aivenue that closes still ends its turns, with their signal aborted.)
+  fakeAgents(n.orch, { executor: [async (_o, _s, a) => (a.signal.aborted || began.push(a.spec.id), stoppedTurn(a))] });
+  assert.deepEqual(n.orch.autoResume(), [id]);
+  await new Promise((res) => setTimeout(res, 100));
+  assert.deepEqual([n.r.pending?.auto?.at, began], [q.at, []]);
+  n.orch.cancel(id);
+});
+
 // ---------- 工作流用掉多少額度：開始與結束時的讀數 ----------
 
 /** Accounts with a made-up quota; `last`: the hub's last reading of each, `at`: when a new one is from, `asked`: whose quota was read anew. */

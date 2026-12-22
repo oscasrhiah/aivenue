@@ -21,6 +21,15 @@ export function resetTime(at: number, now = Date.now()): string {
 /** When the quota resets that a workflow waits for, after which it goes on by itself. Undefined: it does not wait for one, or some agent works meanwhile. */
 export const resetsAt = (run: Pick<WorkflowRun, 'status' | 'pending' | 'agents'>): number | undefined => (run.status === 'running' && run.pending?.auto && !Object.values(run.agents).some((a) => a.status === 'running') ? run.pending.auto.at : undefined);
 
+/**
+ * The account whose reset holds up a whole workflow, as it is saved with it: a main agent waits for that, and nothing else
+ * of the workflow starts before then. Undefined where only a sub-agent waits: the agent that started it works.
+ */
+export function heldBy(run: Pick<WorkflowRun, 'resets' | 'agents'>): { account: string; at: number; info: AgentRunInfo } | undefined {
+  for (const [account, { at, agentId }] of Object.entries(run.resets ?? {})) if (agentId && run.agents[agentId]) return { account, at, info: run.agents[agentId] };
+  return undefined;
+}
+
 /** When an agent's turn began, for how long it worked by `at`: later by the time it stood still for that. */
 export const workedFrom = (a: Pick<AgentRunInfo, 'startedAt' | 'idle'>, at = Date.now()): number | undefined => a.startedAt && a.startedAt + (a.idle?.ms ?? 0) + (a.idle?.since ? Math.max(0, at - a.idle.since) : 0);
 

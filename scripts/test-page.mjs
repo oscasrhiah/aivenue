@@ -413,6 +413,15 @@ test('等額度重置的對話：標題列和清單的那一列寫等到幾點�
   assert.ok(await p.at('document.documentElement.scrollWidth <= 290'));
 });
 
+test('中斷的對話寫出它在等誰的額度重置，接續後會怎樣：整個工作流在等的，還沒到就繼續等；只有子 agent 在等的，派它的 agent 會馬上開始', onPage, async () => {
+  const at = new Date(NOW + 5 * DAY).setHours(9, 0, 0, 0);
+  const main = { id: 'a', workflowId: 'i', role: 'executor', provider: 'codex', stage: 'implement', round: 1, depth: 0, status: 'cancelled', task: '', startedAt: NOW, endedAt: NOW, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] } };
+  const p = await open({ providers: PROVIDERS, runs: [chat('i', '把匯出改成 CSV', { run: { status: 'interrupted', interruptedFrom: 'running', agents: { a: main }, stages: LIVE.stages, resets: { codex: { at, agentId: 'a' }, claude: { at } } } })] }, { hash: '#/run/i' });
+  const said = await p.until("[...document.querySelectorAll('.note.warn')].map((n) => n.textContent).find((x) => x.includes('已中斷'))");
+  assert.match(said, /中斷時在等 Codex 的額度重置（[\d/]+ 09:00），接續後還沒到就繼續等。/);
+  assert.match(said, /中斷時有子 agent 在等 Claude Code 的額度重置（[\d/]+ 09:00）；接續後，派它的 agent 會馬上開始。/);
+});
+
 test('設定的用量頁剛讀到的額度，回到新對話就是同一個數字：輸入框下的額度提醒和供應商清單都是', onPage, async () => {
   const draft = { cwd: '/work/app', plan: { ...stage, enabled: false }, implement: stage, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' } };
   const none = { runs: 0, input: 0, output: 0, cached: 0, costUsd: 0, errors: 0 };
