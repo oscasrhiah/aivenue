@@ -602,6 +602,126 @@ test('停止一個 agent，它還在結束時又按一次：只停一次，紀�
   await finished(orch, id);
 });
 
+/** Only an implementer. */
+const onlyWork = { verify: undefined, plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false }, implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 5, humanGate: false } };
+const whenCut = async (opts, sessionId = 's1') => {
+  await new Promise((res) => (opts.signal.aborted ? res() : opts.signal.addEventListener('abort', () => res(), { once: true })));
+  return { lastSeq: 1, exitCode: null, resumed: false, finalText: '', error: '已停止', sessionId };
+};
+
+test('暫停時停止一個 agent：當下就停止，工作流留在暫停；按「繼續」後不會再啟動它，改問你接下來怎麼做，暫停時寫的話交給重試的 agent', async () => {
+  const { orch, cwd } = setup({ resumable: true });
+  const prompts = [];
+  fakeAgents(orch, { executor: [(_o, _s, opts) => (prompts.push(opts.prompt), whenCut(opts)), async (o, secret, opts) => (prompts.push(opts.prompt), void (await o.callTool(secret, 'submit_work', { summary: 'x' })))] });
+  const id = orch.start(config(cwd, onlyWork)).id;
+  const r = orch.runs.get(id);
+  await until(() => prompts.length);
+  orch.pause(id);
+  const [a] = Object.values(r.agents);
+  await until(() => a.status === 'paused');
+  orch.stopAgent(id, a.id);
+  await until(() => a.status === 'cancelled', 1000);
+  await new Promise((res) => setTimeout(res, 100));
+  assert.deepEqual([r.status, r.pending, prompts.length, !!a.endedAt], ['paused', undefined, 1, true]);
+  orch.resume(id, 'use sqlite');
+  await until(() => r.pending);
+  assert.match(r.pending.message, /沒有產出結果|produced no result/);
+  assert.equal(prompts.length, 1, 'no CLI for the stopped agent');
+  orch.decide(id, r.pending.id, 'retry');
+  assert.equal((await settle(orch, id)).status, 'completed');
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /use sqlite/);
+});
+
+test('agent 在等你回答時停止它：問題收起來、它當下就停止，不會再啟動；排在後面的問題照樣問得到，主要 agent 停止時它的子 agent 的問題也收起來', async () => {
+  const { orch, cwd } = setup({ resumable: true });
+  const asked = async (o, secret, opts, question) => (await o.callTool(secret, 'ask_user', { question, options: ['A', 'B'] }), { ...(await whenCut(opts)), error: undefined, finalText: 'I asked the user.' });
+  const calls = fakeAgents(orch, {
+    executor: [
+      async (o, secret, opts) => {
+        for (const task of ['one', 'two']) await o.callTool(secret, 'spawn_subagent', { provider: 'fake2', task });
+        return whenCut(opts);
+      },
+      (o, secret, opts) => asked(o, secret, opts, 'from the implementer'),
+    ],
+    subagent: [(o, secret, opts) => asked(o, secret, opts, `from a sub-agent`)],
+  });
+  const id = orch.start(config(cwd, { ...onlyWork, subagents: { enabled: true, allowed: ['fake2'], maxDepth: 1, maxConcurrent: 3 } })).id;
+  const r = orch.runs.get(id);
+  await until(() => /from a sub-agent/.test(r.pending?.message ?? ''));
+  const subs = Object.values(r.agents).filter((x) => x.role === 'subagent');
+  await until(() => subs.every((x) => x.status === 'paused'));
+  const first = r.pending.id;
+  orch.stopAgent(id, subs[0].id);
+  // The question of the other one is next.
+  await until(() => r.pending && r.pending.id !== first && subs[0].status === 'cancelled');
+  assert.deepEqual([r.status, subs[1].status], ['waiting_human', 'paused']);
+  // The implementer is stopped: the sub-agent's question goes with it, and what next is asked.
+  const [main] = Object.values(r.agents);
+  orch.stopAgent(id, main.id);
+  await until(() => /沒有產出結果|produced no result/.test(r.pending?.message ?? ''));
+  assert.deepEqual([main.status, subs[1].status], ['cancelled', 'cancelled']);
+  orch.decide(id, r.pending.id, 'retry');
+  // Now the implementer itself waits for the answer, in a turn its CLI ended without an error.
+  await until(() => /from the implementer/.test(r.pending?.message ?? ''));
+  const again = Object.values(r.agents).at(-1);
+  await until(() => again.status === 'paused');
+  orch.stopAgent(id, again.id);
+  await until(() => again.status === 'cancelled' && /沒有產出結果|produced no result/.test(r.pending?.message ?? ''), 2000);
+  assert.equal(r.stages.implement.rounds.at(-1).submission, undefined, 'the text beside its question is not its result');
+  assert.equal(calls.length, 4);
+  orch.cancel(id);
+  await finished(orch, id);
+});
+
+test('agent 排在共用內容的壓縮後面時：停止就不會啟動；暫停就等到按「繼續」才啟動', async () => {
+  for (const what of ['stop', 'pause']) {
+    const { orch, cwd } = setup({ resumable: true });
+    let compacting = false;
+    let finish;
+    const started = [];
+    const calls = fakeAgents(orch, {
+      planner: [
+        async (o, secret) => {
+          for (let i = 0; i < 8; i++) await o.callTool(secret, 'post_note', { kind: 'fact', text: `note ${i} ${`folder ${i} needs the server first; `.repeat(60)}` });
+          await o.callTool(secret, 'submit_plan', defaults.planner.args);
+        },
+      ],
+      executor: [async (o, secret) => (started.push(o.runs.get(id).status), void (await o.callTool(secret, 'submit_work', { summary: 'x' })))],
+    });
+    const run = globalThis.__fakeAgent;
+    globalThis.__fakeAgent = async (o) => {
+      if (o.bridge) return run(o);
+      compacting = true;
+      await new Promise((res) => ((finish = res), o.signal.addEventListener('abort', res)));
+      return { lastSeq: 1, exitCode: null, resumed: false, finalText: '', error: '已停止' };
+    };
+    const plan = { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false };
+    const id = orch.start(config(cwd, { ...onlyWork, plan, context: { capacity: 2000, compactAt: 0.5, compactor: { provider: 'fake2' } } })).id;
+    const r = orch.runs.get(id);
+    await until(() => compacting);
+    const a = Object.values(r.agents).find((x) => x.role === 'executor');
+    assert.equal(a.status, 'queued');
+    if (what === 'stop') {
+      orch.stopAgent(id, a.id);
+      await until(() => a.status === 'cancelled' && r.pending, 1000);
+      finish();
+      await new Promise((res) => setTimeout(res, 100));
+      assert.deepEqual(started, []);
+      orch.cancel(id);
+    } else {
+      orch.pause(id);
+      await new Promise((res) => setTimeout(res, 200));
+      assert.deepEqual([started, r.status], [[], 'paused']);
+      orch.resume(id);
+      assert.equal((await settle(orch, id)).status, 'completed');
+      assert.deepEqual(started, ['running']);
+    }
+    await finished(orch, id);
+    assert.equal(calls.filter((c) => c === 'planner').length, 1);
+  }
+});
+
 test('使用者停止、重跑 sub agent：上層 agent 收到通知並改收新的結果', async () => {
   const { orch, cwd } = setup();
   const seen = [];
@@ -1180,6 +1300,35 @@ test('等待背景程序時使用者停止工作流：不再等待，工作流�
     const r = await settle(orch, runId, 15000);
     assert.equal(r.status, 'cancelled');
     assert.ok(Date.now() - t0 < 8000, 'still waited after the stop');
+  } finally {
+    try {
+      process.kill(pid);
+    } catch {}
+  }
+});
+
+test('等待背景程序時停止那個 agent：它說在等的那段話不算成果，改問你接下來怎麼做', async () => {
+  const { orch, cwd } = setup({ resumable: true });
+  let pid;
+  const calls = fakeAgents(orch, {
+    executor: [
+      async (o, secret) => {
+        pid = shortJob(cwd, 'long.log', 'never', 60000);
+        await o.callTool(secret, 'track_process', { pid, purpose: 'long job', cleanup: 'agent', log: 'long.log', notify_when_done: true });
+        return { lastSeq: 1, exitCode: 0, resumed: false, finalText: 'waiting', sessionId: 's1' };
+      },
+    ],
+  });
+  try {
+    const id = orch.start(config(cwd, onlyWork)).id;
+    const r = orch.runs.get(id);
+    const a = await until(() => Object.values(r.agents).find((x) => /等待背景程序結束|Waiting for background job/.test(x.waiting ?? '')));
+    orch.stopAgent(id, a.id);
+    await settle(orch, id);
+    assert.deepEqual([r.status, a.status, calls.length], ['waiting_human', 'cancelled', 1]);
+    assert.match(r.pending.message, /沒有產出結果|produced no result/);
+    orch.cancel(id);
+    await finished(orch, id);
   } finally {
     try {
       process.kill(pid);
