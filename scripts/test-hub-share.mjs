@@ -21,6 +21,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 /** A provider list with one stand-in that is always ready. */
 const FAKE_REGISTRY = `
+import { childPath } from '../proc';
 const spec = (id) => ({ id, name: id, command: id, run: { args: [] }, output: 'text' });
 export const accountEnv = () => ({});
 export const installLine = (name, cmd) => cmd;
@@ -35,8 +36,8 @@ export class ProviderRegistry {
   specs() { return ['fake'].map(spec); }
   get(id) { return id === 'fake' ? spec(id) : undefined; }
   defaults() { return {}; }
-  async checkAll() {}
-  async checkAuth() { return { state: 'logged_in', checkedAt: 1 }; }
+  async checkAll() { globalThis.__searched = childPath(); }
+  async checkAuth() { globalThis.__searched = childPath(); return { state: 'logged_in', checkedAt: 1 }; }
   async settledAuth() { return { state: 'logged_in', checkedAt: 1 }; }
   quotaCaps() { return {}; }
   setQuotaCap() {}
@@ -45,6 +46,8 @@ export class ProviderRegistry {
   async runAuth() {}
   forgetModels() {}
   follow() { return false; }
+
+  async setProgram(id, file) { (globalThis.__programs ??= []).push([id, file]); }
 }`;
 /** GitHub status without running git or gh. */
 const FAKE_GITHUB = `
@@ -374,10 +377,12 @@ test('關閉一個視窗：其他視窗的工作照常進行；那個視窗沒�
     const id = await vb.call('workflows.start', { config: cfg(b.cwd) });
     await until(() => fake.turns.length === 1, 'the agent to start');
     // A asked the hub for a folder dialog of its own and closes before answering it.
-    const slow = await openChannel(ep, 'win-c', { pickFolder: () => new Promise(() => {}) });
+    let open;
+    const opened = new Promise((r) => (open = r));
+    const slow = await openChannel(ep, 'win-c', { pickFolder: () => (open(), new Promise(() => {})) });
     const vc = new View(ep, 'win-c');
     const dialog = vc.call('host.pickFolder');
-    await sleep(100);
+    await opened;
     slow.close();
     await assert.rejects(dialog, /已經關閉|has closed/);
     // Window A closes (its view and its channel) while B's work runs.
@@ -1061,6 +1066,58 @@ test('外部效果的操作：「已開始」寫不進操作紀錄時不執行�
   } finally {
     nfs.renameSync = realRename;
     await h.hub.close();
+  }
+});
+
+test('指定 CLI 的程式：選檔視窗開在發出操作的那個視窗，關掉不選就什麼都不變；瀏覽器用填的路徑；兩者都沒有是改回自動尋找', async () => {
+  const dir = tmp('program');
+  const { hub, ep } = await sharedHub(dir);
+  globalThis.__programs = [];
+  try {
+    const picks = [['C:\\tools\\codex.exe'], undefined];
+    const other = await windowOf(ep, 'win-b', path.join(dir, 'projB'));
+    const ch = await openChannel(ep, 'win-a', { pickFiles: () => picks.shift() });
+    const v = new View(ep, 'win-a');
+    await v.call('providers.setProgram', { id: 'codex', pick: true });
+    await v.call('providers.setProgram', { id: 'codex', pick: true });
+    await v.call('providers.setProgram', { id: 'codex', path: '/opt/codex' });
+    await v.call('providers.setProgram', { id: 'codex' });
+    assert.deepEqual(globalThis.__programs, [['codex', 'C:\\tools\\codex.exe'], ['codex', '/opt/codex'], ['codex', undefined]]);
+    assert.equal(picks.length, 0, 'asked twice');
+    assert.deepEqual(other.asked, [], 'not in the other window');
+    v.close();
+    ch.close();
+    other.ch.close();
+  } finally {
+    await hub.close();
+  }
+});
+
+test('重新檢查供應商時重讀 PATH：Aivenue 開著時加進 PATH 的資料夾，整頁或單獨一家重新檢查就找得到，不用重新啟動', async () => {
+  // What Windows keeps in its registry, or the login shell on Linux, played by the program that is asked for it.
+  const cp = createRequire(import.meta.url)('node:child_process');
+  const real = cp.execFileSync;
+  let folder = path.resolve('/tools/one');
+  cp.execFileSync = function (file, args) {
+    if (file === 'reg') return `\r\n    Path    REG_SZ    ${folder}\r\n`;
+    if (args?.[0] === '-ilc') return `__AIVENUE__${folder}__AIVENUE__`;
+    return real.apply(this, arguments);
+  };
+  const dir = tmp('path');
+  const { hub, ep } = await sharedHub(dir);
+  try {
+    const w = await windowOf(ep, 'win-a', path.join(dir, 'projA'));
+    const v = new View(ep, w.id);
+    for (const [name, params] of [['one', {}], ['two', {}], ['three', { id: 'fake' }]]) {
+      folder = path.resolve('/tools', name);
+      await v.call('providers.refresh', params);
+      assert.ok(globalThis.__searched.split(path.delimiter).includes(folder), `${folder}: ${globalThis.__searched}`);
+    }
+    v.close();
+    w.ch.close();
+  } finally {
+    cp.execFileSync = real;
+    await hub.close();
   }
 });
 

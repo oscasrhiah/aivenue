@@ -41,6 +41,7 @@ export const NOT_REPLAYED = new Set([
   'capabilities.addPreset',
   'skills.import',
   // a dialog or a window opened again
+  'providers.setProgram',
   'host.pickFolder',
   'attachments.pick',
   'host.openPath',

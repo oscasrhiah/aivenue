@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
+import { gone } from './lib/wait.mjs';
 import { test } from './lib/test-shard.mjs';
 
 // scripts/run-tests.mjs and scripts/lib/test-shard.mjs: a file split across processes reports the same tests, with
@@ -58,6 +61,64 @@ test('平行測試：只有獨佔測試的檔案直接進獨佔階段，直接�
     assert.deepEqual(got.totals, want.totals, `${jobs} jobs, ${shards ?? 'auto'} shards: totals`);
     assert.deepEqual(got.statuses, want.statuses, `${jobs} jobs, ${shards ?? 'auto'} shards: each test`);
   }
+});
+
+// The run's own temporary folder is made in the system's, here a folder these tests can look into.
+const systemTemp = (over = {}) => {
+  const dir = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'av-'));
+  const env = { ...Object.fromEntries(Object.entries(clean()).filter(([k]) => !/^(temp|tmp|tmpdir)$/i.test(k))), TEMP: dir, TMP: dir, TMPDIR: dir, AIVENUE_TEST_JOBS: '2', ...over };
+  return { dir, env };
+};
+const fixtures = path.join('scripts', 'lib', 'fixtures');
+
+test('平行測試：測試留在暫存資料夾的東西跟著這一輪一起刪掉，有測試失敗時也一樣；別的程式的檔案不動', () => {
+  const { dir, env } = systemTemp({ AIVENUE_TEST_VERBOSE: '1' });
+  fs.writeFileSync(path.join(dir, 'mine.txt'), 'of another program');
+  const r = spawnSync(process.execPath, [path.join('scripts', 'run-tests.mjs'), path.join(fixtures, 'leaves-folders.mjs')], { encoding: 'utf8', env });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.deepEqual(totals(r.stdout.slice(r.stdout.lastIndexOf('ℹ tests'))), { tests: 2, pass: 1, fail: 1, skipped: 0, todo: 0 });
+  // Both tests wrote into one folder of the run's own (their output, printed twice for the one that failed, names it).
+  const left = [...r.stdout.matchAll(/left (.+)$/gm)].map((m) => path.dirname(m[1].trim()));
+  assert.equal(new Set(left).size, 1, left.join('\n'));
+  assert.equal(path.dirname(left[0]), dir);
+  assert.deepEqual(fs.readdirSync(dir), ['mine.txt']);
+  assert.doesNotMatch(r.stdout, /still in use/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('平行測試：測試留下還在執行的程式時，刪不掉的用一行說明，結果照常', { skip: process.platform !== 'win32' && 'only Windows keeps the folder of a running program' }, () => {
+  const { dir, env } = systemTemp({ AIVENUE_FIXTURE: 'program' });
+  env.AIVENUE_FIXTURE_OUT = path.join(dir, 'pid.txt');
+  const r = spawnSync(process.execPath, [path.join('scripts', 'run-tests.mjs'), path.join(fixtures, 'leaves-running.mjs')], { encoding: 'utf8', env });
+  process.kill(Number(fs.readFileSync(env.AIVENUE_FIXTURE_OUT, 'utf8')));
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const said = r.stdout.trimEnd().split('\n').at(-1);
+  assert.match(said, /^not removed, still in use: 1 of the tests' folders in .+avt-/);
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+});
+
+test('平行測試：中途按 Ctrl+C 時先結束正在跑的測試，再刪掉暫存資料夾', async () => {
+  const { dir, env } = systemTemp();
+  const pid = path.join(dir, 'pid.txt');
+  const stop = path.join(dir, 'stop.txt');
+  // Windows cannot send Ctrl+C to one process: there the runner is told from inside, as node tells it on a real one.
+  const inside = `data:text/javascript,${encodeURIComponent(`import fs from 'node:fs'; const t = setInterval(() => { if (fs.existsSync(${JSON.stringify(stop)})) { clearInterval(t); process.emit('SIGINT', 'SIGINT'); } }, 50); t.unref();`)}`;
+  const child = spawn(process.execPath, ['--import', inside, path.join('scripts', 'run-tests.mjs'), path.join(fixtures, 'leaves-running.mjs')], { env: { ...env, AIVENUE_FIXTURE_OUT: pid }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '';
+  for (const s of [child.stdout, child.stderr]) s.setEncoding('utf8').on('data', (d) => (out += d));
+  const ended = new Promise((r) => child.on('close', r));
+  const end = Date.now() + 20000;
+  while (!fs.existsSync(pid) || !fs.readFileSync(pid, 'utf8')) {
+    assert.ok(Date.now() < end, `the test did not start: ${out}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  if (process.platform === 'win32') fs.writeFileSync(stop, '');
+  else child.kill('SIGINT');
+  assert.equal(await ended, 130, out);
+  assert.ok(await gone(Number(fs.readFileSync(pid, 'utf8'))), 'the test that was running is ended');
+  assert.deepEqual(fs.readdirSync(dir).filter((n) => !n.endsWith('.txt')), []);
+  assert.doesNotMatch(out, /still in use|ℹ tests/);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('平行測試：拆分數或同時程序數不是正整數時直接失敗並說明，不會漏跑測試卻回報成功', () => {

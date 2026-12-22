@@ -6,6 +6,8 @@ import * as readline from 'node:readline';
 import type { AgentEvent, ArgGroup, ModeKey, PermissionLevel, ProviderSpec } from './types';
 import { capture, cliEnv, killTree, resolveCommand, spawnCli, specCommand, takesEffort } from './proc';
 import { createParser, type EventDraft } from './providers/parsers';
+import { cliVersion } from './providers/registry';
+import { maskText } from './bundle';
 import { L } from './i18n';
 import type { ResolvedMcpServer } from './capabilities';
 import type { CliPool, PooledCli } from './cliPool';
@@ -55,7 +57,7 @@ export interface RunAgentOptions {
    * session; `onReuse` is called with the session of an already-running process when one is reused,
    * `onClose` when a kept process finally closes.
    */
-  keepAlive?: { pool: CliPool; secret: string; onReuse: (secret: string) => void; onClose: (secret: string) => void; /** The workflow using it (kept while it runs). */ owner?: string };
+  keepAlive?: { pool: CliPool; secret: string; onReuse: (secret: string) => void; onClose: (secret: string) => void; /** The workflow using it (kept while it runs). */ owner?: string; /** How long a CLI whose output is not understood may say nothing before it is let go (ms). */ quietMs?: number };
   /** A text-only call (the context compactor): no built-in tools, where the CLI can turn them off (spec.run.noTools). */
   noTools?: boolean;
   /** It only answers a question, beside the agent that asked: it must not edit (answerLevel). */
@@ -114,6 +116,8 @@ export interface RunAgentResult {
   keptAlive?: boolean;
   /** The model answered this turn (a message, thought, tool call or result): its conversation holds the prompt. */
   answered?: boolean;
+  /** The CLI printed something and not one line of it was understood: what to say when the turn brought no result either. */
+  unreadable?: string;
 }
 
 export function renderGroups(groups: ArgGroup[] | undefined, tokens: Record<string, string | undefined>): string[] {
@@ -247,7 +251,7 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
     return e.seq;
   };
   if (!resolved) {
-    const error = L(`找不到 ${spec.name} 的執行檔「${spec.command}」，請先在「供應商」頁面安裝`, `Cannot find the ${spec.name} executable "${spec.command}". Install it on the Providers page first.`);
+    const error = L(`找不到 ${spec.name} 的執行檔「${spec.command}」，請到設定的「供應商與帳號」安裝，或指定它的程式`, `Cannot find the ${spec.name} executable "${spec.command}". Install it under Providers & accounts in Settings, or choose its program there.`);
     emit({ kind: 'error', text: error });
     return { lastSeq: seq, exitCode: null, finalText: '', error, resumed: false };
   }
@@ -426,8 +430,12 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
   });
 
   let turnEnded: (() => void) | undefined;
+  // (A kept CLI was understood in an earlier turn: the same program.)
+  let understood = !!pooled;
   const parser = createParser(spec.output, {
     emit: (d) => {
+      // (OpenCode's session id comes with every line, whatever the line says: that alone is not a line understood.)
+      if (d.kind !== 'stderr' && !(d.kind === 'session' && spec.output === 'opencode-json')) understood = true;
       const s = emit(d);
       // In keep-alive mode the process does not exit after a turn: its result event ends the turn.
       if (d.kind === 'result' || d.kind === 'error') turnEnded?.();
@@ -441,6 +449,30 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
       o.onEvent(e, true);
     },
   }, o.cwd);
+  /** The first lines, as long as not one was understood. */
+  const first: string[] = [];
+  const readLine = (l: string) => {
+    try {
+      parser.line(l);
+    } catch (err) {
+      emit({ kind: 'stderr', text: `[parser] ${(err as Error).message}: ${l.slice(0, 200)}` });
+    }
+    if (!understood && l.trim() && first.length < 3) first.push(l.trim());
+  };
+  /** Unknown lines alone are no error: this is only said when the turn also brought no result (RunAgentResult.unreadable). */
+  const unreadable = async (): Promise<string | undefined> => {
+    if (understood || !first.length || o.signal.aborted) return undefined;
+    // Asked now: a CLI that updated itself since the last check is just what changes its output.
+    const version = await cliVersion(specCommand(spec));
+    // Hidden before it is cut short: half a key would no longer look like one.
+    const secrets = [...Object.values({ ...o.auth?.env, ...o.bridge?.env }), ...servers.flatMap((s) => [...s.secretEnv.map((k) => s.env[k]), ...s.secretHeaders.map((h) => s.headers[h])])].filter((v) => v?.length >= 8);
+    const head = first.map((l) => {
+      const s = maskText(secrets.reduce((t, v) => t.split(v).join('[masked]'), l)).text;
+      return s.length > 120 ? `${s.slice(0, 120)}…` : s;
+    });
+    const name = version ? `${spec.name} ${version}` : spec.name;
+    return L(`這一版 CLI 的輸出格式可能變了（${name}），Aivenue 看不懂它印出的內容。開頭幾行：${head.join(' / ')}`, `This CLI version's output format may have changed (${name}): Aivenue could not read what it printed. Its first lines: ${head.join(' / ')}`);
+  };
 
   if (persistent) {
     if (pooled && mcpFile) fs.rm(mcpFile, { force: true }, () => undefined);
@@ -476,12 +508,14 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
       entry.child.stdin?.on('error', () => undefined);
     }
     let stderrTail = '';
+    // A turn of a kept CLI is over with an event that is understood; the CLI itself does not end. One that printed
+    // something, none of it understood, and then nothing for a while is told that no other message comes: it finishes the
+    // turn if it still works on it, ends, and the turn says that its output could not be read, instead of waiting for ever.
+    let quiet: NodeJS.Timeout | undefined;
     entry.onLine = (l) => {
-      try {
-        parser.line(l);
-      } catch (err) {
-        emit({ kind: 'stderr', text: `[parser] ${(err as Error).message}: ${l.slice(0, 200)}` });
-      }
+      readLine(l);
+      clearTimeout(quiet);
+      if (!understood) quiet = setTimeout(() => entry.child.stdin?.end(), keep.quietMs ?? 20_000);
     };
     entry.onStderr = (l) => {
       if (!l.trim()) return;
@@ -506,11 +540,12 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
       entry.child.stdin?.write(persistent.stdinTemplate.replace('{promptJson}', () => JSON.stringify(prompt)) + '\n');
     });
     turnEnded = undefined;
+    clearTimeout(quiet);
     const sessionId = parser.sessionId ?? (canResume ? o.resumeSessionId : tokens.newSessionId);
     let error = parser.error;
     if (o.signal.aborted) error = L('已停止', 'Stopped');
     else if (outcome.exited && outcome.code !== 0 && !error) error = `${L('結束代碼', 'Exit code')} ${outcome.code}${stderrTail ? `: ${stderrTail.trim().split('\n').slice(-3).join(' / ')}` : ''}`;
-    const alive = !outcome.exited && entry.child.exitCode === null && !o.signal.aborted && !!sessionId;
+    const alive = !outcome.exited && entry.child.exitCode === null && !entry.child.stdin?.writableEnded && !o.signal.aborted && !!sessionId;
     if (alive) {
       entry.sessionId = sessionId!;
       if (pooled) keep.pool.release(entry);
@@ -520,7 +555,7 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
       killTree(entry.child);
       entry.cleanup();
     }
-    return { lastSeq: seq, exitCode: outcome.exited ? outcome.code : null, sessionId, resumed: canResume, finalText: parser.finalText(), error, keptAlive: alive, answered };
+    return { lastSeq: seq, exitCode: outcome.exited ? outcome.code : null, sessionId, resumed: canResume, finalText: parser.finalText(), error, keptAlive: alive, answered, unreadable: await unreadable() };
   }
 
   const child = spawnCli(resolved, args, { cwd: o.cwd, env: cliEnv(o.cwd, extraEnv, o.auth?.unset), stdio: ['pipe', 'pipe', 'pipe'] }, o.registered);
@@ -533,13 +568,7 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
 
   let stderrTail = '';
   const rlOut = readline.createInterface({ input: child.stdout! });
-  rlOut.on('line', (l) => {
-    try {
-      parser.line(l);
-    } catch (err) {
-      emit({ kind: 'stderr', text: `[parser] ${(err as Error).message}: ${l.slice(0, 200)}` });
-    }
-  });
+  rlOut.on('line', readLine);
   const rlErr = readline.createInterface({ input: child.stderr! });
   rlErr.on('line', (l) => {
     if (!l.trim()) return;
@@ -568,5 +597,5 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
   if (o.signal.aborted) error = L('已停止', 'Stopped');
   else if (exitCode !== 0 && !error) error = `${L('結束代碼', 'Exit code')} ${exitCode}${stderrTail ? `: ${stderrTail.trim().split('\n').slice(-3).join(' / ')}` : ''}`;
   const presetSession = canResume ? o.resumeSessionId : JSON.stringify(spec.run.fresh ?? []).includes('{newSessionId}') ? tokens.newSessionId : undefined;
-  return { lastSeq: seq, exitCode, sessionId: parser.sessionId ?? presetSession, resumed: canResume, finalText: parser.finalText(), error, answered };
+  return { lastSeq: seq, exitCode, sessionId: parser.sessionId ?? presetSession, resumed: canResume, finalText: parser.finalText(), error, answered, unreadable: await unreadable() };
 }

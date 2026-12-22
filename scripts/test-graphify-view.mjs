@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { test } from './lib/test-shard.mjs';
+import { until } from './lib/wait.mjs';
 import { build } from 'esbuild';
 
 // The project graph Aivenue keeps (packages/core/src/graphify.ts): the real service and the real process helpers, with a
@@ -148,8 +149,7 @@ test('狀態：建好後有節點、邊、群組數與時間；沒有 Rebuilt �
   const before = fresh.s.status(dir);
   assert.equal(before.exists, true);
   assert.ok(before.builtAt);
-  await sleep(200);
-  assert.equal(fresh.pushed.at(-1)?.nodes, 9);
+  assert.ok(await until(() => fresh.pushed.at(-1)?.nodes === 9), JSON.stringify(fresh.pushed.at(-1)));
   assert.equal(fresh.s.status(dir).nodes, 9);
 });
 
@@ -234,15 +234,17 @@ test('改檔後的更新延後合併：連續幾次只建一次', async () => {
   s.schedule(dir);
   s.schedule(dir);
   assert.equal(s.scheduled(dir), true);
-  await sleep(600);
+  const starts = () => calls(dir).filter((l) => l.startsWith('start')).length;
+  await until(starts);
+  await sleep(400);
   assert.equal(s.scheduled(dir), false);
-  assert.equal(calls(dir).filter((l) => l.startsWith('start')).length, 1);
+  assert.equal(starts(), 1);
   // An update asked for directly takes the place of one still waiting.
   s.schedule(dir);
   await s.ensure(dir, 'end');
   assert.equal(s.scheduled(dir), false);
   await sleep(300);
-  assert.equal(calls(dir).filter((l) => l.startsWith('start')).length, 2);
+  assert.equal(starts(), 2);
 });
 
 test('給視窗的圖：太大時只送連結最多的節點與它們之間的連線，並說出總數', async () => {

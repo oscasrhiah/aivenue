@@ -422,6 +422,43 @@ test('結果遺失：程序結束卻沒交結果 → 不算成功，由使用者
   assert.equal(r.status, 'completed', r.error);
 });
 
+test('輸出一行都看不懂又沒有結果：錯誤說明 CLI 的輸出格式可能變了，不只說沒有結果；有結束代碼時兩者都寫；交了結果就不算失敗', async () => {
+  const note = '這一版 CLI 的輸出格式可能變了（Fake 7.8.9）';
+  // (Its first lines may name anything, a rate limit too: that decides nothing, it is not retried for it.)
+  const blank = (o = {}) => ({ lastSeq: 1, exitCode: 0, resumed: false, finalText: '', unreadable: `${note} rate limit 429`, ...o });
+  const solo = { verify: undefined, plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } };
+  for (const [over, want] of [[{}, `${note} rate limit 429`], [{ exitCode: 1, error: '結束代碼 1' }, `結束代碼 1。${note} rate limit 429`]]) {
+    const { orch, cwd } = setup();
+    const calls = fakeAgents(orch, { executor: [async () => blank(over)] });
+    const r = await settle(orch, orch.start(config(cwd, solo)).id);
+    const ex = Object.values(r.agents).find((a) => a.role === 'executor');
+    assert.deepEqual([r.status, ex.status, ex.error, !!ex.endedWithoutResult], ['waiting_human', 'failed', want, !over.error]);
+    assert.ok(r.pending.message.includes(note), r.pending.message);
+    assert.equal(calls.length, 1);
+    orch.cancel(r.id);
+  }
+  // Handed in through Aivenue's tools: the work is done, whatever its output looks like. Its sub-agent's reply is its
+  // text, so for that one there is no result: failed, and the agent that sent it is told why.
+  const { orch, cwd } = setup();
+  let told;
+  fakeAgents(orch, {
+    executor: [async (o, secret) => {
+      const { subagent_id } = JSON.parse(await o.callTool(secret, 'spawn_subagent', { provider: 'fake2', task: 'look it up' }));
+      told = JSON.parse((await o.callTool(secret, 'wait_subagent', { subagent_id })).split('\n\n')[0]);
+      await o.callTool(secret, 'submit_work', { summary: 'done' });
+      return blank();
+    }],
+    subagent: [async () => blank()],
+  });
+  const r = await settle(orch, orch.start(config(cwd, { ...solo, implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false }, subagents: { enabled: true, allowed: ['fake2'], maxDepth: 1, maxConcurrent: 1 } })).id);
+  assert.equal(r.status, 'completed', r.error);
+  const sub = Object.values(r.agents).find((a) => a.role === 'subagent');
+  assert.deepEqual([sub.status, sub.endedWithoutResult, sub.failure], ['failed', true, undefined]);
+  assert.match(sub.error, /輸出格式可能變了/);
+  assert.equal(told.status, 'failed');
+  assert.match(told.error, /輸出格式可能變了/);
+});
+
 test('斷線：網路錯誤自動退避重試後完成', async () => {
   const { orch, cwd } = setup();
   fakeAgents(orch, { executor: [{ error: 'fetch failed: ECONNRESET' }, defaults.executor] });
@@ -2792,6 +2829,7 @@ test('自動指派：續接上一則訊息時正在等登入檢查，此時重�
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(first.orch.runs.get(r2.id).assignment, undefined, 'still waiting for the checks');
   // What does not depend on the providers is in the run already, so it is saved with it.
+  await until(() => r2.earlierUserWords && r2.notes);
   assert.ok(r2.earlierUserWords?.some((w) => w.text.includes('FIRSTWORDS')), JSON.stringify(r2.earlierUserWords));
   assert.ok(r2.notes?.some((n) => n.text.includes('NOTE1') && n.carried), JSON.stringify(r2.notes));
   first.orch.d.store.saveNow(first.orch.runs.get(r2.id));

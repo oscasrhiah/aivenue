@@ -11,7 +11,7 @@ import { Ico } from '../icons';
 import { useDragOrder, type DragProps } from '../components/DragOrder';
 import { ask } from '../components/Ask';
 import { MoreMenu, type MenuEntry } from '../components/RunTools';
-import { Dialog, Hint, Seg, StateWord } from '../components/Kit';
+import { Dialog, Fold, Hint, Seg, ShowAll, StateWord } from '../components/Kit';
 import { providerState, type ProviderStateKey } from '../settingsView';
 
 /** English copies of the built-in providers' notes (specs are user data and stay as written). */
@@ -192,11 +192,80 @@ const STATE_ICON: Record<ProviderStateKey, LucideIcon> = {
 };
 
 /**
+ * Where a provider's CLI is, with its version; or that it was not found, where Aivenue looked, and the way to say where it
+ * is: the shell's file dialog, or in a browser, which has none, a path. The hub runs the file once before it keeps it.
+ */
+function CliPlace({ p, canPick }: { p: ProviderInfo; canPick: boolean }) {
+  const t = useT();
+  const { busy, error, run } = useAction();
+  const [open, setOpen] = useState(false);
+  const [file, setFile] = useState('');
+  const listId = useId();
+  const s = p.spec;
+  const set = (params: { pick?: boolean; path?: string }) => run('program', async () => (await hub.call('providers.setProgram', { id: s.id, ...params }), setFile('')));
+  const choosing = !p.installed || p.programMissing;
+  return (
+    <>
+      {p.installed ? (
+        <div className="muted small mono">
+          {p.resolvedPath}
+          {p.cliVersion && (
+            <span className="cli-version" title={t('這台電腦安裝的版本', 'The version installed on this computer')}>
+              {' · '}
+              {t('版本', 'version')} {p.cliVersion}
+              {s.login?.minVersion ? ` · V${p.cliVersion.split('.')[0]}` : ''}
+            </span>
+          )}
+        </div>
+      ) : (
+        <Fold open={open} controls={open ? listId : undefined} onToggle={() => setOpen(!open)}>
+          {t(`找不到指令「${s.command}」`, `Command "${s.command}" not found`)}
+        </Fold>
+      )}
+      {!p.installed && open && p.searched && (
+        <div id={listId} className="cli-searched small">
+          {p.searched.places.length > 0 && (
+            <div>
+              <div>{t('找過的安裝位置', 'Install locations checked')}</div>
+              <ul className="mono">{p.searched.places.map((x) => <li key={x}>{x}</li>)}</ul>
+            </div>
+          )}
+          {p.searched.path.length > 0 && (
+            <div>
+              <div>{t('找過的 PATH 資料夾', 'PATH folders checked')}</div>
+              <ShowAll list={p.searched.path}>{(shown) => <ul className="mono">{shown.map((x) => <li key={x}>{x}</li>)}</ul>}</ShowAll>
+            </div>
+          )}
+        </div>
+      )}
+      {(choosing || s.program) && (
+        <div className="row gap wrap">
+          {!choosing && <span className="muted small">{t('你指定的程式', 'The program you chose')}</span>}
+          {choosing && !canPick && <input className="grow" aria-label={t('程式的完整路徑', 'Full path of the program')} placeholder={t('程式的完整路徑', 'Full path of the program')} value={file} onChange={(e) => setFile(e.target.value)} />}
+          {choosing && (
+            <button className="btn" disabled={!!busy || (!canPick && !file.trim())} onClick={() => set(canPick ? { pick: true } : { path: file })}>
+              {busy ? t('檢查中…', 'Checking…') : canPick ? t('指定程式…', 'Choose the program…') : t('指定程式', 'Use this program')}
+            </button>
+          )}
+          {s.program && (
+            <button className="btn" disabled={!!busy} onClick={() => set({})}>
+              {t('改回自動尋找', 'Find it automatically')}
+            </button>
+          )}
+        </div>
+      )}
+      {choosing && <div className="muted tiny">{t('已經裝在別處時，指定它的執行檔；這個工具的其他帳號和透過它執行的供應商也會一起用。', "Installed somewhere else? Choose its program file; the tool's other accounts and the providers that run through it use it too.")}</div>}
+      {error && <div className="note err">{error}</div>}
+    </>
+  );
+}
+
+/**
  * One provider: a row with its name (a button that opens its settings), its state as an icon and a word, the one thing
  * to do next (sign in, install) and a ⋯ menu with the rest (re-check, sign out, test, advanced, docs, move up or down,
  * uninstall, reset, remove). Opened, it shows how it signs in, its key, default model, colour and accounts.
  */
-function ProviderRow({ p, secure, drag, onMove, first, last }: { p: ProviderInfo; secure: boolean; drag?: DragProps; onMove: (dir: -1 | 1) => void; first: boolean; last: boolean }) {
+function ProviderRow({ p, secure, canPick, drag, onMove, first, last }: { p: ProviderInfo; secure: boolean; canPick: boolean; drag?: DragProps; onMove: (dir: -1 | 1) => void; first: boolean; last: boolean }) {
   const t = useT();
   const { busy, error, run } = useAction();
   const [open, setOpen] = useState(false);
@@ -299,19 +368,15 @@ function ProviderRow({ p, secure, drag, onMove, first, last }: { p: ProviderInfo
         </span>
       </div>
       {(s.id === 'antigravity' || s.accountOf === 'antigravity') && <AgyWarning />}
+      {p.programMissing && (
+        <div className="warn-text small prow-warning">
+          <Ico i={TriangleAlert} size={14} /> {p.installed ? t(`找不到你指定的程式 ${s.program}，改用自動找到的那一個`, `The program you chose, ${s.program}, was not found; the one found automatically is used`) : t(`找不到你指定的程式 ${s.program}`, `The program you chose, ${s.program}, was not found`)}
+        </div>
+      )}
 
       {open && (
         <div className="prow-body" id={bodyId}>
-          <div className="muted small mono">
-            {p.installed ? p.resolvedPath : t(`找不到指令「${s.command}」`, `Command "${s.command}" not found`)}
-            {p.installed && p.cliVersion && (
-              <span className="cli-version" title={t('這台電腦安裝的版本', 'The version installed on this computer')}>
-                {' · '}
-                {t('版本', 'version')} {p.cliVersion}
-                {s.login?.minVersion ? ` · V${p.cliVersion.split('.')[0]}` : ''}
-              </span>
-            )}
-          </div>
+          <CliPlace p={p} canPick={canPick} />
           {/* The row already says 未登入: core's plain 尚未登入 is not said twice (an error it read is). */}
           {p.auth.detail && p.installed && !(p.auth.state === 'logged_out' && /^(尚未登入|Not signed in)$/.test(p.auth.detail.trim())) && <div className="muted small">{p.auth.detail}</div>}
 
@@ -447,7 +512,8 @@ function ProviderRow({ p, secure, drag, onMove, first, last }: { p: ProviderInfo
           {testing && <TestPanel providerId={s.id} onClose={() => setTesting(false)} />}
         </div>
       )}
-      {editing && <SpecEditor initial={s} isNew={false} onClose={() => setEditing(false)} />}
+      {/* (The chosen program is a setting of its own, not part of the definition edited there.) */}
+      {editing && <SpecEditor initial={{ ...s, program: undefined }} isNew={false} onClose={() => setEditing(false)} />}
       {!open && error && <div className="note err prow-error">{error}</div>}
     </div>
   );
@@ -566,7 +632,7 @@ export function ProvidersPane() {
       </div>
       <div className="plist">
         {order.list.map((p, i) => (
-          <ProviderRow key={p.spec.id} p={p} secure={host?.secureSecrets ?? true} drag={order.props(p.spec.id)} onMove={(dir) => move(p.spec.id, dir)} first={i === 0} last={i === order.list.length - 1} />
+          <ProviderRow key={p.spec.id} p={p} secure={host?.secureSecrets ?? true} canPick={host?.canPickFiles ?? true} drag={order.props(p.spec.id)} onMove={(dir) => move(p.spec.id, dir)} first={i === 0} last={i === order.list.length - 1} />
         ))}
       </div>
       {missing.length > 0 && (

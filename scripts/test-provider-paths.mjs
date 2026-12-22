@@ -9,7 +9,7 @@ import { build } from 'esbuild';
 // Where Aivenue looks for a provider's CLI before PATH (ProviderSpec.commandPaths): the real built-in specs and the real
 // lookup (proc.ts specCommand), with the home folder pointed at a temporary one.
 const bundled = await build({
-  stdin: { contents: `export { BUILTIN_PROVIDERS } from './packages/core/src/providers/builtin'; export { specCommand } from './packages/core/src/proc';`, resolveDir: process.cwd() },
+  stdin: { contents: `export { BUILTIN_PROVIDERS } from './packages/core/src/providers/builtin'; export { searchedPlaces, specCommand } from './packages/core/src/proc';`, resolveDir: process.cwd() },
   bundle: true,
   platform: 'node',
   format: 'cjs',
@@ -18,7 +18,7 @@ const bundled = await build({
 });
 const mod = { exports: {} };
 new Function('require', 'module', 'exports', bundled.outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
-const { BUILTIN_PROVIDERS, specCommand } = mod.exports;
+const { BUILTIN_PROVIDERS, searchedPlaces, specCommand } = mod.exports;
 
 /** Runs `fn` with os.homedir() at a fresh temporary folder (USERPROFILE on Windows, HOME elsewhere). */
 function withHome(fn) {
@@ -66,4 +66,28 @@ test('OpenCode：舊版 Desktop 的位置（@opencodedesktop）和官方安裝�
   });
   // Nothing installed in those folders: the command on PATH.
   withHome(() => assert.equal(specCommand(opencode), 'opencode'));
+});
+
+test('OpenCode：使用者指定的程式排在所有位置前面；它不在了，或變成資料夾，就照原本的順序找', () => {
+  withHome((home) => {
+    const usual = place(home, 'AppData/Local/Programs/ai.opencode.desktop/opencode-cli.exe');
+    const mine = place(home, 'tools/opencode');
+    assert.equal(specCommand({ ...opencode, program: mine }), mine);
+    fs.rmSync(mine);
+    assert.equal(specCommand({ ...opencode, program: mine }), usual);
+    fs.mkdirSync(mine);
+    assert.equal(specCommand({ ...opencode, program: mine }), usual);
+  });
+});
+
+test('找過的位置：家目錄寫成完整路徑；別的系統的位置不列；命令寫成完整路徑時不提 PATH', () => {
+  withHome((home) => {
+    const { places, path: folders } = searchedPlaces(opencode);
+    assert.ok(places.includes(path.join(home, '.opencode/bin/opencode')), places.join('\n'));
+    assert.equal(places.some((p) => p.endsWith('.exe')), process.platform === 'win32');
+    assert.ok(!places.some((p) => p.startsWith('~')));
+    assert.equal(new Set(folders).size, folders.length);
+    const full = path.join(home, 'tool');
+    assert.deepEqual(searchedPlaces({ command: full }), { places: [full], path: [] });
+  });
 });

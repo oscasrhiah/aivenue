@@ -1585,11 +1585,12 @@ export class ExtensionService {
       quota: undefined,
       profile: { plan: 2, review: 2, code: 3, speed: 3, vision: false, pdf: false, helperOnly: true },
     };
+    // (The program the user chose for OpenCode comes with it and is not part of what is saved.)
     const prev = this.o.registry.get(OMNI_PROVIDER);
     // (Not saved now, e.g. the other hub is saving: the next refresh does it.)
     const later = (e: Error) => console.warn(`[omniroute] ${e.message}`);
     try {
-      if (JSON.stringify(prev) !== JSON.stringify(spec)) this.o.registry.upsert(spec);
+      if (JSON.stringify({ ...prev, program: undefined }) !== JSON.stringify(spec)) this.o.registry.upsert(spec);
     } catch (e) {
       return later(e as Error);
     }

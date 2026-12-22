@@ -1136,10 +1136,12 @@ details[open] > summary .fold-chev {
   margin-top: 2px;
 }
 
+/* (A CLI's own words can be one long piece without a space, a line of JSON: it wraps inside its box.) */
 .tx-err {
   color: var(--err);
   font-size: var(--fs-13);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .tx-raw {
@@ -1860,6 +1862,7 @@ details[open] > summary .fold-chev {
 
 .decision-q {
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .decision textarea {
@@ -9469,13 +9472,31 @@ label > input[type="radio"] {
   flex: 0 0 72px;
 }
 
-.agy-warning {
+.agy-warning,
+.prow-warning {
   margin: -4px 0 var(--sp-3) var(--prow-indent);
   line-height: var(--lh-body);
+  overflow-wrap: anywhere;
 }
 
-.agy-warning > .ico {
+.agy-warning > .ico,
+.prow-warning > .ico {
   vertical-align: -3px;
+}
+
+/* Where a CLI was looked for: one path a line, long ones wrap. */
+.cli-searched {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.cli-searched ul {
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+  color: var(--muted);
+  line-height: var(--lh-body);
 }
 
 .agy-full {
@@ -9635,7 +9656,8 @@ label > input[type="radio"] {
   }
 
   .prow-body,
-  .agy-warning {
+  .agy-warning,
+  .prow-warning {
     padding-left: 0;
     margin-left: 0;
   }

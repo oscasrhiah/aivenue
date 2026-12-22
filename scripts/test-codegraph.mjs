@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { test } from './lib/test-shard.mjs';
+import { until } from './lib/wait.mjs';
 import { build } from 'esbuild';
 
 // CodeGraph as a built-in extension: the index service with the real process helpers and a stand-in `codegraph`
@@ -108,8 +109,11 @@ test('同一個資料夾一次只跑一個；建立中再要求的合成一次�
   s.schedule(dir);
   s.schedule(dir);
   assert.equal(s.scheduled(dir), true);
-  await sleep(900);
-  assert.equal(calls(dir).filter((c) => c.args[0] === 'sync').length, 2);
+  const syncs = () => calls(dir).filter((c) => c.args[0] === 'sync').length;
+  await until(() => syncs() === 2);
+  // Both requests are in that one: no other follows.
+  await sleep(400);
+  assert.equal(syncs(), 2);
 });
 
 test('失敗、沒開、家目錄與磁碟根目錄：不建索引並說明原因', async () => {
