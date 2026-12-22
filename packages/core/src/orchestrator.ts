@@ -1054,9 +1054,16 @@ export class Orchestrator {
     return { lastSeq, exitCode: null, finalText: '', error: L('已停止', 'Stopped'), resumed: false };
   }
 
+  /** Words of the user its CLI had not read when the turn ended: for the agent's next turn, before what was said since, or for the next main agent. */
+  private tellAgain(run: WorkflowRun, info: AgentRunInfo, words: string) {
+    if (info.parentId || this.pausedAgents.has(info.id)) this.agentNotes.set(info.id, [words, this.agentNotes.get(info.id)].filter(Boolean).join('\n'));
+    else run.untold = [run.untold, words].filter(Boolean).join('\n');
+  }
+
   /**
    * invoke(), surviving pauses: an agent stopped by a pause waits for resume and then continues its own
-   * session (or starts the same turn again when the CLI cannot resume).
+   * session (or starts the same turn again when the CLI cannot resume). What a turn was to say and its CLI had not read,
+   * because it was cut off before the model answered, is said again.
    */
   private async invokePausable(run: WorkflowRun, info: AgentRunInfo, prompt: string, mode: 'write' | 'readonly', resume?: string, seqStart?: number, o: { fresh?: string; goesOn?: boolean } = {}): Promise<RunAgentResult> {
     await this.waitIfPaused(run, false, info);
@@ -1065,13 +1072,20 @@ export class Orchestrator {
     // Stopped while it waited there: it does not start.
     if (this.stoppedByUser.has(info.id)) return this.stoppedTurn(seqStart);
     // What the user told it while it waited there.
-    const first = this.agentNotes.get(info.id);
+    let first = this.agentNotes.get(info.id);
     this.agentNotes.delete(info.id);
     // A prompt that only continues a conversation says too little once that one is gone (moved to another provider).
     const start = () => (resume ? prompt : (o.fresh ?? prompt)) + (first ? this.userSays(run, info, first) : '');
     let res = await this.invoke(run, info, start(), mode, resume, seqStart, o.goesOn);
+    const unread = () => !!res.error && !res.answered;
     // (Failed before it read that: the next try gets it.)
-    if (first && !info.parentId && res.error && !res.answered) run.untold = [run.untold, first].filter(Boolean).join('\n');
+    if (first && unread()) {
+      this.tellAgain(run, info, first);
+      first = undefined;
+    }
+    // Its CLI has read the prompt, in the conversation that goes on; and it still has to read that the plan was updated.
+    let begun = false;
+    let planNews = false;
     while (this.pausedAgents.delete(info.id) && !this.aborted(run)) {
       info.status = 'paused';
       this.touch(run);
@@ -1093,13 +1107,16 @@ export class Orchestrator {
       if (again) resume = undefined;
       // (One that answers a question goes on with that: the agent that asked gets the user's message.)
       const note = info.answersAs ? undefined : [said, paused].filter(Boolean).join('\n') || undefined;
-      const session = moved || again ? undefined : (res.sessionId ?? info.sessionId);
+      // (A conversation its CLI had not begun is begun anew.)
+      const session = moved || again || (unread() && !res.resumed) ? undefined : (res.sessionId ?? info.sessionId);
+      begun = !!session && (begun || !unread());
       const spec = this.d.registry.get(info.provider);
       const canResume = !!(session && spec?.run.resume && spec.capabilities?.resume !== false);
       // It replied that the message changes the plan: the planner updates it, then this agent goes on with that.
       const amend = this.amendFor.get(info.id);
       this.amendFor.delete(info.id);
-      const updated = amend ? await this.amendPlan(run, amend) : false;
+      const updated: boolean = amend ? await this.amendPlan(run, amend) : planNews;
+      if (updated && note) run.untold = [run.untold, note].filter(Boolean).join('\n');
       const extra = updated ? `\n\n${P.planUpdatedPrompt(run.plan)}` : note ? this.userSays(run, info, note) : '';
       const since = now();
       res = question && answer !== undefined
@@ -1107,9 +1124,12 @@ export class Orchestrator {
           ? await this.invoke(run, info, P.userAnswerPrompt(question.question, answer) + extra, mode, session, res.lastSeq, true)
           : await this.invoke(run, info, `${start()}\n\n${P.userAnswerPrompt(question.question, answer)}${extra}`, mode, resume, res.lastSeq)
         : canResume
-        ? await this.invoke(run, info, (updated ? '' : P.resumeAfterPause()) + extra, mode, session, res.lastSeq, true)
+        ? await this.invoke(run, info, (updated ? '' : begun ? P.resumeAfterPause() : prompt) + extra, mode, session, res.lastSeq, begun || o.goesOn)
         : await this.invoke(run, info, start() + extra, mode, resume, res.lastSeq);
       if (note && !updated) this.autoReply(run, info, since);
+      planNews = updated && unread();
+      const words = [question && answer !== undefined && `Their answer to your question "${question.question}": ${answer}`, !updated && note].filter(Boolean).join('\n');
+      if (words && unread()) this.tellAgain(run, info, words);
     }
     return res;
   }

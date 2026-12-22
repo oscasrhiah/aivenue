@@ -1082,6 +1082,40 @@ test('執行中追加訊息：agent 先回覆；改變需求時計畫者更新�
   assert.deepEqual(r.steps.map((x) => x.title), ['do it', 'add dark mode']);
 });
 
+test('你接連說話時，前一個回合還沒讀到就被停下的，下一個回合照順序都讀得到：訊息、你對提問的回答、更新過的計畫、要它交件；連任務都還沒讀到的，重新開始', async () => {
+  /** A turn that is cut off while it works, or before its CLI had read the prompt. */
+  const cut = (read, before) => async (o, secret, a) => {
+    await before?.(o, secret);
+    return { ...(await stoppedTurn(a, 's1')), resumed: !!a.resumeSessionId, answered: read };
+  };
+  const ask = (o, secret) => o.callTool(secret, 'ask_user', { question: 'Which port?', options: ['8080'] });
+  const amend = (o, secret) => o.callTool(secret, 'reply_user', { text: 'It needs a new step.', changes_plan: true });
+  const plan = { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false };
+  // What cuts each turn off ('': it ends by itself), then what the last one reads, and in which conversation.
+  for (const [what, turnsOf, says, reads, session, over] of [
+    ['a message', [cut(true), cut(false)], ['FIRST', 'SECOND'], /FIRST\nSECOND/, 's1'],
+    ['your answer', [cut(true, ask), cut(false)], ['answer:0', 'SECOND'], /Which port\?[^\n]*8080\nSECOND/, 's1'],
+    ['the plan', [cut(true), cut(true, amend), cut(false)], ['FIRST', '', 'SECOND'], /THE PLAN WAS UPDATED[\s\S]*SECOND/, 's1', { plan }],
+    ['the request to hand in', [async () => ended('', { sessionId: 's1' }), cut(false)], ['', 'SECOND'], /You finished without calling[\s\S]*SECOND/, 's1'],
+    ['the task', [cut(false)], ['SECOND'], /make the tests pass[\s\S]*SECOND/, undefined],
+  ]) {
+    const { orch, cwd } = setup({ resumable: true });
+    const turns = [];
+    const finish = async (o, secret) => void (await o.callTool(secret, 'submit_work', { summary: 'done' }));
+    fakeAgents(orch, { executor: [...turnsOf, finish].map((turn) => (o, secret, a) => (turns.push(a), turn(o, secret, a))) });
+    const { id } = orch.start(config(cwd, { ...noPlan, ...over }));
+    const r = orch.runs.get(id);
+    for (const [i, say] of says.entries()) {
+      await until(() => turns.length > i && (say !== 'answer:0' || r.pending));
+      if (say === 'answer:0') orch.decide(id, r.pending.id, say);
+      else if (say) await orch.interject(id, say);
+    }
+    assert.equal((await settle(orch, id)).status, 'completed', what);
+    assert.match(turns.at(-1).prompt, reads, what);
+    assert.deepEqual([turns.length, turns.at(-1).resumeSessionId, r.untold], [turnsOf.length + 1, session, undefined], what);
+  }
+});
+
 test('CLI 自己壓縮對話：記下實際上限、交還它做過的事；輪詢提示改用 wait_for；findings 成為共用事實', async () => {
   const { orch, cwd } = setup();
   const seen = [];
@@ -3345,7 +3379,8 @@ async function waitingChild(parent, o = {}) {
   return { ...s, q, windows, id, r, calls, turns, child: () => Object.values(r.agents).find((a) => a.role === 'subagent'), main: () => Object.values(r.agents).find((a) => a.role === 'executor') };
 }
 const spawnChild = async (o, secret, task = 'read the docs') => JSON.parse(await o.callTool(secret, 'spawn_subagent', { provider: 'fake', task })).subagent_id;
-const stoppedTurn = async (a, sessionId = 'p1') => (a.signal.aborted || (await new Promise((res) => a.signal.addEventListener('abort', res))), { lastSeq: 1, exitCode: 1, sessionId, resumed: false, finalText: '', error: 'Cancelled' });
+/** Stopped while it works: the model had answered. */
+const stoppedTurn = async (a, sessionId = 'p1') => (a.signal.aborted || (await new Promise((res) => a.signal.addEventListener('abort', res))), { lastSeq: 1, exitCode: 1, sessionId, resumed: false, answered: true, finalText: '', error: 'Cancelled' });
 
 test('子 agent 的問題還開著時，工作流自己的詢問排在它後面：兩題都答得到', async () => {
   const { orch, cwd } = setup();
@@ -3483,14 +3518,14 @@ test('子 agent 在等你回答，或還沒開始就在等你決定它的額度�
       if (me.depth === last) {
         if (a.resumeSessionId || why === 'at its cap') return ended('the child is done');
         await o.callTool(secret, 'ask_user', { question: 'Which port?', options: ['8080'] });
-        return { ...(await stoppedTurn(a, session)), answered: true };
+        return stoppedTurn(a, session);
       }
       turns.push(`${me.depth} ${a.resumeSessionId}`);
       children[me.id] ??= await spawnChild(o, secret);
       // Does what the answer says: calls again, or ends its turn. (Not for ever, should it never be told to.)
       for (let said; asked < 20 && (!said || ['running', 'queued', 'paused'].includes(said.status)); asked++) {
         said = toolJson(await o.callTool(secret, 'wait_subagent', { subagent_id: children[me.id], timeout_sec: 1 }));
-        if (said.status === 'waiting') return { ...(await stoppedTurn(a, session)), answered: true };
+        if (said.status === 'waiting') return stoppedTurn(a, session);
       }
       if (!me.parentId) await o.callTool(secret, 'submit_work', { summary: 'done' });
       return ended('report', { sessionId: session });
@@ -4735,7 +4770,7 @@ test('安全檢查只在開始前設定：執行中的設定更新即使帶了 s
 const worksOn = (turns) => async (_o, _secret, a) => {
   turns.push(a);
   if (!a.signal.aborted) await new Promise((res) => a.signal.addEventListener('abort', res));
-  return { lastSeq: (a.seqStart ?? 0) + 1, exitCode: 1, resumed: false, finalText: '', error: '已停止', sessionId: `s${turns.length}` };
+  return { lastSeq: (a.seqStart ?? 0) + 1, exitCode: 1, resumed: false, answered: true, finalText: '', error: '已停止', sessionId: `s${turns.length}` };
 };
 /** The settings window of a conversation at work: every change is sent at once, and the button sends the same again with `restart`. */
 const settingsWindow = (orch, id) => {
@@ -6053,7 +6088,7 @@ test('等回覆時你插話：被停下的那次呼叫不會吃掉回覆，恢�
   const got = {};
   let id;
   const stopped = (a) => new Promise((res) => (a.signal.aborted ? res() : a.signal.addEventListener('abort', res)));
-  const cut = { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: 'Cancelled' };
+  const cut = { lastSeq: 1, exitCode: 1, resumed: false, answered: true, finalText: '', error: 'Cancelled' };
   fakeAgents(orch, {
     subagent: [
       async (o, secret, a) => {
@@ -8702,7 +8737,7 @@ test('Aivenue 關閉時中斷的工作流也能還原，並說明不確定之後
 
 /** A turn of this conversation that a pause, a stop or a cap cut off. */
 const cutOff = (a, sessionId) =>
-  new Promise((res) => (a.signal.aborted ? res() : a.signal.addEventListener('abort', () => res(), { once: true }))).then(() => ({ lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: '已停止', sessionId }));
+  new Promise((res) => (a.signal.aborted ? res() : a.signal.addEventListener('abort', () => res(), { once: true }))).then(() => ({ lastSeq: 1, exitCode: 1, resumed: false, answered: true, finalText: '', error: '已停止', sessionId }));
 
 test('等背景程序時你說的話馬上讀到：送出的訊息、暫停後按「繼續」時寫的都一樣，讀完接著等；暫停過也不會多跑一輪；你停掉那個程序，它知道是你停的', async () => {
   const { orch, cwd } = setup({ resumable: true });
