@@ -96,7 +96,7 @@ import { fromNote, fromRuling, fromUserMessage, fromVerification, goalVersionOf,
 import { classifyTool } from './providers/parsers';
 import { L } from './i18n';
 import { LIMIT_PATTERN, quotaWindowKey, quotaWindowName, type UsageTracker } from './usage';
-import { heldBy, lastReset, readingOf, resetsAt, resetTime, usedUp, whileWaiting, withWait } from './quotaWait';
+import { heldBy, lastReset, mark, readingOf, resetsAt, resetTime, timed, usedUp, whileWaiting, withWait } from './quotaWait';
 import type { CapabilityStore, ResolvedMcpServer } from './capabilities';
 import { attachmentsBlock, isImage, type AttachmentStore } from './attachments';
 import { profileForInputs } from './readability';
@@ -1628,7 +1628,7 @@ export class Orchestrator {
         const name = this.providerName(info.provider);
         const who = `${name} · ${roleLabel(info.role)}`;
         const used = Math.round(hit.used);
-        const when = hit.until ? L(`，${resetTime(hit.until)} 重置`, `; it resets at ${resetTime(hit.until)}`) : '';
+        const when = hit.until ? L(`，${mark(hit.until)} 重置`, `; it resets at ${mark(hit.until)}`) : '';
         const also = hit.also.length ? L(`；${apart(hit.also.join('、')).trimStart()}也達到上限`, `; the ${hit.also.join(' and the ')} ${hit.also.length > 1 ? 'are at their caps' : 'is at its cap'}, too`) : '';
         this.log(run, L(`${name} 的${hit.nameZh}已用 ${used}%，達到你設的上限 ${hit.cap}%：${who} 先停下`, `${name}'s ${hit.name} is ${used}% used, at the cap of ${hit.cap}% you set: ${who} stops`), 'warn', true);
         const dec = await this.ask(
@@ -1817,14 +1817,14 @@ export class Orchestrator {
       if (!wf || wf.signal.aborted) return reject(new Cancelled());
       const name = this.providerName(account);
       const who = info.provider === account ? `${name} · ${roleLabel(info.role)}` : name;
-      const card: HumanDecision = {
+      const card = timed({
         id: randomUUID().slice(0, 8),
         stage: info.stage ?? 'run',
-        message: L(`${who} 在等額度重置，${resetTime(at)} 之後自己繼續。這段時間 Aivenue 要開著，電腦不能睡眠。`, `${who} waits for its quota to reset and goes on by itself after ${resetTime(at)}. Until then Aivenue must stay open and the computer must not sleep.`),
+        message: L(`${who} 在等額度重置，${mark(at)} 之後自己繼續。這段時間 Aivenue 要開著，電腦不能睡眠。`, `${who} waits for its quota to reset and goes on by itself after ${mark(at)}. Until then Aivenue must stay open and the computer must not sleep.`),
         options: this.withPause(whileWaiting(options)),
         allowText: false,
         auto: { at, optionId: 'retry' },
-      };
+      });
       const over = () => {
         wf.signal.removeEventListener('abort', onAbort);
         this.waits.delete(info.id);
@@ -7024,7 +7024,7 @@ export class Orchestrator {
         resolve({ optionId: 'stop' });
       });
       wf.signal.addEventListener('abort', onAbort, { once: true });
-      const card: HumanDecision = { id: randomUUID().slice(0, 8), stage, message, options, allowText, ...(question ? { question: true } : {}) };
+      const card = timed({ id: randomUUID().slice(0, 8), stage, message, options, allowText, ...(question ? { question: true } : {}) });
       run.pending = card;
       run.status = 'waiting_human';
       this.touch(run);

@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight, Circle, CircleCheck, CircleDashed, CircleDot
 import { Ico } from '../icons';
 import type { AgentRole, AgentRunInfo, ProviderInfo, StageKey, Verification, WorkflowRun } from '../../../core/src/types';
 import { saveSettings, useAppSettings, useT } from '../i18n';
-import { askerOf, cx, modelLabel, providerName, resetWord, subTitle, waitWord } from '../util';
+import { askerOf, cx, modelLabel, providerName, resetWord, subTitle, timedText, waitWord } from '../util';
 import { batchCounts, runBatches, runOverview, stepState, verdictWords } from '../timeline';
 import { AgentWindow, GpuWindow, ProcessWindow, Window } from './DetailWindows';
 
@@ -317,7 +317,11 @@ export function blockers(run: WorkflowRun, providers: ProviderInfo[], t: ReturnT
   } else if (run.pending?.auto) {
     const word = resetWord(t, run.pending.auto.at);
     out.push({ text: word, icon: TimerReset, word });
-  } else if (run.pending) out.push({ text: `${waitWord(t, 'decision')} · ${run.pending.message}`, icon: Signpost, word: waitWord(t, 'decision'), rest: run.pending.message });
+  } else if (run.pending) {
+    const word = waitWord(t, 'decision');
+    const rest = timedText(run.pending, run.pending.message);
+    out.push({ text: `${word} · ${rest}`, icon: Signpost, word, rest });
+  }
   // (Not those the agent no longer waits for: it went on.)
   const approvals = (run.approvals ?? []).filter((a) => !a.abandoned).length;
   if (approvals) {

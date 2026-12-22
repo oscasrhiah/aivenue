@@ -2810,6 +2810,12 @@ test('用量上限的問題：知道何時重置才多一個「等到…重置�
   assert.notEqual(r.pending.id, asked.id);
   assert.deepEqual(r.pending.auto, { at: q.at, optionId: 'retry' });
   assert.equal(r.pending.message, `fake · 實作 在等額度重置，${time(q.at)} 之後自己繼續。這段時間 Aivenue 要開著，電腦不能睡眠。`);
+  // The page writes these times itself (another time zone, another day): it gets them as they are.
+  assert.equal(r.pending.timed, `fake · 實作 在等額度重置，{${q.at}} 之後自己繼續。這段時間 Aivenue 要開著，電腦不能睡眠。`);
+  assert.match(asked.message, new RegExp(`達到你設的上限 80%，${time(q.at)} 重置。`));
+  assert.match(asked.timed, new RegExp(`達到你設的上限 80%，\\{${q.at}\\} 重置。`));
+  assert.deepEqual(asked.options.filter((o) => o.timed).map((o) => [o.id, o.timed]), [['wait', `等到 {${q.at}} 重置後繼續`]]);
+  assert.ok(r.log.some((l) => l.text === `你的決定: 等到 ${time(q.at)} 重置後繼續`), 'the conversation has it written');
   assert.deepEqual(r.pending.options.map((o) => [o.id, o.label])[0], ['retry', '現在就試一次']);
   assert.deepEqual(ofPending(r), ['retry', 'switch:fake2', 'raise', 'pause', 'abort']);
   assert.throws(() => orch.decide(id, asked.id, 'retry'), /已經失效/, 'the card in another window is out of date');

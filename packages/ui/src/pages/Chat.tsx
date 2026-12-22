@@ -31,7 +31,7 @@ import { chatLines, deliverableRows, isLive, procAlive, resultText, verification
 import { CheckRows } from '../components/Checks';
 import { QuotaUsed } from '../components/QuotaUsed';
 import { FinalWho, ReviewResult, reviewShown } from '../components/ReviewResult';
-import { cx, duration, folderName, fullTime, modelLabel, msgTime, providerName, recentFolders, resetAt, resetWord, roleLabel, saidOwner, waitKind, waitWord, wfStatus, type WaitKind } from '../util';
+import { cx, duration, folderName, fullTime, modelLabel, msgTime, providerName, recentFolders, resetAt, resetWord, roleLabel, saidOwner, timedText, waitKind, waitWord, wfStatus, type WaitKind } from '../util';
 import { Markdown } from '../components/Markdown';
 import { CopyButton } from '../components/CopyButton';
 import { headClickToggles, isFolded, previewLine, setFolded } from '../finalFold';
@@ -434,9 +434,10 @@ export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   const entering = begun?.picked;
   const num = begun?.num ?? '';
   const [opened, setOpened] = useState(false);
+  const options = d.options.map((o) => ({ ...o, label: timedText(o, o.label) }));
   // "Use … instead": one button per tool, its accounts in a menu with the quota each has left.
-  const switches = d.options.filter((o) => o.id.startsWith('switch:'));
-  const at = d.options.findIndex((o) => o.id.startsWith('switch:'));
+  const switches = options.filter((o) => o.id.startsWith('switch:'));
+  const at = options.findIndex((o) => o.id.startsWith('switch:'));
   return (
     <div className={cx('decision', d.auto && 'auto')}>
       <div className="decision-q">
@@ -445,11 +446,11 @@ export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
             <Ico i={TimerReset} size={16} />{' '}
           </>
         )}
-        {d.message}
+        {timedText(d, d.message)}
       </div>
       {d.allowText && <textarea rows={2} placeholder={t('給 agent 的意見，選填', 'A note for the agent, optional')} value={text} onChange={(e) => keep({ text: e.target.value })} />}
       <div className="row gap wrap">
-        {d.options.map((o, i) =>
+        {options.map((o, i) =>
           o.id.startsWith('switch:') ? (
             i === at && <SwitchChoices key="switch" options={switches} providers={providers} usage={usage} onChoose={choose} disabled={sending} first={at === 0 && !d.auto} />
           ) : o.input ? (

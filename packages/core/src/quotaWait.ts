@@ -18,6 +18,19 @@ export function resetTime(at: number, now = Date.now()): string {
   return `${day}${two(d.getHours())}:${two(d.getMinutes())}`;
 }
 
+/**
+ * A reset in the texts of a question: written here for the record, and by the page for the user, who may be in another time
+ * zone or read it the next day (msgTime). `{milliseconds}` stands for it until then.
+ */
+export const mark = (at: number) => `{${at}}`;
+export const withTimes = (text: string, time: (at: number) => string = resetTime) => text.replace(/\{(\d{13})\}/g, (_, at) => time(Number(at)));
+
+/** A question whose texts were given with marks: they are written out, and kept as they were (`timed`) where there is a time in them. */
+export function timed(d: HumanDecision): HumanDecision {
+  const kept = (text: string) => (withTimes(text) === text ? {} : { timed: text });
+  return { ...d, message: withTimes(d.message), ...kept(d.message), options: d.options.map((o) => ({ ...o, label: withTimes(o.label), ...kept(o.label) })) };
+}
+
 /** When the quota resets that a workflow waits for, after which it goes on by itself. Undefined: it does not wait for one, or some agent works meanwhile. */
 export const resetsAt = (run: Pick<WorkflowRun, 'status' | 'pending' | 'agents'>): number | undefined => (run.status === 'running' && run.pending?.auto && !Object.values(run.agents).some((a) => a.status === 'running') ? run.pending.auto.at : undefined);
 
@@ -55,8 +68,7 @@ export function usedUp(windows: QuotaWindow[], model?: string, now = Date.now())
 /** One more option: to wait for the reset. After trying again and the other accounts, so never the first one, which is drawn as the default. */
 export function withWait(options: Options, at: number): Options {
   const i = options.map((o) => o.id === 'retry' || o.id.startsWith('switch:')).lastIndexOf(true) + 1;
-  const time = resetTime(at);
-  return [...options.slice(0, i), { id: 'wait', label: L(`等到 ${time} 重置後繼續`, `Go on after the reset at ${time}`) }, ...options.slice(i)];
+  return [...options.slice(0, i), { id: 'wait', label: L(`等到 ${mark(at)} 重置後繼續`, `Go on after the reset at ${mark(at)}`) }, ...options.slice(i)];
 }
 
 /** The options once that was chosen: trying now, then the question's others as they were. */

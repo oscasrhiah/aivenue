@@ -1650,8 +1650,10 @@ export interface HumanDecision {
   id: string;
   stage: PhaseKey | 'run';
   message: string;
-  /** `input`: picking it opens a number box beside the button; the number is sent as the decision's text. */
-  options: { id: string; label: string; input?: { min: number; max: number; value?: number; suffix?: string } }[];
+  /** `input`: picking it opens a number box beside the button; the number is sent as the decision's text. `timed`: as below. */
+  options: { id: string; label: string; timed?: string; input?: { min: number; max: number; value?: number; suffix?: string } }[];
+  /** The message with the reset it names as {milliseconds}, for the page to write: in the user's time zone, with the date on another day. */
+  timed?: string;
   allowText: boolean;
   /**
    * An agent's question (ask_user): its answers ("answer:<i>") are picked one at a time, with a box for what to add;
