@@ -1466,19 +1466,22 @@ export function Chat({ id }: { id?: string }) {
     // (Whole-computer access for the next message shows here only: it is not kept.)
     setNext(!active && d.permission === 'full' ? { ...later, permission: 'full' } : later);
     keepUnsent(draftKey, () => ({ settings: later, picked: d, ...(own ? { own: setupOf(own) } : {}) }));
-    if (active && memoryMode(d) !== memoryMode(shown)) hub.call('workflows.setMemoryMode', { id: run.id, mode: memoryMode(d) }).catch((e) => setError((e as Error).message));
-    const patch = active ? runChange(shown, d, run.config) : {};
-    if (!Object.keys(patch).length) return;
-    const change = { settings: Object.fromEntries(Object.keys(patch).map((k) => [k, d[k as keyof RoleDraft]])) };
-    setTold((list) => [...list, change]);
-    hub.call('workflows.updateConfig', { id: run.id, patch }).then(
-      () => setTold((list) => list.map((c) => (c === change ? { ...c, done: true } : c))),
-      (e) => {
-        // Refused: the settings as they really are, and why.
-        setTold((list) => list.filter((c) => c !== change));
-        setError((e as Error).message);
-      },
-    );
+    if (!active) return;
+    const tell = (settings: Partial<WorkflowConfig>, call: Promise<unknown>) => {
+      const change = { settings };
+      setTold((list) => [...list, change]);
+      call.then(
+        () => setTold((list) => list.map((c) => (c === change ? { ...c, done: true } : c))),
+        (e) => {
+          // Refused: the settings as they really are, and why.
+          setTold((list) => list.filter((c) => c !== change));
+          setError((e as Error).message);
+        },
+      );
+    };
+    if (memoryMode(d) !== memoryMode(shown)) tell({ memory: d.memory }, hub.call('workflows.setMemoryMode', { id: run.id, mode: memoryMode(d) }));
+    const patch = runChange(shown, d, run.config);
+    if (Object.keys(patch).length) tell(Object.fromEntries(Object.keys(patch).map((k) => [k, d[k as keyof RoleDraft]])), hub.call('workflows.updateConfig', { id: run.id, patch }));
   };
   // Pressed again before the page shows that it goes on (a moment after the answer), it is not resumed a second time.
   const resuming = useRef(false);

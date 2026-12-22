@@ -106,6 +106,10 @@ function standInHub(data) {
       setTimeout(() => window.show(id), 250);
       return true;
     },
+    'workflows.setMemoryMode': ({ id, mode }) => {
+      data.runs.find((r) => r.id === id).config.memory = { mode };
+      setTimeout(() => window.show(id), 250);
+    },
   };
   /** The workflow as it is now, pushed to the page (`change`: what became of it meanwhile). */
   window.show = (id, change) => window.push('workflow', Object.assign(data.runs.find((r) => r.id === id), change));
@@ -1684,6 +1688,14 @@ test('專案記憶在停下後或執行中改了，都交給工作流照著用�
   await p.until(`${calls} === 'setMemoryMode a readonly'`);
   await choose(p, '.wf-btn', '有記憶的');
   await p.until(`${calls} === 'setMemoryMode a readonly,setMemoryMode a full'`);
+  // Set back after it was stopped: what the window shows is what the workflow has, so there is nothing left to hand over.
+  await p.until("window.hub.runs[0].config.memory.mode === 'full'");
+  await p.at("window.show('a', { status: 'cancelled' }); window.calls = []");
+  await memory('只讀');
+  // (Pressed twice within a second counts once.)
+  await new Promise((r) => setTimeout(r, 1000));
+  await goOn();
+  await p.until(`${calls} === 'setMemoryMode a readonly,resumeInterrupted a'`);
 });
 
 test('執行中的改動被拒絕時，設定視窗恢復成工作流真正的設定，並在視窗裡寫出原因；下一次改成功或關掉視窗，原因就消失', onPage, async () => {
