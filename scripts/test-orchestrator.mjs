@@ -5183,6 +5183,76 @@ test('Windows：agent 的指令留下的 nul 檔案，那一輪結束就刪掉�
   }
 });
 
+/** A project in git with one commit. */
+function gitProject(cwd) {
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args], { cwd, encoding: 'utf8' });
+  git('init', '-q');
+  fs.writeFileSync(path.join(cwd, 'a.txt'), 'a');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'first');
+  return git;
+}
+const writesOne = async (o, secret, a) => {
+  fs.writeFileSync(path.join(a.cwd, 'one.txt'), '1');
+  await o.callTool(secret, 'submit_work', { summary: 'done' });
+};
+
+test('刪除對話：還沒處理的隔離副本，連同副本資料夾、git 裡的登記和分支一起移除；清單先標出這種對話；已保留的分支不動', async () => {
+  const { orch, cwd } = setup();
+  const git = gitProject(cwd);
+  fakeAgents(orch, { executor: [writesOne] });
+  const run = async () => finished(orch, orch.start(config(cwd, { ...withoutPlan, isolation: 'worktree' })).id);
+  const [r, kept] = [await run(), await run()];
+  const listed = (id) => orch.summaries().find((s) => s.id === id)?.copyLeft;
+  await orch.worktreeAction(kept.id, 'keep');
+  assert.deepEqual([listed(r.id), listed(kept.id)], [true, undefined]);
+  assert.ok(fs.existsSync(r.worktree.path));
+  await orch.delete(r.id);
+  await orch.delete(kept.id);
+  assert.deepEqual([fs.existsSync(r.worktree.path), fs.existsSync(orch.d.store.dirOf(r.id)), orch.runs.size], [false, false, 0]);
+  assert.equal(git('worktree', 'list').trim().split('\n').length, 1);
+  assert.equal(git('branch', '--list', 'aivenue/*').trim(), kept.worktree.branch);
+  assert.equal(fs.existsSync(path.join(cwd, 'one.txt')), false);
+});
+
+test('隔離副本正在套用時不能刪除對話，也不能再按一次；刪不掉的副本會留住對話並寫出位置，專案不在了則照樣刪除', async () => {
+  const { orch, cwd } = setup();
+  gitProject(cwd);
+  fakeAgents(orch, { executor: [writesOne] });
+  const run = async () => finished(orch, orch.start(config(cwd, { ...withoutPlan, isolation: 'worktree' })).id);
+  const r = await run();
+  const applying = orch.worktreeAction(r.id, 'apply');
+  await assert.rejects(orch.delete(r.id), /正在處理|being handled/);
+  await assert.rejects(orch.worktreeAction(r.id, 'discard'), /正在處理|being handled/);
+  await applying;
+  assert.equal(fs.readFileSync(path.join(cwd, 'one.txt'), 'utf8'), '1');
+  await orch.delete(r.id);
+  assert.equal(orch.runs.size, 0);
+
+  const held = await run();
+  // A program still working in the copy (Windows then refuses to delete it): only part of the copy goes.
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const real = nfs.promises.rm;
+  nfs.promises.rm = async (p, ...a) => {
+    if (path.resolve(p) !== path.resolve(held.worktree.path)) return real(p, ...a);
+    fs.rmSync(path.join(p, 'a.txt'));
+    throw Object.assign(new Error('resource busy or locked'), { code: 'EBUSY' });
+  };
+  try {
+    await assert.rejects(orch.delete(held.id), (e) => e.message.includes(held.worktree.path) && /EBUSY/.test(e.message));
+  } finally {
+    nfs.promises.rm = real;
+  }
+  assert.ok(orch.runs.has(held.id) && fs.existsSync(path.join(orch.d.store.dirOf(held.id), 'run.json')));
+  // What is missing in it is not taken for the agent's deletions: such a copy is never applied or kept.
+  for (const action of ['apply', 'keep']) await assert.rejects(orch.worktreeAction(held.id, action), /不完整|not whole/);
+  assert.equal(fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), 'a');
+  // The project itself is gone since: nothing to clean up there, and the conversation can still be deleted.
+  fs.rmSync(cwd, { recursive: true, force: true });
+  await orch.delete(held.id);
+  assert.deepEqual([orch.runs.size, fs.existsSync(held.worktree.path)], [0, false]);
+});
+
 test('隔離副本套用後：檔案清單指向專案裡的檔案；停止後再接續，清單仍只有它改過的檔案，不把整個專案列成修改', async () => {
   const { orch, cwd, dir } = setup();
   const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args], { cwd, encoding: 'utf8' });

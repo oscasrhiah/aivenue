@@ -1607,11 +1607,28 @@ export class Orchestrator {
     this.decisionWaiters.get(id)?.({ optionId, text: text?.trim() || undefined });
   }
 
-  delete(id: string): void {
+  async delete(id: string): Promise<void> {
     const run = this.runs.get(id);
     if (!run) return;
     if (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human') throw new Error(L('請先停止這個工作流', 'Stop this workflow first'));
+    this.assertCopyFree(id);
     this.runs.delete(id);
+    // An isolated copy never applied, kept or discarded goes with it: nothing else would lead to it any more. (The run
+    // is out of the list by now: nobody can go on with it, or apply the copy, while it is being removed.)
+    const wt = run.worktree;
+    if (wt?.state === 'active') {
+      try {
+        // Stopped just now: its last steps still save it.
+        await this.executions.get(id);
+        await this.closeClis(run);
+        await removeWorktree(wt);
+      } catch (e) {
+        this.runs.set(id, run);
+        this.d.push({ topic: 'workflows', data: this.summaries() });
+        const why = (e as NodeJS.ErrnoException).code ?? (e as Error).message;
+        throw new Error(L(`它的隔離副本刪不掉（${why}），可能有程式還在使用。關閉那個程式，或自己刪除這個資料夾，再刪除一次對話：${wt.path}`, `Its isolated copy could not be removed (${why}); a program may still be using it. Close that program, or delete this folder yourself, then delete the chat again: ${wt.path}`));
+      }
+    }
     this.d.store.delete(id);
     // Every window: the list, and a page open on this workflow (it shows it was deleted).
     this.d.push({ topic: 'deleted', data: { id } });
@@ -2609,6 +2626,20 @@ export class Orchestrator {
     return { text: head.toString('utf8'), truncated: buf.length > head.length };
   }
 
+  /**
+   * Isolated copies being applied, kept or discarded right now. Removed in the middle of that (the conversation deleted,
+   * another window), the files gone from the copy would be taken for the agents' deletions and applied to the project.
+   */
+  private copyBusy = new Set<string>();
+  private assertCopyFree(id: string) {
+    if (this.copyBusy.has(id)) throw new Error(L('隔離副本正在處理，請等它完成', 'The isolated copy is being handled: wait until that is done'));
+  }
+
+  /** CLIs kept running for this conversation still have its isolated copy open (Windows then refuses to delete it). */
+  private async closeClis(run: WorkflowRun) {
+    await this.pool.closeSessions(Object.values(run.agents).flatMap((a) => (a.sessionId ? [a.sessionId] : [])));
+  }
+
   /** Apply / keep / discard the result of an isolated (worktree) run. */
   async worktreeAction(id: string, action: 'apply' | 'discard' | 'keep'): Promise<string> {
     const run = this.runs.get(id);
@@ -2617,9 +2648,15 @@ export class Orchestrator {
     if (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human') throw new Error(L('請等工作流結束或先停止它', 'Wait for the workflow to finish or stop it first'));
     if (wt.state !== 'active') throw new Error(L('這個隔離副本已經處理過了', 'This isolated copy was already handled'));
     const w = { cwd: wt.cwd, path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo };
-    // CLIs kept running for this conversation still have the copy open (Windows then refuses to delete it).
-    await this.pool.closeSessions(Object.values(run.agents).flatMap((a) => (a.sessionId ? [a.sessionId] : [])));
-    const note = action === 'apply' ? await applyWorktree(w) : action === 'keep' ? await keepWorktree(w) : (await removeWorktree(w), L('已捨棄隔離副本', 'Isolated copy discarded'));
+    this.assertCopyFree(id);
+    this.copyBusy.add(id);
+    let note: string;
+    try {
+      await this.closeClis(run);
+      note = action === 'apply' ? await applyWorktree(w) : action === 'keep' ? await keepWorktree(w) : (await removeWorktree(w), L('已捨棄隔離副本', 'Isolated copy discarded'));
+    } finally {
+      this.copyBusy.delete(id);
+    }
     run.worktree = { ...wt, state: action === 'apply' ? 'applied' : action === 'keep' ? 'kept' : 'discarded', note };
     // Follow-ups and "open folder" now point back at the user's project.
     run.config.cwd = wt.origCwd;

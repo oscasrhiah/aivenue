@@ -113,6 +113,13 @@ test('另一個視窗刪除對話：已開著這段對話的頁面清掉它並�
   assert.deepEqual(globalThis.hookStates[2], []);
 });
 
+test('刪除對話前要說的隔離副本：對話裡任何一則還沒處理都算，不只最新的那一則', () => {
+  const { api } = standInHub({});
+  const w = (id, threadId, createdAt, o = {}) => ({ id, threadId, title: id, status: 'completed', createdAt, updatedAt: createdAt, cwd: 'C:/p', ...o });
+  const threads = api.groupThreads([w('a1', 'a1', 1, { copyLeft: true }), w('a2', 'a1', 2), w('b1', 'b1', 3), w('c1', 'c1', 4, { copyLeft: true, replacedBy: 'c2' }), w('c2', 'c1', 5)]);
+  assert.deepEqual(threads.map((x) => [x.ids.join(), x.copyLeft]), [['c1,c2', true], ['b1', false], ['a1,a2', true]]);
+});
+
 test('側欄收合存在設定裡（不是頁面自己的 localStorage）：App 與 VS Code 各自一份，改一邊不動另一邊；重新開啟後讀回', async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');

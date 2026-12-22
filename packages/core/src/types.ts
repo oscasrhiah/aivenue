@@ -1789,6 +1789,8 @@ export interface WorkflowSummary {
    * waits) or another decision. The chat list says it in the same word as the chat's header.
    */
   waiting?: 'question' | 'approval' | 'decision';
+  /** Its isolated copy was not applied, kept or discarded yet: deleting the conversation removes it too. */
+  copyLeft?: boolean;
 }
 
 // ---------- Hub <-> UI protocol ----------

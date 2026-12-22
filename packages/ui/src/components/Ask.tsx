@@ -55,7 +55,7 @@ function AskDialog({ q, id, answer }: { q: Question; id: string; answer: (yes: b
   const box = useRef<HTMLDivElement>(null);
   useDialogKeys(box, () => answer(false));
   return (
-    <div className="modal-back" onMouseDown={() => answer(false)}>
+    <div className="modal-back ask-back" onMouseDown={() => answer(false)}>
       <div ref={box} tabIndex={-1} className="modal ask" role="alertdialog" aria-modal="true" aria-labelledby={`${id}-q`} aria-describedby={q.detail ? `${id}-d` : undefined} onMouseDown={(e) => e.stopPropagation()}>
         <p className="ask-text" id={`${id}-q`}>
           {q.message}

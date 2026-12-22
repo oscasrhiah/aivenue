@@ -320,7 +320,7 @@ export function groupThreads(all: WorkflowSummary[]): ThreadSummary[] {
       const sorted = [...list].sort((a, b) => a.createdAt - b.createdAt);
       const live = sorted.filter((w) => !w.replacedBy);
       const latest = (live.length ? live : sorted)[(live.length ? live : sorted).length - 1];
-      return { ...latest, title: sorted[0].title, ids: sorted.map((w) => w.id), messages: live.length || sorted.length };
+      return { ...latest, title: sorted[0].title, ids: sorted.map((w) => w.id), messages: live.length || sorted.length, copyLeft: sorted.some((w) => w.copyLeft) };
     })
     .sort((a, b) => b.createdAt - a.createdAt);
 }
