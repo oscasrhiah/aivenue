@@ -6208,6 +6208,42 @@ test('啟動時 run.json 被別的程式占用：不拿較舊的備份蓋掉它�
   assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('broken')), []);
 });
 
+test('啟動時被別的程式占用、現在讀得出來的對話：打開它就回到清單；要刪除時不刪，也回到清單；是另一邊的就只從清單拿掉。還在占用時，清單和頁面說現在讀不出來，不說損壞', async () => {
+  const s = await working();
+  s.orch.d.store.freeze([]);
+  const folder = path.dirname(s.file);
+  const heldStart = (host) => {
+    // A chat from before the copies: nothing beside it says whose it is.
+    fs.rmSync(path.join(folder, 'run.prev.json'), { force: true });
+    const release = hold(s.file);
+    try {
+      return setup({ dir: s.dir, host }).orch;
+    } finally {
+      release();
+    }
+  };
+  const listed = (orch) => orch.summaries().find((x) => x.id === s.id);
+  const app = heldStart();
+  const release = hold(s.file);
+  assert.deepEqual([app.reread(s.id), listed(app).held], [false, true], 'still held');
+  assert.match(listed(app).title, /^(現在讀不出來|Cannot be read now)/);
+  release();
+  const pushed = [];
+  app.d.push = (m) => pushed.push(m.topic);
+  assert.equal(app.reread(s.id), true);
+  assert.deepEqual([listed(app).damaged, listed(app).status, app.runs.get(s.id)?.config.title, pushed[0]], [undefined, 'interrupted', s.orch.runs.get(s.id).config.title, 'workflows']);
+  // About to be deleted.
+  const other = heldStart();
+  await assert.rejects(other.delete(s.id), /現在讀得出來|can be read now/);
+  assert.equal(listed(other).damaged, undefined);
+  const vscode = heldStart('vscode');
+  assert.equal(listed(vscode).held, true);
+  await assert.rejects(vscode.delete(s.id), /現在讀得出來|can be read now/);
+  assert.equal(listed(vscode), undefined);
+  assert.equal(setup({ dir: s.dir }).orch.runs.get(s.id)?.status, 'interrupted', 'nothing of it was deleted');
+  s.orch.cancel(s.id);
+});
+
 test('run.json 和留下的那一份都讀不出來：對話留在清單上標成紀錄損壞（標題有日期），檔案原封不動，可以刪除；看得出是另一邊的就不列，看不出是誰的兩邊都列', () => {
   const { orch, dir } = setup();
   const runs = path.join(dir, 'home', 'runs');

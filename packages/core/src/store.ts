@@ -95,15 +95,15 @@ export class RunStore {
     return path.join(this.runsDir, id);
   }
 
-  /** A run as saved in its folder: damaged when neither run.json nor the copy beside it can be read, undefined when the folder has none. */
-  private load(id: string): WorkflowRun | 'damaged' | undefined {
+  /** A run as saved in its folder: damaged when neither run.json nor the copy beside it holds one, held when run.json cannot be read now, undefined when the folder has none. */
+  private load(id: string): WorkflowRun | 'damaged' | 'held' | undefined {
     const file = path.join(this.runDir(id), 'run.json');
     let text: string | undefined;
     try {
       text = fs.readFileSync(file, 'utf8');
     } catch (e) {
       // (Held by another program, say: it may be whole, so it is not replaced by the older copy.)
-      if (!['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) return 'damaged';
+      if (!['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) return 'held';
     }
     const run = text === undefined ? undefined : parseRun(text);
     if (run) return run;
@@ -142,22 +142,27 @@ export class RunStore {
    * A damaged run in the list: its date is all that is known. Cut short, the file may still say whose it is; when nothing
    * does (all zeros, as a power loss can leave it), both hubs list it, so that it is missing in neither.
    */
-  private listDamaged(id: string) {
+  private listDamaged(id: string, held: boolean) {
     const dir = this.runDir(id);
     const host = /"host":"(app|vscode)"/.exec(readText(path.join(dir, 'run.json')) + readText(path.join(dir, 'run.prev.json')))?.[1];
     if (host && host !== this.host) return;
     const at = startOf(id) ?? fs.statSync(dir).mtimeMs;
-    this.damaged.set(id, { id, threadId: id, title: `${L('紀錄損壞', 'Damaged record')} ${when(at)}`, status: 'interrupted', createdAt: at, updatedAt: at, cwd: '', damaged: dir });
+    this.damaged.set(id, { id, threadId: id, title: `${held ? L('現在讀不出來', 'Cannot be read now') : L('紀錄損壞', 'Damaged record')} ${when(at)}`, status: 'interrupted', createdAt: at, updatedAt: at, cwd: '', damaged: dir, ...(held ? { held } : {}) });
   }
 
-  loadAll(): WorkflowRun[] {
+  /** A run listed as damaged is looked at once more: undefined when it still is, or is the other hub's, or gone. */
+  reread(id: string): WorkflowRun | undefined {
+    return this.damaged.delete(id) ? this.loadAll([id])[0] : undefined;
+  }
+
+  loadAll(ids = fs.readdirSync(this.runsDir)): WorkflowRun[] {
     const out: WorkflowRun[] = [];
-    for (const id of fs.readdirSync(this.runsDir)) {
+    for (const id of ids) {
       try {
         if (!SAFE_ID.test(id)) continue;
         const run = this.load(id);
-        if (run === 'damaged') this.listDamaged(id);
-        if (!run || run === 'damaged') continue;
+        if (run === 'damaged' || run === 'held') this.listDamaged(id, run === 'held');
+        if (!run || run === 'damaged' || run === 'held') continue;
         // Another host's workflow (the VS Code extension's, or the app's): not this hub's to list, resume or write.
         if ((run.host ?? 'app') !== this.host) continue;
         // The folder name is the id: an id inside the file must not point anywhere else.

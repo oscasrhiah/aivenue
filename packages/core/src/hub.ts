@@ -540,7 +540,11 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     },
     'assign.preview': (p: { config: Pick<WorkflowConfig, 'assignment' | 'attachments'> }) => orchestrator.settledAssignment(p.config),
     'workflows.list': () => orchestrator.summaries(),
-    'workflows.get': (p: { id: string }) => orchestrator.runs.get(p.id) ?? null,
+    'workflows.get': (p: { id: string }) => {
+      // (Its first message's record, or its own, may have been unreadable only as Aivenue started.)
+      orchestrator.reread(orchestrator.runs.get(p.id)?.config.threadId ?? p.id);
+      return orchestrator.runs.get(p.id) ?? null;
+    },
     'workflows.start': (p: { config: WorkflowConfig }) => orchestrator.start(p.config).id,
     'workflows.cancel': (p: { id: string }) => orchestrator.cancel(p.id),
     'workflows.pause': (p: { id: string }) => orchestrator.pause(p.id),
