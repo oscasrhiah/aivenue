@@ -741,9 +741,24 @@ export function errorPreview(out: string | undefined, max = 3): string[] {
 
 export const isLive = (a: AgentRunInfo) => a.status === 'running' || a.status === 'queued' || a.status === 'paused';
 
+const asksApproval = (run: WorkflowRun, a: AgentRunInfo) => !!run.approvals?.some((x) => x.agentId === a.id && !x.abandoned);
+
+/**
+ * "4 分鐘沒有動靜": a working agent has reported nothing for 3 minutes or more; else empty. Not said of one that waits (for
+ * a condition, another agent, the user) or is paused.
+ */
+export function quietText(t: Tr, run: WorkflowRun, a: AgentRunInfo, now = Date.now()): string {
+  if (a.status !== 'running' || a.waiting || run.status === 'paused' || asksApproval(run, a)) return '';
+  const min = Math.floor((now - (a.lastEventAt ?? a.startedAt ?? now)) / 60000);
+  return min >= 3 ? t(`${min} 分鐘沒有動靜`, `No activity for ${min} min`) : '';
+}
+
+/** What an agent waits for, else its latest action, after how long it has been silent (empty: nothing is known). */
+export const lastAction = (t: Tr, run: WorkflowRun, a: AgentRunInfo): string => [quietText(t, run, a), a.waiting ?? a.activity?.replace(/^\S+\s/, '')].filter(Boolean).join(' · ');
+
 /** What a working agent does now, in a line: what it waits for (your OK first), else its latest action. */
 export const doingNow = (t: Tr, run: WorkflowRun, a: AgentRunInfo): string =>
-  a.status === 'paused' && run.pending?.question ? waitWord(t, 'question') : run.status === 'paused' || a.status === 'paused' ? t('已暫停', 'paused') : run.approvals?.some((x) => x.agentId === a.id && !x.abandoned) ? waitWord(t, 'approval') : (a.waiting ?? a.activity?.replace(/^\S+\s/, '') ?? t('正在處理', 'working')).slice(0, 160);
+  a.status === 'paused' && run.pending?.question ? waitWord(t, 'question') : run.status === 'paused' || a.status === 'paused' ? t('已暫停', 'paused') : asksApproval(run, a) ? waitWord(t, 'approval') : (lastAction(t, run, a) || t('正在處理', 'working')).slice(0, 160);
 
 export const procAlive = (p: TrackedProcess) => p.alive !== false && !p.endedAt;
 

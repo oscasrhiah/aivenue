@@ -1249,8 +1249,10 @@ export interface AgentRunInfo {
   stats: { events: number; tools: number; commands: number; filesChanged: string[]; filesMaybeChanged?: string[] };
   /** Spend the CLI reported for it (USD), for the cost limit. */
   costUsd?: number;
-  /** Last time it showed any sign of life (an event from its CLI). */
+  /** Last time it showed any sign of life (an event from its CLI, a call to Aivenue, the start of its turn). */
   lastEventAt?: number;
+  /** When this turn of it reached 10 minutes without one: the user is told, once per turn. */
+  stalledAt?: number;
   /** The user closed it (a stopped or finished sub-agent hidden from the agent map). */
   closed?: boolean;
   /** A sub-agent its parent handed off instead of waiting for it: who takes over its result. */

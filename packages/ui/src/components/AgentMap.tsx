@@ -9,7 +9,7 @@ import { failureLabel } from './AgentTurn';
 import { useT } from '../i18n';
 import { agentRole, agentStatus, cx, elapsed, firstLine, fmtTokens, modelLabel, providerColor, providerName, roleLabel, roleTone, subTitle } from '../util';
 import { Clamp } from './Clamp';
-import { isLive } from '../timeline';
+import { isLive, lastAction, quietText } from '../timeline';
 import { SwitchProvider } from './RunTools';
 import { ProcessWindow } from './DetailWindows';
 import type { TrackedProcess } from '../../../core/src/types';
@@ -80,7 +80,7 @@ export function AgentMap({ run, providers, onClose }: { run: WorkflowRun; provid
     const kids = childrenOf(a.id);
     return (
       <div className="am-tree" key={a.id}>
-        <Node t={t} agent={a} providers={providers} onOpen={() => setSelected(a.id)} />
+        <Node t={t} run={run} agent={a} providers={providers} onOpen={() => setSelected(a.id)} />
         {kids.length > 0 && <div className="am-sub">{kids.map(tree)}</div>}
       </div>
     );
@@ -192,11 +192,12 @@ export function Status({ t, agent, small }: { t: T; agent: AgentRunInfo; small?:
 export const cameBack = (a: AgentRunInfo, max = 80) =>
   a.status === 'failed' || a.status === 'cancelled' ? (a.error && !(a.status === 'cancelled' && ABORT_MARK.test(a.error)) ? firstLine(a.error, max) : '') : firstLine(a.finalText, max);
 
-function Node({ t, agent, providers, onOpen }: { t: T; agent: AgentRunInfo; providers: ProviderInfo[]; onOpen: () => void }) {
+function Node({ t, run, agent, providers, onOpen }: { t: T; run: WorkflowRun; agent: AgentRunInfo; providers: ProviderInfo[]; onOpen: () => void }) {
   const tokens = tokensOf(agent);
   const main = agent.role !== 'subagent' && agent.role !== 'advisor';
   const files = agent.stats.filesChanged.length;
   const outcome = main || isLive(agent) ? '' : cameBack(agent);
+  const doing = isLive(agent) && lastAction(t, run, agent);
   return (
     <button className={cx('am-node', roleTone(agent.role), main && 'am-root', isLive(agent) && 'live')} data-am-id={agent.id} onClick={onOpen} title={agent.brief ?? agent.task}>
       <div className="am-node-title">
@@ -221,7 +222,7 @@ function Node({ t, agent, providers, onOpen }: { t: T; agent: AgentRunInfo; prov
           {agent.failure && agent.status !== 'completed' && <span className="am-tag warn">{agent.failure.kind}</span>}
         </div>
       )}
-      {isLive(agent) && (agent.waiting || agent.activity) && <div className="am-node-doing">{agent.waiting ?? agent.activity!.replace(/^\S+\s/, '')}</div>}
+      {doing && <div className="am-node-doing">{doing}</div>}
       {outcome && (
         <div className={cx('am-node-result', agent.status === 'failed' && 'err')}>
           <Ico i={agent.status === 'completed' ? CornerDownRight : CircleX} size={14} /> {outcome}
@@ -383,7 +384,7 @@ function Detail({ t, run, agent, providers, onOpen }: { t: T; run: WorkflowRun; 
         <div className="am-section">
           <div className="am-label">{t('正在做', 'Doing now')}</div>
           <div className="working">
-            <Ico i={LoaderCircle} size={14} className="spark spin" /> {agent.activity?.replace(/^\S+\s/, '') ?? t('啟動中…', 'Starting…')}
+            <Ico i={LoaderCircle} size={14} className="spark spin" /> {[quietText(t, run, agent), agent.activity?.replace(/^\S+\s/, '')].filter(Boolean).join(' · ') || t('啟動中…', 'Starting…')}
           </div>
         </div>
       )}

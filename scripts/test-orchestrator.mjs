@@ -541,6 +541,77 @@ test('使用者停止、重跑 sub agent：上層 agent 收到通知並改收新
   assert.equal(r.agents[firstId].status, 'cancelled');
 });
 
+test('10 分鐘沒有動靜：主要 agent 也算，一個回合只標一次；等子 agent、等你核准的時間不算，停下後接著做的回合重新計時；派出子 agent 的照舊只收到一次通知', async () => {
+  const { orch, cwd } = setup({ resumable: true });
+  const got = {};
+  let id;
+  const agent = (role) => Object.values(orch.runs.get(id).agents).find((a) => a.role === role);
+  /** Nothing heard from it for `min` minutes, as the check every 15 seconds finds it: whether it is marked. */
+  const silent = (role, min = 11) => {
+    agent(role).lastEventAt = Date.now() - min * 60_000;
+    orch.watch(orch.runs.get(id));
+    return agent(role).stalledAt;
+  };
+  let subDone;
+  fakeAgents(orch, {
+    subagent: [async () => void (await new Promise((r) => (subDone = r)))],
+    executor: [
+      async (o, secret, opts) => {
+        got.early = silent('executor', 9);
+        got.first = silent('executor');
+        await new Promise((r) => setTimeout(r, 5));
+        got.again = silent('executor') === got.first;
+        // The computer sleeps for eight hours: nobody was silent.
+        const clock = Date.now;
+        Object.assign(agent('executor'), { stalledAt: undefined, lastEventAt: clock() });
+        orch.watch(orch.runs.get(id));
+        Date.now = () => clock() + 8 * 3600_000;
+        orch.watch(orch.runs.get(id));
+        got.slept = [agent('executor').stalledAt, Date.now() - agent('executor').lastEventAt < 5000];
+        Date.now = clock;
+        orch.watchedAt.set(id, clock());
+        const { subagent_id } = JSON.parse(await o.callTool(secret, 'spawn_subagent', { provider: 'fake2', task: 'help' }));
+        got.called = Date.now() - agent('executor').lastEventAt < 5000;
+        await until(() => subDone);
+        // It waits for its sub-agent in a call that stays open: that is no silence, and the page hears so.
+        const wait = o.callTool(secret, 'wait_subagent', { subagent_id });
+        agent('executor').lastEventAt = Date.now() - 5 * 60_000;
+        await until(() => Date.now() - agent('executor').lastEventAt < 5000);
+        got.sub = [silent('subagent') > 0, silent('subagent') > 0];
+        subDone();
+        got.told = [await wait, await o.callTool(secret, 'list_agents', {})].map((s) => (s.match(/no activity for 10 minutes/g) ?? []).length);
+        // The user takes long to allow something: not its silence, neither then nor right after.
+        agent('executor').stalledAt = undefined;
+        const push = o.callTool(secret, 'confirm_external_action', PUSH);
+        const card = await until(() => o.runs.get(id).approvals?.[0]);
+        got.waits = silent('executor');
+        o.approve(id, card.id, 'allow');
+        await push;
+        got.allowed = Date.now() - agent('executor').lastEventAt < 5000;
+        // Paused in the middle of a silence.
+        got.before = silent('executor') > 0;
+        o.pause(id);
+        return { lastSeq: 1, exitCode: 1, resumed: false, sessionId: 's1', finalText: '', error: 'Cancelled' };
+      },
+      async (o, secret) => {
+        got.next = [agent('executor').stalledAt, Date.now() - agent('executor').lastEventAt < 5000];
+        got.nextTurn = silent('executor') > 0;
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  id = orch.start(withSubs(cwd)).id;
+  await until(() => agent('executor')?.status === 'paused');
+  orch.resume(id);
+  const r = await settle(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual([got.early, got.first > 0, got.again, got.slept], [undefined, true, true, [undefined, true]]);
+  assert.ok(got.called, 'an answer from Aivenue is a sign of life');
+  assert.deepEqual([got.sub, got.told], [[true, true], [1, 0]]);
+  assert.deepEqual([got.waits, got.allowed, got.before], [undefined, true, true]);
+  assert.deepEqual([got.next, got.nextTurn], [[undefined, true], true], 'a turn of its own');
+});
+
 const gpuCsv = (used) => `0, Fake GPU, ${used}, 24576, 0\n1, Fake GPU, 20000, 24576, 95\n`;
 
 test('GPU 鎖：條件成立才上鎖、只拿空閒的卡、agent 結束自動釋放', async () => {

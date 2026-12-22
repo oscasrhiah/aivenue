@@ -26,7 +26,7 @@ new Function('require', 'module', 'exports', out.outputFiles[0].text)(require, m
 const React = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
 
-const agent = (o) => ({ status: 'running', provider: 'opencode', stats: { events: 0, tools: 0, commands: 0, filesChanged: [] }, startedAt: 1, depth: 0, task: '', ...o });
+const agent = (o) => ({ status: 'running', provider: 'opencode', stats: { events: 0, tools: 0, commands: 0, filesChanged: [] }, startedAt: 1, lastEventAt: Date.now(), depth: 0, task: '', ...o });
 const run = (subs, approvals) => ({
   id: 'r',
   status: 'running',

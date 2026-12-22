@@ -42,6 +42,7 @@ const bundled = await build({
       export { parseMarkdown, plain as mdPlain } from './packages/ui/src/markdown';
       export { resolveTarget as shotTarget, readPort, Cdp } from './packages/core/src/screenshot';
       export { doingNow } from './packages/ui/src/timeline';
+      export { quietText } from './packages/ui/src/timeline';
       export { matchesFilter, relativeDay } from './packages/ui/src/util';
       export { feed, preview as feedPreview, liveLine, turnSummary, reworkLine, plainPreview, stepState, isSubmissionText, groupLabel, groupCount, groupNames, checkRow, fullPath, errorPreview, isInternal, deliverableRows, batchesOf, batchCounts, runOverview, byFolder, shortTitle, deliverables, verificationStates, resultText, activityCounts, activityLabel, chatLines, issueCounts, verdictWords, reviseReason, talkOf, talkHead, talkState, workItems } from './packages/ui/src/timeline';
       export { actionsLink, ciDiagnosisBlock, diagnoseCi, failureSnippet, failureFocus, wantsCiDiagnosis } from './packages/core/src/ciDiagnose';
@@ -5672,6 +5673,26 @@ test('工作面板的檔案：整個資料夾一列的不會互相抵消或蓋�
   assert.deepEqual(files(copy('app.ts', 'applied'), run([file('app.ts', 'modified')]), copy('idea.ts', 'discarded'), copy('branch.ts', 'kept')), [['app.ts', 'added', 1]]);
   const two = W.workItems([{ ...run([{ path: 'README.md', abs: '/other/README.md', status: 'added', size: 1 }]), config: { cwd: '/other' } }, run([file('README.md', 'added')])]).files;
   assert.deepEqual(two.map((f) => [f.abs, f.folder]).sort(), [['/other/README.md', '/other'], ['/p/README.md', undefined]]);
+});
+
+test('agent 沒有動靜：執行中 3 分鐘沒有回報就寫出幾分鐘，放在最後一個動作前面；在等條件、等你核准或暫停時不寫，還沒回報過就從開始算', () => {
+  const zh = (z) => z;
+  const now = Date.now();
+  const min = (n) => now - n * 60_000 - 5_000;
+  const a = { id: 'a', status: 'running', startedAt: min(30), lastEventAt: min(4), activity: '▶ npm test' };
+  const run = { status: 'running' };
+  assert.equal(W.quietText(zh, run, a), '4 分鐘沒有動靜');
+  assert.equal(W.doingNow(zh, run, a), '4 分鐘沒有動靜 · npm test');
+  assert.equal(W.doingNow(zh, run, { ...a, activity: undefined }), '4 分鐘沒有動靜');
+  assert.equal(W.quietText((_z, en) => en, run, a), 'No activity for 4 min');
+  assert.equal(W.quietText(zh, run, { ...a, lastEventAt: min(2) }), '');
+  assert.equal(W.quietText(zh, run, { ...a, lastEventAt: undefined }), '30 分鐘沒有動靜');
+  assert.equal(W.quietText(zh, run, { ...a, waiting: '等「盤點」回覆' }), '');
+  assert.equal(W.quietText(zh, { status: 'paused' }, a), '');
+  assert.equal(W.quietText(zh, { ...run, approvals: [{ agentId: 'a' }] }, a), '');
+  // A card nobody waits for any more holds nobody up.
+  assert.equal(W.quietText(zh, { ...run, approvals: [{ agentId: 'a', abandoned: true }, { agentId: 'b' }] }, a), '4 分鐘沒有動靜');
+  for (const status of ['queued', 'paused', 'completed', 'cancelled']) assert.equal(W.quietText(zh, run, { ...a, status }), '', status);
 });
 
 test('工作面板的 agent：卡在你這邊時說明在等什麼，不寫正在處理', () => {

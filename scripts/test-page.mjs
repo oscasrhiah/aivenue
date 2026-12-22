@@ -195,6 +195,26 @@ test('對話多於 8 段時清單上方有篩選欄：比對標題與資料夾�
   assert.equal(await p.until(`${LIST}.split('|').length < 11 && ${LIST}`), '今天|PDF 匯出');
 });
 
+const live = (id, run = {}) => chat(id, id, { run: { status: 'running', endedAt: undefined, stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'running', rounds: [] } }, ...run } });
+test('agent 3 分鐘以上沒有回報：卡片在最後一個動作下面、工作面板和分工圖的那一列都寫出幾分鐘沒有動靜；在等的 agent 不寫', onPage, async () => {
+  const min = (n) => NOW - n * 60_000 - 5_000;
+  const agent = (id, o) => [id, { id, workflowId: 'a', provider: 'codex', depth: 0, status: 'running', task: id, startedAt: min(20), stats: { events: 1, tools: 1, commands: 1, filesChanged: [] }, ...o }];
+  const agents = Object.fromEntries([
+    agent('main', { role: 'executor', stage: 'implement', round: 1, lastEventAt: min(4), activity: '▶ npm test' }),
+    agent('s1', { role: 'subagent', parentId: 'main', depth: 1, title: '盤點', lastEventAt: min(12) }),
+    agent('s2', { role: 'subagent', parentId: 'main', depth: 1, title: '翻譯', lastEventAt: min(12), waiting: '等「盤點」回覆' }),
+  ]);
+  const p = await open({ runs: [live('a', { agents, stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'running', rounds: [{ n: 1, authorAgentId: 'main' }] } } })] }, { hash: '#/run/a', width: 1440 });
+  await p.until("!!document.querySelector('.work-panel')");
+  assert.deepEqual(await p.at("[...document.querySelectorAll('.wp-row .wp-sub')].map((e) => e.textContent)"), ['4 分鐘沒有動靜 · npm test', '12 分鐘沒有動靜', '等「盤點」回覆']);
+  // On the card itself, and in the rows of its sub-agents (open: a few of them).
+  const line = (id) => `[...document.querySelectorAll('[data-agent-id="${id}"] > .turn-body > .working')].map((e) => e.textContent.trim()).join('|')`;
+  assert.deepEqual([await p.at(line('main')), await p.at(line('s1')), await p.at(line('s2'))], ['啟動中…|4 分鐘沒有動靜', '啟動中…|12 分鐘沒有動靜', '等「盤點」回覆']);
+  assert.deepEqual(await p.at("[...document.querySelectorAll('.batch-why')].map((e) => e.textContent)"), ['12 分鐘沒有動靜', '等「盤點」回覆']);
+  await p.at("[...document.querySelectorAll('.topbar button')].find((b) => /分工圖/.test(b.textContent)).click()");
+  assert.deepEqual(await p.until("document.querySelector('.am-node-doing') && [...document.querySelectorAll('.am-node-doing')].map((e) => e.textContent)"), ['4 分鐘沒有動靜 · npm test', '12 分鐘沒有動靜', '等「盤點」回覆']);
+});
+
 test('進度面板記得上次的開合（桌面版和 VS Code 各自一份）：沒選過時寬視窗展開、窄視窗收合；工作流結束時自己收合不算選擇，看結束的工作流也不算；沒存成會恢復並說明', onPage, async () => {
   const live = (id) => chat(id, id, { run: { status: 'running', endedAt: undefined, stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'running', rounds: [] } } } });
   const data = () => ({ runs: [live('a'), live('b'), chat('over', 'over', { run: { steps: [{ id: '1', title: 'x', status: 'in_progress' }] } })] });

@@ -7,7 +7,7 @@ import { Status } from './AgentMap';
 import type { AgentRunInfo, GpuDetail, ProcessDetail, ProviderInfo, WorkflowRun } from '../../../core/src/types';
 import { hub, useAgentEvents } from '../api';
 import { useT } from '../i18n';
-import { isLive } from '../timeline';
+import { isLive, lastAction } from '../timeline';
 import { agentRole, cx, elapsed, modelLabel, providerColor, providerName, subTitle } from '../util';
 import { Transcript } from './Transcript';
 
@@ -100,6 +100,7 @@ export function AgentWindow({ run, agentId, providers, onClose, onGo }: { run: W
   if (!a) return null;
   // As on its card and in the agent map.
   const canStop = isLive(a) && a.role !== 'compactor' && ['running', 'paused', 'waiting_human'].includes(run.status);
+  const doing = lastAction(t, run, a);
   const stop = () => {
     setStopping(true);
     setFailed(undefined);
@@ -141,7 +142,7 @@ export function AgentWindow({ run, agentId, providers, onClose, onGo }: { run: W
         {a.effort ? ` · ${t('推理強度', 'effort')} ${a.effort}` : ''}
       </Row>
       <Row label={t('任務', 'Task')}>{a.brief ?? a.task}</Row>
-      {(a.waiting || a.activity) && <Row label={t('現在', 'Now')}>{a.waiting ?? a.activity?.replace(/^\S+\s/, '')}</Row>}
+      {doing && <Row label={t('現在', 'Now')}>{doing}</Row>}
       {a.failure && <Row label={t('狀況', 'Issue')}>{a.failure.action}</Row>}
       <Row label={t('統計', 'Stats')}>
         <span className="num">
