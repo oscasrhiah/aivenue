@@ -193,7 +193,7 @@ async function open(data, { width = 1300, hash = '#/new', rows = data.runs.lengt
         for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key: key === 'Space' ? ' ' : key, code: key, windowsVirtualKeyCode: KEYS[key], modifiers: k === key ? 0 : k.startsWith('Ctrl') ? 2 : 8, ...(type === 'keyDown' ? { text: { Enter: '\r', Space: ' ' }[key] } : {}) });
       }
     },
-    width: (width) => cdp.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false }),
+    width: (width, height = 900) => cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false }),
     type: (text) => cdp.send('Input.insertText', { text }),
     /** Text an input method still composes (type() then ends it). */
     compose: (text) => cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length }),
@@ -532,6 +532,8 @@ const provider = (id, name, spec) => ({ spec: { id, name, ...spec }, installed: 
 const PROVIDERS = [provider('claude', 'Claude Code'), provider('codex', 'Codex', { approvals: { type: 'fallback', zh: 'Codex 無法逐項詢問', en: '' } })];
 /** The folded sections: name, value (as read out), and + when open. */
 const ROWS = "[...document.querySelectorAll('.wf-modal .sect-toggle')].map((b) => (b.getAttribute('aria-expanded') === 'true' ? '+' : '') + b.querySelector('span').textContent + '：' + b.querySelector('.sect-value').textContent)";
+const row = (name) => `[...document.querySelectorAll('.wf-modal .sect-fold')].find((s) => s.querySelector('.sect-toggle span').textContent === '${name}')`;
+
 test('計畫寫到一半選了不寫計畫的流程：還在寫的那一列留在進度面板，寫完後是完成；沒有開始過的審查計畫不列；沒有跑過的計畫也不列', onPage, async () => {
   const planner = { id: 'p1', workflowId: 'a', role: 'planner', provider: 'codex', stage: 'plan', round: 1, depth: 0, status: 'running', task: '', startedAt: NOW, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] } };
   const run = chat('a', 'a', { run: { ...LIVE, agents: { p1: planner }, stages: { plan: { status: 'running', rounds: [{ n: 1, authorAgentId: 'p1' }] }, implement: { status: 'pending', rounds: [] } } } });
@@ -547,8 +549,6 @@ test('計畫寫到一半選了不寫計畫的流程：還在寫的那一列留�
   await p.at("window.show('a', { agents: {}, stages: { plan: { status: 'pending', rounds: [] }, implement: { status: 'running', rounds: [] } } })");
   await p.until(`${rows} === 'pending 實作,pending 審查程式碼'`);
 });
-
-const row = (name) => `[...document.querySelectorAll('.wf-modal .sect-fold')].find((s) => s.querySelector('.sect-toggle span').textContent === '${name}')`;
 
 test('工作流設定有八段先收成一行，寫出目前的值，和預設不同的有標示；用鍵盤展開；子 agent 的開關收著也能用；打開過的下次還開著；其他段照舊攤開', onPage, async () => {
   const p = await open({ runs: [], providers: PROVIDERS });
@@ -894,6 +894,24 @@ test('輸入框的控制項在 440 到 600 px 之間不會互相疊住，頁面�
     }
   }
   assert.deepEqual(bad, []);
+});
+
+test('又窄又矮的側欄裡，權限、顧問、流程的選單都不會超出視窗上緣：放不下就在選單裡捲動，第一項看得到也按得到', onPage, async () => {
+  const config = { plan: stage, implement: stage, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 } };
+  const draft = { ...config, cwd: '/work/app', assignment: { mode: 'manual' }, advisor: { mode: 'cross', provider: 'claude' } };
+  const p = await open({ vscode: true, runs: [], providers: PROVIDERS, presets: ['a', 'b', 'c'].map((id) => ({ id, name: `Preset ${id}`, config })), settings: { locale: 'en', theme: 'light', accent: '#3156c6', draft } }, { width: 290 });
+  await p.width(290, 480);
+  for (const button of ['.perm-btn', '.adv-btn', '.wf-btn']) {
+    await p.click('.wf-summary');
+    await p.click(`.wf-pop ${button}`);
+    await p.until("document.querySelectorAll('.wf-pop .perm-menu .perm-item').length > 2");
+    if (button === '.wf-btn') await p.until("/Preset c/.test(document.querySelector('.flow-menu').textContent)");
+    // As the wheel or the arrow keys would: the first and the last entry brought into view.
+    const seen = "(at) => { const all = [...document.querySelectorAll('.wf-pop .perm-menu .perm-item')]; const e = all.at(at); e.scrollIntoView({ block: 'nearest' }); const r = e.getBoundingClientRect(); return [Math.round(r.top) >= 0, Math.round(r.bottom) <= innerHeight, e.contains(document.elementFromPoint(r.x + r.width / 2, r.y + 12))].join(); }";
+    assert.deepEqual([await p.at(`(${seen})(-1)`), await p.at(`(${seen})(0)`)], ['true,true,true', 'true,true,true'], button);
+    await p.press('Escape', 'Escape');
+    await p.until("!document.querySelector('.wf-pop')");
+  }
 });
 
 test('背景程序的視窗在 290 px 的側欄裡，很長的日誌路徑也不會超出視窗', onPage, async () => {

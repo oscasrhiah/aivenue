@@ -3784,6 +3784,7 @@ textarea.code {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  overflow-y: auto;
 }
 
 .perm-menu.down {
@@ -3808,8 +3809,8 @@ textarea.code {
   padding: var(--sp-1);
 }
 
-.flow-menu .perm-item,
-.flow-note {
+.perm-menu > *:not(.flow-list),
+.flow-list > * {
   flex-shrink: 0;
 }
 

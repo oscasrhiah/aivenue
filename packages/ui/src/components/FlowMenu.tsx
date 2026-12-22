@@ -157,7 +157,7 @@ export function FlowButton({ className, title, label, draft, before, providers, 
     return () => document.removeEventListener('mousedown', close);
   }, [open]);
   useMenuKeys(open, list, btn, () => setOpen(false));
-  const down = useOpensDown(open, list, presets?.length);
+  const { down, room } = useOpensDown(open, list, presets?.length);
   const shift = useFitsRight(open, list);
   // Back on the button first: the window opened from here gives the focus back to it when it closes.
   const done = (then: () => void) => {
@@ -173,7 +173,7 @@ export function FlowButton({ className, title, label, draft, before, providers, 
         {onChange && <Ico i={ChevronDown} size={14} className="wf-chev" />}
       </button>
       {open && (
-        <div className={cx('perm-menu flow-menu', down && 'down')} role="menu" aria-label={t('流程', 'Flow')} aria-describedby={running ? note : undefined} ref={list} style={shift ? { left: -shift } : undefined}>
+        <div className={cx('perm-menu flow-menu', down && 'down')} role="menu" aria-label={t('流程', 'Flow')} aria-describedby={running ? note : undefined} ref={list} style={{ left: shift ? -shift : undefined, maxHeight: room && `min(60vh, 480px, ${room})` }}>
           {running && (
             <div id={note} role="none" className="flow-note">
               {running === 'review' ? t('審查還沒結束：換流程從下一則訊息起生效', 'The review is not over: another flow applies from the next message') : t('工作流還沒結束：從下一個開始的 agent 起生效', 'The workflow is not over: applies from the next agent that starts')}

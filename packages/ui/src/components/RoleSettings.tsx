@@ -993,7 +993,7 @@ export function AdvisorButton({ value, providers, onChange, onOpen, mains }: { v
   }, [open]);
   const shift = useFitsRight(open, menu, value.mode);
   // No room above (the new chat's composer near the top of its page): it opens downwards.
-  const down = useOpensDown(open, menu, value.mode);
+  const { down, room } = useOpensDown(open, menu, value.mode);
   useMenuKeys(open, menu, btn, () => setOpen(false), false, '[role="radio"]');
   // Off is 「關」 after the colon, a state, not the verb.
   const who = advisorWho(t, value, providers) || t('關', 'off');
