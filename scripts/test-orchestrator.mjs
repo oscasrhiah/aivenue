@@ -7772,7 +7772,8 @@ test('啟動時被別的程式占用、現在讀得出來的對話：打開它�
   const pushed = [];
   app.d.push = (m) => pushed.push(m.topic);
   assert.equal(app.reread(s.id), true);
-  assert.deepEqual([listed(app).damaged, listed(app).status, app.runs.get(s.id)?.config.title, pushed[0]], [undefined, 'interrupted', s.orch.runs.get(s.id).config.title, 'workflows']);
+  // Its page, open all the while, gets it too.
+  assert.deepEqual([listed(app).damaged, listed(app).status, app.runs.get(s.id)?.config.title, ...pushed.slice(0, 2)], [undefined, 'interrupted', s.orch.runs.get(s.id).config.title, 'workflow', 'workflows']);
   // About to be deleted.
   const other = heldStart();
   await assert.rejects(other.delete(s.id), /現在讀得出來|can be read now/);

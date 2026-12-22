@@ -68,7 +68,8 @@ function standInHub(data) {
       return (data.presets = data.presets.filter((x) => x.id !== id));
     },
     'workflows.list': lists,
-    'workflows.get': ({ id }) => data.runs.find((r) => r.id === id),
+    // (One whose record cannot be read is only in the list.)
+    'workflows.get': ({ id }) => data.runs.find((r) => r.id === id && !r.summary?.damaged),
     'workflows.cost': ({ id }) => data.costs[id],
     'workflows.preflight': ({ config }) => data.checks ?? (config.extraDirs ?? []).map((d) => ({ level: 'error', area: 'path', message: `找不到額外資料夾：${d}` })),
     'workflows.rename': ({ id, title }) => {
@@ -82,6 +83,12 @@ function standInHub(data) {
     },
     'attachments.upload': ({ name }) => ({ name, path: `/up/${name}`, size: 1 }),
     'processes.inspect': () => data.process,
+    // The files as they are now (`files`: what is in each, by its full path), and what a message changed in one.
+    'files.read': ({ path }) => {
+      if (!(path in data.files)) throw new Error('這個檔案現在不在');
+      return { text: data.files[path], truncated: false };
+    },
+    'changes.file': () => ({ diff: '@@ -1 +1 @@\n-before\n+agent\n', add: 1, del: 1 }),
     // A message starts the workflow the test has ready (`next`).
     'workflows.start': ({ config }) => {
       data.runs.push({ ...data.next, config });
@@ -346,6 +353,46 @@ test('agent 3 分鐘以上沒有回報：卡片在最後一個動作下面、工
   assert.deepEqual(await p.until("document.querySelector('.am-node-doing') && [...document.querySelectorAll('.am-node-doing')].map((e) => e.textContent)"), ['4 分鐘沒有動靜 · npm test', '12 分鐘沒有動靜', '等「盤點」回覆']);
 });
 
+test('在等額度重置、排隊、等你回答或暫停的子 agent：分工圖、它的詳細內容、按鈕上的數字、工作面板、批次那一列和它的卡片說的一樣，不算執行中，也不轉圈', onPage, async () => {
+  const at = new Date(NOW + 5 * DAY).setHours(9, 0, 0, 0);
+  const agent = (id, o) => [id, { id, workflowId: 'a', provider: 'codex', depth: 0, status: 'running', task: id, startedAt: NOW - 60_000, lastEventAt: NOW, stats: { events: 1, tools: 1, commands: 1, filesChanged: [] }, ...o }];
+  const run = (status, sub, o) => live('a', { status, stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'running', rounds: [{ n: 1, authorAgentId: 'main' }] } }, agents: Object.fromEntries([agent('main', { role: 'executor', stage: 'implement', round: 1, status: status === 'paused' ? 'paused' : 'running' }), agent('sub', { role: 'subagent', parentId: 'main', depth: 1, title: '盤點', activity: '▶ npm test', ...sub })]), ...o });
+  const question = { pending: { id: 'q', stage: 'implement', question: true, message: '？', allowText: true, options: [{ id: 'answer', label: '其他' }] } };
+  const word = `等額度重置 ${new Date(at).getFullYear() === new Date().getFullYear() ? '' : `${new Date(at).getFullYear()}/`}${new Date(at).getMonth() + 1}/${new Date(at).getDate()} 09:00`;
+  const text = (sel) => `(document.querySelector('${sel}')?.textContent ?? '').trim()`;
+  const turns = (sel) => `!!document.querySelector('${sel} .spin')`;
+  const panel = "[...document.querySelectorAll('.wp-row')].find((e) => e.textContent.includes('盤點'))";
+  for (const [why, r, state, row = state] of [
+    ['執行中', run('running', {}), '執行中', 'npm test'],
+    ['等額度重置', run('running', { status: 'queued', resetsAt: at }), word],
+    ['排隊', run('running', { status: 'queued' }), '排隊中'],
+    ['等你回答', run('waiting_human', { status: 'paused' }, question), '已暫停', '等你回答'],
+    ['暫停', run('paused', { status: 'paused' }), '已暫停'],
+    ['暫停時在等額度重置', run('paused', { status: 'queued', resetsAt: at }), '已暫停'],
+  ]) {
+    const works = state === '執行中';
+    const p = await open({ runs: [r] }, { hash: '#/run/a', width: 1440 });
+    await p.until(`!!document.querySelector('.batch-row') && !!${panel}`);
+    assert.equal(await p.at(turns('.batch-row')), works, `${why}: the row turns`);
+    assert.equal(await p.at(text('.batch-head')), '子 agent 批次 · 進行中 1', why);
+    assert.equal(await p.at(text('.batch-why')), row, why);
+    assert.deepEqual(await p.at(`((e) => [e.querySelector('svg').getAttribute('aria-label'), !!e.querySelector('.spin')])(${panel})`), [state, works], `${why}: in the work panel`);
+    assert.deepEqual(await p.at(`[${text('.am-open')}, !!document.querySelector('.am-open .am-dot'), document.querySelector('.am-open').title.split('\\n')[1]]`), [works ? '分工圖· 1' : '分工圖', works, `這則訊息派出的 agent：${works ? 1 : 0} 個執行中，共 1 個`], `${why}: the map's button`);
+    await p.click('.am-open');
+    await p.until("!!document.querySelector('[data-am-id=sub]')");
+    const working = r.status === 'paused' ? 0 : works ? 2 : 1;
+    assert.equal(await p.at("/，(\\d+) 個執行中/.exec(document.querySelector('.am-modal .dialog-body').textContent)?.[1] ?? '0'"), String(working), `${why}: the map's first line`);
+    assert.deepEqual([await p.at(text('[data-am-id=sub] .state-word')), await p.at(turns('[data-am-id=sub]'))], [state, works], `${why}: on the map`);
+    await p.click('[data-am-id=sub]');
+    await p.until("!!document.querySelector('.am-facts')");
+    assert.deepEqual([await p.at(text('.am-facts .state-word')), await p.at(turns('.am-modal')), await p.at("document.querySelector('.am-modal').textContent.includes('正在做')")], [state, works, works], `${why}: opened on the map`);
+    await p.press('Escape', 'Escape');
+    await p.at(`${panel}.click()`);
+    await p.until("!!document.querySelector('.detail-window')");
+    assert.deepEqual([await p.at(text('.detail-window .state-word')), await p.at("/現在/.test(document.querySelector('.detail-window').textContent)")], [state, works], `${why}: its window`);
+  }
+});
+
 test('設定的「通知」與「檢查新版本」；有新版本時，對話清單的「設定」上面和設定裡的版本旁各有一行，連到發布頁，沒有就什麼都不寫', onPage, async () => {
   let p = await open({ runs: [], update: { version: '0.4.5', url: 'https://example.com/releases' } });
   const bottom = "[...document.querySelectorAll('.side-bottom a')].map((a) => a.textContent.trim() + ' ' + a.getAttribute('href'))";
@@ -593,6 +640,24 @@ test('計畫寫到一半選了不寫計畫的流程：還在寫的那一列留�
   await p.until(`${rows} === 'pending 實作,pending 審查程式碼'`);
 });
 
+test('目標驗收途中選「標準」：驗收者工作時那一列留在進度面板，通過後是完成；沒通過又不再驗收的是略過；沒有開始過的不列', onPage, async () => {
+  const agent = (id, role, o) => ({ id, workflowId: 'a', role, provider: 'codex', stage: 'implement', round: 1, depth: 0, status: 'completed', task: '', startedAt: NOW, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] }, ...o });
+  const agents = { e1: agent('e1', 'executor'), v1: agent('v1', 'verifier', { stage: 'verify', status: 'running' }) };
+  const verify = (status, o) => ({ key: 'verify', roundLimit: 999, status, rounds: [{ n: 1, reviewerAgentId: 'v1', ...o }] });
+  const run = chat('a', 'a', { run: { ...LIVE, agents, stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'approved', rounds: [{ n: 1, authorAgentId: 'e1', submission: { summary: 'x' } }] }, verify: verify('running') } } });
+  Object.assign(run.config, { flow: 'standard', verify: { enabled: false, by: 'independent', verifier: role } });
+  const p = await open({ runs: [run], providers: PROVIDERS }, { hash: '#/run/a' });
+  const panel = "[...document.querySelectorAll('.pp-item')].map((e) => e.classList[1] + ' ' + e.innerText.replace(/\\s+/g, ' ').trim()).join() + '｜' + (/\\d+\\/\\d+.*/.exec(document.querySelector('.pp-head').textContent)?.[0] ?? '')";
+  assert.equal(await p.until(panel), 'done 實作 Codex,active 目標驗收 獨立驗收｜1/2');
+  const metrics = (met) => ({ verification: { outcome: met ? 'met' : 'not_met', summary: 'x', metrics: [{ id: 'M1', value: '1', met, evidence: 'x' }], issues: [] } });
+  await p.at(`window.show('a', { agents: { ...window.hub.runs[0].agents, v1: { ...window.hub.runs[0].agents.v1, status: 'completed' } }, stages: { ...window.hub.runs[0].stages, verify: ${JSON.stringify(verify('approved', metrics(true)))} } })`);
+  await p.until(`/^done 實作 Codex,done 目標驗收 獨立驗收.*｜2\\/2/.test(${panel})`);
+  await p.at(`window.show('a', { stages: { ...window.hub.runs[0].stages, verify: ${JSON.stringify(verify('running', metrics(false)))} } })`);
+  await p.until(`/^done 實作 Codex,skipped 目標驗收 獨立驗收.*｜1\\/2 · 略過 1/.test(${panel})`);
+  await p.at("window.show('a', { stages: { ...window.hub.runs[0].stages, verify: { key: 'verify', roundLimit: 999, status: 'pending', rounds: [] } } })");
+  await p.until(`${panel} === 'done 實作 Codex｜1/1'`);
+});
+
 test('工作流設定有八段先收成一行，寫出目前的值，和預設不同的有標示；用鍵盤展開；子 agent 的開關收著也能用；打開過的下次還開著；其他段照舊攤開', onPage, async () => {
   const p = await open({ runs: [], providers: PROVIDERS });
   const window_ = async () => {
@@ -741,7 +806,7 @@ test('能力頁：另一邊存了別的角色的指示時，正在寫的那段�
 test('成本分解：角色表有「模型呼叫」，不完整的寫「至少」、沒回報的寫「未知」；另外兩列寫出工具說明和 CLI 自帶的內容，都標明是估算；以前的紀錄看起來和原本一樣；窄視窗的文字不會被切掉，表也不用左右捲', onPage, async () => {
   const seen = { uncachedInput: 100800, cachedInput: 519100, output: 12600, reasoning: 2700, events: 1, costUsd: 0 };
   const line = (role, calls) => ({ key: role, role, agents: 1, agentMs: 1000, observed: seen, promptTokens: 500, turns: 1, ...(calls ? { calls } : {}) });
-  const blocks = [...Array(14)].map((_, i) => ({ key: `shared.x${i}`, chars: 400, tokens: 100, turns: 2 }));
+  const blocks = [...Array(14)].map((_, i) => ({ key: i ? `shared.x${i}` : 'shared.separators', chars: 400, tokens: 100, turns: 2 }));
   const cost = (rows, starts) => ({ wallMs: 1000, agentMs: 1000, waitingMs: 0, rows, models: [], total: seen, blocks, cut: [], turns: 3, ...(starts ? { starts } : {}) });
   const costs = {
     now: cost([{ ...line('planner', { n: 14, unknown: 0 }), key: 'answer@planner' }, line('subagent', { n: 12, unknown: 1 }), line('verifier', { n: 0, unknown: 1 })], { turns: 3, tools: { tokens: 1500, turns: 3 }, cli: { tokens: 6900, turns: 2 } }),
@@ -761,7 +826,7 @@ test('成本分解：角色表有「模型呼叫」，不完整的寫「至少�
   const now = await shown('now');
   assert.deepEqual(now.head, ['角色', '次數', '模型呼叫']);
   assert.deepEqual(now.calls, ['14', '至少 12', '未知', '至少 26']);
-  assert.deepEqual([now.rows.length, ...now.rows.slice(0, 3)], [14, 'CLI 自帶的內容：約 6.9k tokens，佔 70%，2 次，另 1 次未知', 'Aivenue 的工具說明：最多 1.5k tokens，佔 15%，3 次', 'shared.x0：100 tokens，佔 1%，2 次']);
+  assert.deepEqual([now.rows.length, ...now.rows.slice(0, 3)], [14, 'CLI 自帶的內容：約 6.9k tokens，佔 70%，2 次，另 1 次未知', 'Aivenue 的工具說明：最多 1.5k tokens，佔 15%，3 次', '共用：分隔：100 tokens，佔 1%，2 次']);
   assert.match(now.note, /估算，不是計費/);
   await p.at("[...document.querySelectorAll('.cost-window .hint-more')].at(-1).click()");
   assert.match(await p.until("document.querySelector('.cost-window .hint-rest')?.textContent"), /每次呼叫模型都會再讀一次，大多來自快取，所以不是花費或額度的占比/);
@@ -773,7 +838,7 @@ test('成本分解：角色表有「模型呼叫」，不完整的寫「至少�
   assert.deepEqual([silent.calls, silent.rows.at(-1)], [['未知', '未知'], 'CLI 自帶的內容：未知']);
   await p.press('Escape');
   const before = await shown('before');
-  assert.deepEqual([before.head, before.calls, before.rows.length, before.rows[0]], [['角色', '次數', '耗時'], [], 12, 'shared.x0：100 tokens，佔 7%，2 次']);
+  assert.deepEqual([before.head, before.calls, before.rows.length, before.rows[0]], [['角色', '次數', '耗時'], [], 12, '共用：分隔：100 tokens，佔 7%，2 次']);
   assert.equal(before.note, 'Aivenue 組裝的估算');
   // The one column more fits a narrow window too, in the longer language. (A font of the same widths on every system.)
   p = await open({ ...data, settings: { locale: 'en', theme: 'light', accent: '#3156c6' } }, { width: 1000, hash: '#/run/now' });
@@ -801,32 +866,45 @@ test('核准沒有生效時，原因留在卡片那裡，卡片收掉後也看�
   assert.equal(await p.at("document.querySelector('.approvals .note.err')"), null);
   // Answered in another window: the reason stands at the card, and stays once the card is gone.
   await p.at("window.refused['workflows.approve'] = '這個核准請求已經失效'");
-  await p.click(button(1, 2));
+  await p.at(`document.querySelector('${button(1, 2)}').focus()`);
+  await p.press('Enter');
   assert.match(await p.until("document.querySelector('.approval:nth-child(1) .note.err')?.textContent"), /沒有生效：這個核准請求已經失效/);
-  assert.equal(await p.at(`document.querySelector('${button(1, 2)}').disabled`), false, 'it can be tried again');
+  assert.deepEqual(await p.at(`((b) => [b.ariaDisabled, document.activeElement === b])(document.querySelector('${button(1, 2)}'))`), [null, true], 'it can be tried again, and has the focus');
   await p.at("window.show('a', { approvals: [] })");
   assert.match(await p.until("!document.querySelector('.approval') && document.querySelector('.approvals .note.err')?.textContent"), /推送：origin main[\s\S]*這個核准請求已經失效/);
   await p.click('.approvals .note.err button');
   await p.until("!document.querySelector('.approvals')");
 });
 
-test('決定卡連按兩下只送出一次，不會變成「這個決定已經失效」；沒有生效時寫出原因，可以再按', onPage, async () => {
+test('決定卡連按兩下只送出一次，不會變成「這個決定已經失效」；沒有生效時寫出原因，可以再按，用鍵盤按的焦點還在那顆按鈕上；問題卡也一樣', onPage, async () => {
   const options = [{ id: 'more', label: '再審一輪' }, { id: 'switch:claude', label: '改用 Claude Code' }, { id: 'raise', label: '調整上限', input: { min: 1, max: 100, value: 95 } }, { id: 'abort', label: '停止工作流' }];
-  const p = await open({ runs: [chat('a', 'a', { run: { ...LIVE, status: 'waiting_human', pending: { id: 'd1', stage: 'implement', message: '怎麼辦？', allowText: true, options } } })], providers: PROVIDERS }, { hash: '#/run/a' });
+  const waits = (id, pending) => chat(id, id, { run: { ...LIVE, status: 'waiting_human', pending: { id: 'd1', stage: 'implement', message: '怎麼辦？', allowText: true, ...pending } } });
+  const p = await open({ runs: [waits('a', { options }), waits('q', { question: true, options: [{ id: 'answer:0', label: '要' }, { id: 'abort', label: '停止工作流' }] })], providers: PROVIDERS }, { hash: '#/run/a' });
   const decided = asked('workflows.decide', 'c.optionId');
-  const off = "[...document.querySelectorAll('.decision .btn')].map((b) => (b.disabled ? 1 : 0)).join('')";
+  const off = "[...document.querySelectorAll('.decision .btn')].map((b) => (b.disabled || b.ariaDisabled ? 1 : 0)).join('')";
   const press = (label) => `[...document.querySelectorAll('.decision .btn')].find((b) => b.textContent.startsWith('${label}')).click()`;
   await p.until("!!document.querySelector('.decision')");
-  await p.at("window.refused['workflows.decide'] = '連線中斷'");
-  await p.click('.decision .btn');
-  assert.equal(await p.until("document.querySelector('.decision .note.err')?.textContent"), '連線中斷');
-  assert.equal(await p.at(off), '0000', 'it can be tried again');
-  await p.at('window.refused = {}');
+  /** Pressed by keyboard and refused: where the focus is meanwhile, and then. */
+  const refused = async (button) => {
+    await p.at(`window.refused['workflows.decide'] = '連線中斷'; window.hold = ['workflows.decide']; ${button}.focus()`);
+    await p.press('Enter');
+    const on = `document.activeElement === ${button}`;
+    const meanwhile = [await p.until(`${off}.includes('1') && ${off}`), await p.at(on)];
+    await p.at('window.hold = []; window.go()');
+    assert.equal(await p.until("document.querySelector('.decision .note.err')?.textContent"), '連線中斷');
+    return [...meanwhile, await p.at(off), await p.at(on)];
+  };
+  assert.deepEqual(await refused("document.querySelector('.decision .btn')"), ['1111', true, '0000', true], 'it can be tried again');
+  await p.at("location.hash = '#/run/q'");
+  await p.until("((r) => r && (r.checked || void r.click()))(document.querySelector('.decision input[type=radio]'))");
+  for (const n of [0, 1]) assert.deepEqual(await refused(`document.querySelectorAll('.decision .btn')[${n}]`), ['11', true, '00', true], 'a question');
+  await p.at("location.hash = '#/run/a'; window.calls = []; window.refused = {}");
+  await p.until(`${off} === '0000'`);
   await p.click('.decision .btn');
   await p.click('.decision .btn', 2);
   for (const label of ['改用', '停止工作流']) await p.at(press(label));
   await new Promise((r) => setTimeout(r, 100));
-  assert.equal(await p.at(decided), '["more","more"]');
+  assert.equal(await p.at(decided), '["more"]');
   assert.equal(await p.at(off), '1111');
   assert.equal(await p.at("document.querySelector('.decision .note.err')"), null);
 });
@@ -989,6 +1067,24 @@ test('同一段對話裡較早的訊息，隔離副本還沒處理的也有看�
   assert.equal(await p.at(`!!${later}`), false);
 });
 
+test('紀錄讀不出來的對話，頁面上可以再讀一次：還是讀不出來就說一聲；讀得出來就直接顯示，不必先去別的頁面，焦點到標題', onPage, async () => {
+  const held = { damaged: '/data/runs/a', held: true, title: '現在讀不出來 12/23 05:00' };
+  const p = await open({ runs: [chat('a', 'a', { run: { summary: held } })], providers: PROVIDERS });
+  await p.at("location.hash = '#/run/a'");
+  const button = "[...document.querySelectorAll('.chat-deleted .btn')].find((b) => b.textContent.trim() === '再讀一次')";
+  await p.until(`!!${button}`);
+  await p.at(`${button}.focus()`);
+  await p.press('Enter');
+  assert.match(await p.until("/還是讀不出來/.exec(document.querySelector('.chat-deleted').textContent) && document.querySelector('.chat-deleted').textContent"), /\d\d:\d\d:\d\d 再讀過，還是讀不出來/);
+  assert.equal(await p.at("document.activeElement.textContent.trim()"), '再讀一次');
+  // The program lets go; the hub sends what it could read.
+  await p.at("delete window.hub.runs[0].summary");
+  await p.press('Enter');
+  await p.at("window.show('a'); window.relist()");
+  await p.until("document.querySelector('.title-text')?.textContent === 'a' && document.activeElement.className === 'title-text'");
+  await p.until("!/讀不出來/.test(document.getElementById('root').textContent)");
+});
+
 test('對話載入時寫「載入中…」，找不到的寫明並可以開新對話，都不是新對話的首頁：那裡打的字不會變成新的任務', onPage, async () => {
   const p = await open({ runs: [chat('a', 'a')], providers: PROVIDERS });
   const main = "document.querySelector('.main').innerText.trim()";
@@ -1004,6 +1100,13 @@ test('對話載入時寫「載入中…」，找不到的寫明並可以開新�
   await p.click('.chat-deleted .btn');
   await p.until(`location.hash === '#/new' && !!${BOX}`);
 });
+
+/**
+ * Under the message box: which of the two names are cut, the width of the workflow's button (50 px: only its icon and the
+ * chevron are left) and the room nothing uses. Each text's own width against its box, in fractions of a pixel: scrollWidth
+ * is rounded, and misses what is enough for an ellipsis.
+ */
+const NAMES = "(() => { const cut = (s) => { const e = document.querySelector('.wf-row ' + s); const r = document.createRange(); r.selectNodeContents(e); return r.getBoundingClientRect().width > e.getBoundingClientRect().width + 0.01; }; const box = (s) => document.querySelector(s).getBoundingClientRect(); return { names: ['.wf-folder .wf-text', '.adv-who'].filter(cut).join(), flow: box('.wf-row .wf-btn').width, free: box('.wf-row').right - box('.wf-row .wf-btn').right }; })()";
 
 test('輸入框的控制項在 440 到 600 px 之間不會互相疊住，頁面也不會橫向捲動：放不下時流程先縮，資料夾和顧問的名字接著縮，權限一直完整', onPage, async () => {
   // In the row, each control ends before the next one begins, and the last before the page's edge.
@@ -1021,9 +1124,41 @@ test('輸入框的控制項在 440 到 600 px 之間不會互相疊住，頁面�
       await p.width(width);
       const o = await p.at(over);
       if (o) bad.push(`${locale} ${permission} ${width}: ${o}`);
+      const { names: cut, flow } = await p.at(NAMES);
+      if (cut && flow > 50.5) bad.push(`${locale} ${permission} ${width}: ${cut} cut, the workflow has ${Math.round(flow)}`);
     }
   }
   assert.deepEqual(bad, []);
+});
+
+test('輸入框下的資料夾和顧問的名字，流程還有字可以縮時一個字都不少（少零點幾 px 就會變成「顧問：…」）；流程用不到的位置留給它們，中文和英文、桌面版和 VS Code 都一樣', onPage, async () => {
+  const names = [provider('claude', 'Claude Code'), provider('codex~work', 'Codex（工作帳號）')];
+  const four = { plan: { ...stage, author: { provider: 'claude' }, reviewer: { provider: 'codex~work' } }, implement: { ...stage, reviewer: { provider: 'claude' } } };
+  const long = { cwd: '/work/aivenue-improve-0.4.4-page-and-restore', advisor: { mode: 'cross', provider: 'codex~work', model: 'deepseek-v4.1-flash-experimental' } };
+  const bad = [];
+  let short = 0;
+  for (const [locale, vscode] of [['zh-TW', false], ['zh-TW', true], ['en', false], ['en', true]]) {
+    const runs = [['usual', four], ['long', { ...four, ...long }], ['one', long]].map(([id, config]) => {
+      const run = chat(id, id, { cwd: '/work/agenthub-narrow' });
+      Object.assign(run.config, { assignment: { mode: 'manual' } }, config);
+      return run;
+    });
+    const p = await open({ vscode, runs, providers: names, settings: { locale, theme: 'light', accent: '#3156c6' } }, { hash: '#/run/usual' });
+    await p.at("document.head.insertAdjacentHTML('beforeend', '<style>* { font-family: Arial, Liberation Sans, sans-serif !important }</style>')");
+    assert.equal(await p.at("document.querySelector('.wf-row .adv-who').textContent"), locale === 'en' ? 'Advisor: off' : '顧問：關');
+    for (const { id } of runs) {
+      await p.at(`location.hash = '#/run/${id}'`);
+      await p.until(`document.querySelector('.title-text')?.textContent === '${id}'`);
+      for (const width of [1440, 1000, 700, 640, 600, 560, 520, 480]) {
+        await p.width(width);
+        const o = await p.at(NAMES);
+        if (o.free < 1) short++;
+        if (o.names && (o.flow > 50.5 || o.free > 1)) bad.push(`${locale} ${vscode ? 'vscode' : 'desktop'} ${id} ${width}: ${o.names}, the workflow has ${Math.round(o.flow)}, free ${Math.round(o.free)}`);
+      }
+    }
+  }
+  assert.deepEqual(bad, []);
+  assert.ok(short > 20, `the workflow was short of room in ${short} looks`);
 });
 
 test('又窄又矮的側欄裡，權限、顧問、流程的選單都不會超出視窗上緣：放不下就在選單裡捲動，第一項看得到也按得到', onPage, async () => {
@@ -1072,7 +1207,7 @@ test('290 px 的側欄裡，核准卡和「改用…」的按鈕不會超出卡�
   }
 });
 
-test('同一個資料夾有好幾段對話在工作時，290 px 的矮側欄裡，送出前的詢問不會把輸入框擠出視窗：問題自己捲動，按鈕和輸入框都看得到', onPage, async () => {
+test('同一個資料夾有好幾段對話在工作時，290 px 的矮側欄裡，送出前的詢問不會把輸入框擠出視窗：問題自己捲動，按鈕和輸入框都看得到；離開再回來時「還沒有送出」的說明也一樣', onPage, async () => {
   const checks = [1, 2, 3].map((n) => ({ level: 'warn', area: 'path', ask: true, workflowId: 'a', message: `另一段對話「把供應商清單改成表格並補上測試 ${n}」也正在這個資料夾裡工作，兩邊可能會改到同一個檔案` }));
   const p = await open({ vscode: true, runs: [chat('a', 'a')], providers: PROVIDERS, checks }, { width: 290 });
   await p.width(290, 640);
@@ -1085,8 +1220,84 @@ test('同一個資料夾有好幾段對話在工作時，290 px 的矮側欄裡�
     await p.until("document.querySelectorAll('.note .pf-item').length === 3");
     const seen = "[...document.querySelectorAll('.note[role=alert] .row .btn, .composer textarea, .composer .send')].map((e) => { const r = e.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && e.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); }).join()";
     assert.equal(await p.at(seen), 'true,true,true,true', hash);
-    await p.at("document.querySelector('.note[role=alert] .row .btn').click()");
+    // Left with the question open: what is said on coming back lists the same problems.
+    await p.at("location.hash = '#/settings/general'");
+    await p.until("!document.querySelector('.composer')");
+    await p.at(`location.hash = '${hash}'`);
+    await p.until("document.querySelectorAll('.note.closable .pf-item').length === 3");
+    assert.equal(await p.at(seen), 'true,true', `${hash}: left and back`);
+    await p.at("document.querySelector('.note.closable > .icon-btn').click()");
   }
+});
+
+const file = (path, status, o) => ({ path, abs: `/work/app/${path}`, status, size: 9, mtime: 5, restore: 'can', ...o });
+/** The files a message changed go back to how they were before it (or, with `restore` 'can', to how it left them). */
+const goBack = (p, restore, files) => p.at(`(() => { const r = window.hub.runs[0]; window.hub.files = ${JSON.stringify(files)}; window.show(r.id, { outputs: r.outputs.map((o) => ({ ...o, restore: '${restore}' })), changes: { undo: r.outputs.length } }); })()`);
+
+test('檔案還原後，開著的視窗的「內容」、展開的「預覽」和圖片都換成還原後的樣子，取消還原也一樣；還原掉的新檔案不會留下收不起來的預覽', onPage, async () => {
+  const agent = { '/work/app/notes.txt': 'by the agent', '/work/app/new.txt': 'by the agent' };
+  const before = { '/work/app/notes.txt': 'as before' };
+  const p = await open({ runs: [chat('a', 'a', { run: { changes: {}, outputs: [file('new.txt', 'added'), file('notes.txt', 'modified'), file('pic.png', 'modified')] } })], files: agent }, { hash: '#/run/a' });
+  // (The picture's address: a port nobody answers at.)
+  await p.at("window.__AIVENUE__ = { wsUrl: 'ws://127.0.0.1:1/ws' }");
+  await p.click('.outputs-head');
+  const previews = "[...document.querySelectorAll('.outputs .out-preview')].map((e) => e.textContent).join('|')";
+  const picture = "document.querySelector('.out-thumb').src";
+  const press = (row, label) => p.at(`[...document.querySelectorAll('.out-row')].find((e) => e.textContent.includes('${row}')).querySelectorAll('button').forEach((b) => b.textContent === '${label}' && b.click())`);
+  await press('new.txt', '預覽');
+  await press('notes.txt', '預覽');
+  await p.until(`${previews} === 'by the agent|by the agent'`);
+  const shown = await p.at(picture);
+  await goBack(p, 'done', before);
+  await p.until("document.querySelectorAll('.out-path.gone').length === 1");
+  await p.until(`${previews} === ''`);
+  assert.notEqual(await p.at(picture), shown, 'the picture is loaded anew');
+  await press('notes.txt', '預覽');
+  await p.until(`${previews} === 'as before'`);
+  await goBack(p, 'can', agent);
+  await p.until(`${previews} === '' && ${picture} === ${JSON.stringify(shown)}`);
+
+  // The window of one file: its content follows, while it stays open.
+  await press('notes.txt', '看差異');
+  await p.until("[...document.querySelectorAll('.dialog [role=radio]')].some((b) => b.textContent === '內容' && (b.click(), true))");
+  const content = "document.querySelector('.dialog .out-preview')?.textContent";
+  await p.until(`${content} === 'by the agent'`);
+  await goBack(p, 'done', before);
+  await p.until(`${content} === 'as before'`);
+  await goBack(p, 'can', agent);
+  await p.until(`${content} === 'by the agent'`);
+});
+
+test('檔案視窗的「取消還原」只在放回來的就是這個檔案時才有：你自己放回去的也標已還原，按了會變成取消別的檔案，所以不給', onPage, async () => {
+  const p = await open({ runs: [chat('a', 'a', { run: { changes: { undo: 1 }, outputs: [file('README.md', 'modified', { restore: 'done' }), file('table.js', 'modified', { restore: 'done', undo: true })] } })], files: {} }, { hash: '#/run/a' });
+  await p.click('.outputs-head');
+  const said = async (row) => {
+    await p.at(`[...document.querySelectorAll('.out-row')].find((e) => e.textContent.includes('${row}')).querySelectorAll('button').forEach((b) => b.textContent === '看差異' && b.click())`);
+    const text = await p.until("document.querySelector('.dialog .diff') && document.querySelector('.dialog .restore-note').textContent.trim()");
+    await p.press('Escape');
+    await p.until("!document.querySelector('.dialog')");
+    return text;
+  };
+  assert.equal(await said('README.md'), '這個檔案已還原，下面是當時的改動。');
+  assert.equal(await said('table.js'), '這個檔案已還原，下面是當時的改動。 取消還原');
+});
+
+test('290 px 的側欄裡，檔案清單和檔案視窗的標題都寫出整個路徑，看得出「還原」的是哪一個檔案', onPage, async () => {
+  const name = 'packages/ui/src/components/RoleSettings.tsx';
+  const p = await open({ vscode: true, runs: [chat('a', 'a', { run: { changes: {}, outputs: [file(name, 'modified')] } })], files: {} }, { width: 290, hash: '#/run/a' });
+  await p.click('.outputs-head');
+  assert.deepEqual(await p.until("((e) => e && [e.textContent, e.scrollWidth <= e.clientWidth, document.documentElement.scrollWidth <= innerWidth])(document.querySelector('.out-path'))"), [name, true, true]);
+  await p.at("[...document.querySelectorAll('.out-row button')].find((b) => b.textContent === '看差異').click()");
+  await p.until("[...document.querySelectorAll('.dialog-foot button')].some((b) => b.textContent === '還原')");
+  // Every line of it ends inside the title, and the title before the close button.
+  assert.deepEqual(await p.at("(() => { const h = document.querySelector('.dialog-title'); const box = h.getBoundingClientRect(); const text = document.createRange(); text.selectNodeContents(h); return [h.textContent, [...text.getClientRects()].every((r) => r.right <= box.right + 0.5 && r.bottom <= box.bottom + 0.5), box.right <= document.querySelector('.dialog-head .icon-btn').getBoundingClientRect().left]; })()"), [name, true, true]);
+});
+
+test('290 px 的側欄裡，對話紀錄的一行有很長、沒有空格的名稱（另一段對話的標題、路徑），對話也不會左右捲動', onPage, async () => {
+  const log = ['info', 'warn', 'error'].map((level) => ({ ts: NOW, level, chat: true, text: `Preflight: the workflow of another chat, "packages_core_src_orchestrator_ts_resumeInterrupted_fails", is running in this folder` }));
+  const p = await open({ vscode: true, runs: [chat('a', 'a', { run: { log } })] }, { width: 290, hash: '#/run/a' });
+  await p.until("document.querySelectorAll('.divider.event').length === 3");
+  assert.deepEqual(await p.at("((e) => [e.scrollWidth - e.clientWidth, document.documentElement.scrollWidth])(document.querySelector('.thread'))"), [0, 290]);
 });
 
 test('背景程序的視窗在 290 px 的側欄裡，很長的日誌路徑也不會超出視窗', onPage, async () => {
@@ -1316,6 +1527,121 @@ test('停止的工作流先在輸入框下改了權限再接續：先把改過�
   assert.deepEqual(await p.at(calls), ['resumeInterrupted b ""']);
 });
 
+test('連按兩下「接續」只接續一次，不會多出「只有已中斷或已停止的工作流可以接續」；沒有接續成時可以再按', onPage, async () => {
+  const over = (id, status, o) => Object.assign(working(), { id, status, endedAt: NOW, stages: { plan: { status: 'approved', rounds: [] }, implement: { status: 'cancelled', rounds: [] } }, ...o });
+  const p = await open({ runs: [over('a', 'cancelled'), over('b', 'interrupted', { interruptedFrom: 'running' })], providers: PROVIDERS }, { hash: '#/run/a' });
+  const resumed = asked('workflows.resumeInterrupted', 'c.id');
+  for (const [id, label] of [['a', '接續原工作流'], ['b', '接續']]) {
+    await p.at(`location.hash = '#/run/${id}'; window.calls = []; window.refused = { 'workflows.resumeInterrupted': '連線中斷' }`);
+    const button = `[...document.querySelectorAll('.chat .note .btn')].find((b) => b.textContent.trim() === '${label}')`;
+    await p.until(`!!${button}`);
+    await p.at(`${button}.focus()`);
+    await p.press('Enter');
+    assert.equal(await p.until(NOTE), '連線中斷');
+    await p.at('window.refused = {}');
+    await p.press('Enter', 'Enter');
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(await p.at(resumed), `["${id}","${id}"]`, 'the one that was refused, and one more');
+    assert.equal(await p.at(`${NOTE} ?? null`), null);
+  }
+});
+
+test('工作流停止後才選的隔離模式、資料夾、安全檢查，接續的工作流不會照著做：按之前就寫出來；執行中畫面寫的是它自己的，中途改別的設定、離開再回來都不會弄丟選好的；執行中重新送出會帶著，結束後選好的還在', onPage, async () => {
+  const run = Object.assign(working(), { status: 'cancelled', endedAt: NOW, stages: { plan: { status: 'approved', rounds: [] }, implement: { status: 'cancelled', rounds: [] } } });
+  const p = await open({ runs: [run], providers: PROVIDERS, next: chat('b', 'b', { run: LIVE }) }, { hash: '#/run/a' });
+  const shows = "[document.querySelector('.composer .perm-btn').title, document.querySelector('.composer .perm-btn').classList.contains('warn'), document.querySelector('.composer .wf-folder').title].join('|')";
+  await choose(p, '.perm-btn', '隔離模式');
+  await p.press('Escape');
+  await p.click('.composer .wf-folder');
+  await p.at("(() => { const e = document.querySelector('.wf-modal [data-part=folder] input'); e.focus(); e.select(); })()");
+  await p.type('/work/other');
+  const check = "[...document.querySelectorAll('.wf-modal label.check')].find((e) => e.textContent.trim() === '安全檢查')";
+  await p.at(`${check}.click()`);
+  await p.press('Escape');
+  assert.equal(await p.until(`${shows}.includes('other') && ${shows}`), '權限：全自動 · 隔離模式|false|資料夾：/work/other');
+  const waits = '改用隔離模式、工作資料夾改成 other、開啟安全檢查';
+  assert.ok((await p.at("document.querySelector('.chat .note').textContent")).includes(waits), 'said before it is pressed');
+  await p.at("[...document.querySelectorAll('.chat .note .btn')].find((b) => b.textContent.trim() === '接續原工作流').click()");
+  await p.until("window.calls.some((c) => c.method === 'workflows.resumeInterrupted')");
+  await p.at("window.show('a', { status: 'running' })");
+  await p.until(`${SEND} === '暫停'`);
+  // What it has: not isolated, in its folder, without the check. Changing something else, or leaving, loses nothing.
+  assert.equal(await p.at(shows), '權限：全自動|true|資料夾：/work/app');
+  assert.ok((await p.at("document.querySelector('.dock').textContent")).includes(waits));
+  await choose(p, '.perm-btn', '自動編輯');
+  await p.at("location.hash = '#/new'");
+  await p.until("!!document.querySelector('.home')");
+  await p.at("location.hash = '#/run/a'");
+  await p.until(`!!document.querySelector('.topbar') && ${shows} === '權限：自動編輯|false|資料夾：/work/app'`);
+  await p.click('.composer .wf-folder');
+  assert.equal(await p.until(`${check} && [document.querySelector('.wf-modal [data-part=folder] input').value, ${check}.querySelector('input').checked, ${check}.parentElement.querySelector('.note').textContent.slice(0, 17)].join('|')`), '/work/app|false|這次工作流開始時沒有開啟安全檢查，');
+  await p.press('Escape');
+  // Over: the next message has all of it.
+  await p.at("window.show('a', { status: 'completed' })");
+  assert.equal(await p.until(`${SEND} !== '暫停' && ${shows}`), '權限：自動編輯 · 隔離模式|false|資料夾：/work/other');
+  // Sent again while it runs: with what was chosen.
+  await p.at("window.show('a', { status: 'running' })");
+  await p.until(`${SEND} === '暫停'`);
+  await p.at("[...document.querySelectorAll('.user-actions button')].at(-1).click()");
+  await p.until("!!document.querySelector('[role=dialog] .btn, [role=alertdialog] .btn')");
+  await p.at("[...document.querySelectorAll('[role=dialog] .btn, [role=alertdialog] .btn')].find((b) => b.textContent.trim() !== '取消').click()");
+  assert.deepEqual(await p.until("window.calls.filter((c) => c.method === 'workflows.edit').map((c) => [c.params.config.isolation, c.params.config.securityReview, c.params.config.permission])[0]"), ['worktree', true, 'edit']);
+});
+
+test('執行中選了帶隔離模式的常用組合：權限那裡照工作流真正的樣子寫，輸入框下寫明隔離模式從下一則訊息起；結束後就是隔離模式；中途換回原本的設定就不寫，結束後也不隔離', onPage, async () => {
+  const presets = [{ id: 'p1', name: '在副本裡做', config: { plan: { ...stage, enabled: false }, implement: stage, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' }, permission: 'auto', isolation: 'worktree' } }];
+  const p = await open({ runs: [working()], providers: PROVIDERS, presets }, { hash: '#/run/a' });
+  const says = "document.querySelector('.composer .perm-btn').title + '｜' + (document.querySelector('.next-line')?.textContent ?? '')";
+  const now = async (status) => {
+    await p.at(`window.show('a', { status: '${status}' })`);
+    await p.until(`(${SEND} === '暫停') === ${status === 'running'}`);
+    return p.at(says);
+  };
+  await choose(p, '.wf-btn', '在副本裡做');
+  const waits = '權限：全自動｜從下一則訊息起生效：改用隔離模式。目前的工作流不受影響';
+  assert.equal(await p.until(`document.querySelector('.next-line') && ${says}`), waits);
+  assert.equal(await now('completed'), '權限：全自動 · 隔離模式｜');
+  assert.equal(await now('running'), waits);
+  await choose(p, '.wf-btn', '原本的設定');
+  await p.until("!document.querySelector('.next-line')");
+  assert.equal(await now('completed'), '權限：全自動｜');
+});
+
+test('專案記憶在停下後或執行中改了，都交給工作流照著用：接續前先交，交不成就不接續並說出原因；常用組合帶來的也一樣，沒有改到就不交', onPage, async () => {
+  const run = Object.assign(working(), { status: 'cancelled', endedAt: NOW, stages: { plan: { status: 'approved', rounds: [] }, implement: { status: 'cancelled', rounds: [] } } });
+  const presets = [{ id: 'p1', name: '有記憶的', config: { ...working().config, permission: 'auto', memory: { mode: 'full' } } }];
+  const p = await open({ runs: [run], providers: PROVIDERS, presets }, { hash: '#/run/a' });
+  const calls = "window.calls.filter((c) => /setMemoryMode|resumeInterrupted/.test(c.method)).map((c) => [c.method.slice(10), c.params.id, c.params.mode].filter(Boolean).join(' ')).join()";
+  const memory = async (label) => {
+    const row = "[...document.querySelectorAll('.wf-modal .sect-fold')].find((e) => /專案記憶/.test(e.querySelector('.sect-toggle').textContent))";
+    await p.click('.composer .wf-folder');
+    await p.until(`!!${row}`);
+    await p.at(`${row}.querySelector('.radio-item') ? undefined : ${row}.querySelector('.sect-toggle').click()`);
+    await p.until(`[...${row}.querySelectorAll('[role=radio]')].some((b) => b.textContent.startsWith('${label}') && (b.click(), true))`);
+    await p.until(`${row}.querySelector('.sect-value').textContent.startsWith('${label}')`);
+    await p.press('Escape');
+  };
+  const goOn = () => p.at("[...document.querySelectorAll('.chat .note .btn')].find((b) => b.textContent.trim() === '接續原工作流').click()");
+  await memory('完全不用');
+  assert.equal(await p.at(calls), '', 'it does not work now');
+  await p.at("window.refused['workflows.setMemoryMode'] = '記憶現在用不了'");
+  await goOn();
+  assert.equal(await p.until(NOTE), '記憶現在用不了');
+  assert.equal(await p.at(calls), 'setMemoryMode a off');
+  await p.at("window.refused = {}; window.calls = []");
+  await goOn();
+  await p.until(`${calls} === 'setMemoryMode a off,resumeInterrupted a'`);
+  await p.at("window.show('a', { status: 'running' }); window.calls = []");
+  await p.until(`${SEND} === '暫停'`);
+  await choose(p, '.perm-btn', '手動核准');
+  await p.until(`${patches} !== '[]'`);
+  assert.equal(await p.at(calls), '', 'another change');
+  await memory('只讀');
+  await p.until(`${calls} === 'setMemoryMode a readonly'`);
+  await choose(p, '.wf-btn', '有記憶的');
+  await p.until(`${calls} === 'setMemoryMode a readonly,setMemoryMode a full'`);
+});
+
 test('執行中的改動被拒絕時，設定視窗恢復成工作流真正的設定，並在視窗裡寫出原因；下一次改成功或關掉視窗，原因就消失', onPage, async () => {
   const p = await open({ runs: [working()], providers: PROVIDERS }, { hash: '#/run/a' });
   await p.click('.composer .wf-folder');
@@ -1376,19 +1702,19 @@ test('執行中選「標準」，工作流連同標記一起收到，重新載�
   assert.equal(await again.until(`${patches} !== '[]' && ${patches}`), '[{"flow":null}]');
 });
 
-test('送出前的預檢有錯誤時，「先不送，我去處理」開啟工作流設定並停在有問題的地方：供應商與模型到角色，路徑到資料夾或額外資料夾，其他到自己展開的預檢；原因寫在視窗裡，文字留著；只是提醒的「先不送」不開視窗', onPage, async () => {
+test('送出前的預檢有錯誤時，「先不送，我去處理」開啟工作流設定並停在有問題的地方：供應商與模型到角色，路徑到資料夾或額外資料夾，其他到自己展開的預檢；原因寫在視窗裡，文字留著；只是提醒的「先不送」不開視窗，游標回到輸入框', onPage, async () => {
   const draft = { cwd: '/work/app', plan: stage, implement: stage, subagents: { enabled: true, allowed: ['codex'], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' }, extraDirs: ['/lib'] };
   const data = { runs: [], providers: PROVIDERS, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', draft } };
   let p = await open(data);
   await p.until(`!!${BOX}`);
   await p.at(`${BOX}.focus()`);
   await p.type('改成表格');
-  const found = async (checks, button) => {
+  const found = async (checks, button, press = () => p.click('.note .row .btn')) => {
     // (By keyboard: a page just opened still moves the button about while its lists arrive.)
     await p.at(`window.hub.checks = ${JSON.stringify(checks)}; ${BOX}.focus()`);
     await p.press('Enter');
     assert.equal(await p.until("document.querySelector('.note .row .btn')?.textContent"), button);
-    await p.click('.note .row .btn');
+    await press();
   };
   // The heading of the section the focus is in, whether that is in view, and what the window says.
   const at = "(() => { const h = document.activeElement.closest('.wf-modal .sect')?.querySelector('h4'); const v = document.querySelector('.wf-modal .dialog-body')?.getBoundingClientRect(); const r = h?.getBoundingClientRect(); return h && [(h.querySelector('span') ?? h).textContent, r.top >= v.top && r.bottom <= v.bottom, document.querySelector('.wf-modal .note.err').textContent]; })()";
@@ -1419,9 +1745,12 @@ test('送出前的預檢有錯誤時，「先不送，我去處理」開啟工�
   assert.deepEqual(await p.until(at), ['預檢與試跑', true, 'Aivenue 資料夾不能寫入：/data']);
   assert.match(await p.at(section), /Aivenue 資料夾不能寫入：\/data/);
   await close();
-  await found([{ level: 'warn', area: 'path', ask: true, message: '另一段對話也在這個資料夾' }], '先不送');
-  await p.until("!document.querySelector('.note .btn')");
-  assert.equal(await p.at(`!!document.querySelector('.wf-modal') + ${BOX}.value`), 'false改成表格');
+  for (const press of [undefined, async () => (await p.at("document.querySelector('.note .row .btn').focus()"), await p.press('Enter'))]) {
+    await found([{ level: 'warn', area: 'path', ask: true, message: '另一段對話也在這個資料夾' }], '先不送', press);
+    await p.until("!document.querySelector('.note .btn')");
+    assert.equal(await p.at(`!!document.querySelector('.wf-modal') + ${BOX}.value`), 'false改成表格');
+    assert.equal(await p.at(`document.activeElement === ${BOX}`), true, press ? 'by keyboard' : 'by mouse');
+  }
   // The same in a side bar, where the controls beside the box are one.
   p = await open({ ...data, vscode: true }, { width: 290 });
   await p.until(`!!${BOX}`);
@@ -1603,6 +1932,63 @@ test('只能看的工作流設定也分層：同樣收成一行並寫出值，�
   } finally {
     Object.assign(globalThis, { window, WebSocket, document });
   }
+});
+
+test('從工作面板開的視窗關掉時，那一列已經不在（檔案還原了、agent 停下了），焦點到接替它位置的那一列；都沒有了就到面板的按鈕，面板也收起來了就到開啟它的按鈕', onPage, async () => {
+  const agent = { id: 'main', workflowId: 'a', role: 'executor', provider: 'codex', stage: 'implement', round: 1, depth: 0, status: 'running', task: '', startedAt: NOW, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] } };
+  const run = (o) => chat('a', 'a', { run: { changes: {}, outputs: ['a.js', 'b.js', 'c.js'].map((x) => file(x, 'modified')), ...o } });
+  const at = "(document.activeElement.querySelector('.wp-name')?.textContent ?? document.activeElement.getAttribute('aria-label') ?? document.activeElement.tagName)";
+  const rows = "[...document.querySelectorAll('.wp-row .wp-name')].map((e) => e.textContent).join()";
+  /** Opens the row's window by keyboard. */
+  const opened = async (p, name) => {
+    await p.until(`${rows}.split(',').includes('${name}')`);
+    await p.at(`[...document.querySelectorAll('.wp-row')].find((e) => e.querySelector('.wp-name').textContent === '${name}').focus()`);
+    await p.press('Enter');
+    await p.until("!!document.activeElement.closest('.dialog')");
+  };
+  /** These files are restored, the others are as the message left them. */
+  const taken = (p, ...names) => p.at(`window.show('a', { outputs: window.hub.runs[0].outputs.map((o) => ({ ...o, restore: ${JSON.stringify(names)}.includes(o.path) ? 'done' : 'can' })) })`);
+  const closed = async (p) => {
+    await p.press('Escape');
+    await p.until("!document.querySelector('.dialog')");
+    return p.at(at);
+  };
+  let p = await open({ runs: [run()], files: {} }, { hash: '#/run/a', width: 1440 });
+  await opened(p, 'b.js');
+  await taken(p, 'b.js');
+  await p.until(`${rows} === 'a.js,c.js'`);
+  assert.equal(await closed(p), 'c.js', 'the next one');
+  await opened(p, 'c.js');
+  await taken(p, 'b.js', 'c.js');
+  await p.until(`${rows} === 'a.js'`);
+  assert.equal(await closed(p), 'a.js', 'the one before the last');
+  await opened(p, 'a.js');
+  await taken(p, 'a.js', 'b.js', 'c.js');
+  // (Nothing left to show, and the user never chose to have the panel open: it goes by itself.)
+  await p.until("!document.querySelector('.work-panel')");
+  assert.equal(await closed(p), '工作面板');
+  // Undone while the window was open: back to its own row.
+  await taken(p);
+  await opened(p, 'b.js');
+  await taken(p, 'b.js');
+  await p.until(`${rows} === 'a.js,c.js'`);
+  await taken(p);
+  await p.until(`${rows} === 'a.js,b.js,c.js'`);
+  assert.equal(await closed(p), 'b.js');
+  // Over the chat in a narrow window it stays open: the focus stays in it.
+  await p.width(900);
+  await p.click('[aria-label="工作面板"]');
+  await opened(p, 'a.js');
+  await taken(p, 'a.js', 'b.js', 'c.js');
+  await p.until(`${rows} === ''`);
+  assert.equal(await closed(p), '收起工作面板');
+
+  // An agent's window, and the agent stops meanwhile.
+  p = await open({ runs: [run({ ...LIVE, agents: { main: agent } })], files: {}, providers: PROVIDERS }, { hash: '#/run/a', width: 1440 });
+  await opened(p, '實作');
+  await p.at(`window.show('a', { agents: { main: ${JSON.stringify({ ...agent, status: 'cancelled', endedAt: NOW })} } })`);
+  await p.until(`${rows} === 'a.js,b.js,c.js'`);
+  assert.equal(await closed(p), 'c.js');
 });
 
 test('窄視窗的對話清單蓋住頁面時，Tab 只在清單裡繞；Esc 一次關一層：篩選的字、選單、重新命名、刪除確認，最後才是清單；工作面板也一樣', onPage, async () => {

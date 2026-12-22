@@ -787,6 +787,19 @@ test('資料夾的一列只還原它自己的檔案：裡面另外成一列的�
   assert.deepEqual([fs.existsSync(path.join(cwd, 'data/a.txt')), fs.readdirSync(path.join(cwd, 'data/images')).length], [false, 210]);
 });
 
+test('你自己放回去的檔案也標已還原，但取消還原放回來的不是它：清單的每一列分得出來', async () => {
+  const { cwd, changes } = project({ 'a.txt': 'a\n', 'b.txt': 'b\n' });
+  const w = await workflow(cwd, changes, () => write(cwd, { 'a.txt': 'A\n', 'b.txt': 'B\n' }));
+  const marks = () => w.rows.map((r) => [r.path, r.restore, !!r.undo].join(' '));
+  write(cwd, { 'a.txt': 'a\n' });
+  assert.equal((await restoreAll(changes, cwd, w.rows, { row: { path: 'a.txt', status: 'modified' } })).files, 0);
+  assert.deepEqual(marks(), ['a.txt done false', 'b.txt can false']);
+  assert.equal((await restoreAll(changes, cwd, w.rows, { row: { path: 'b.txt', status: 'modified' } })).undo, 1);
+  assert.deepEqual(marks(), ['a.txt done false', 'b.txt done true']);
+  await C.undoRestore(changes, cwd, w.rows);
+  assert.deepEqual(marks(), ['a.txt done false', 'b.txt can false']);
+});
+
 test('git 記成連結、資料夾裡是一般檔案的（Windows 的預設）：照一般檔案比較和還原，不會變成連結', async () => {
   const { cwd, changes } = project({ 'real.txt': 'real\n' }, { 'core.symlinks': 'false' });
   const target = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd, input: 'real.txt', encoding: 'utf8' }).trim();

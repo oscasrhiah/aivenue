@@ -568,6 +568,15 @@ function markRows(rows: OutputFile[], changes: Change[]): void {
   }
 }
 
+/** …and which ones 取消還原 puts back (`files`). */
+function markUndo(rows: OutputFile[], files: Undo['files']): void {
+  const kept = new Set(files.map((f) => key(f.path)));
+  for (const r of rows) {
+    if (!r.count && kept.has(key(slashed(r.path)))) r.undo = true;
+    else delete r.undo;
+  }
+}
+
 /** Whether two states hold the same: the same bytes, the same link, nothing on both sides. */
 async function same(dir: string, a: State, b: State): Promise<boolean> {
   if (!a || !b) return a === b;
@@ -808,6 +817,7 @@ export function restore(dir: string, cwd: string, rows: OutputFile[], o: { row?:
     await writeJson(dir, 'undo.json', { ...undo, files: taken, dirs: [...undo.dirs, ...made], lost: [...undo.lost, ...gone] });
     await writeJson(dir, 'end.json', end);
     markRows(rows, end.changes);
+    markUndo(rows, undo.files.filter((f) => !not.has(f.path)));
     await trim(dir);
     return { files: items.length - failed.length, undo: taken.length, cannot: [...cannot, ...failed] };
   });
@@ -839,6 +849,7 @@ export function undoRestore(dir: string, cwd: string, rows: OutputFile[]): Promi
     if (files.length) await writeJson(dir, 'undo.json', { ...undo, files });
     else await fsp.rm(path.join(dir, 'undo.json'), { force: true });
     markRows(rows, end.changes);
+    markUndo(rows, files);
     await trim(dir);
     return { files: items.length - failed.length, undo: files.length, cannot: [...cannot, ...failed].sort((a, b) => a.path.localeCompare(b.path)) };
   });

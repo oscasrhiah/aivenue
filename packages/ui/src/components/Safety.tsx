@@ -349,6 +349,7 @@ export function Approvals({ run, providers, from }: { run: WorkflowRun; provider
   const list = (run.approvals ?? []).filter((a) => from(a.agentId));
   if (!list.length && !refused) return null;
   const decide = (card: ApprovalRequest, decision: 'allow' | 'always' | 'deny') => {
+    if (decided.includes(card.id)) return;
     setRefused(undefined);
     setDecided((ids) => [...ids, card.id]);
     hub.call('workflows.approve', { id: run.id, approvalId: card.id, decision }).catch((e) => {
@@ -379,13 +380,13 @@ export function Approvals({ run, providers, from }: { run: WorkflowRun; provider
           {open === a.id && <pre className="approval-input">{a.input}</pre>}
           {a.abandoned && <div className="small">{t('agent 已經沒有在等這個回覆。允許之後，下次要求同一個動作時會直接通過。', 'The agent no longer waits for this answer. If you allow it, the next request for the same action goes through without asking.')}</div>}
           <div className="row gap wrap">
-            <button className="btn primary" disabled={decided.includes(a.id)} onClick={() => decide(a, 'allow')}>
+            <button className="btn primary" aria-disabled={decided.includes(a.id) || undefined} onClick={() => decide(a, 'allow')}>
               {t('允許', 'Allow')}
             </button>
-            <button className="btn" disabled={decided.includes(a.id)} onClick={() => decide(a, 'always')}>
+            <button className="btn" aria-disabled={decided.includes(a.id) || undefined} onClick={() => decide(a, 'always')}>
               {t(`這則訊息都允許「${a.always ?? a.tool}」`, `Allow "${a.always ?? a.tool}" for this message`)}
             </button>
-            <button className="btn danger" disabled={decided.includes(a.id)} onClick={() => decide(a, 'deny')}>
+            <button className="btn danger" aria-disabled={decided.includes(a.id) || undefined} onClick={() => decide(a, 'deny')}>
               {t('拒絕', 'Deny')}
             </button>
           </div>
@@ -406,7 +407,11 @@ export function WorktreeCard({ run }: { run: WorkflowRun }) {
   const wt = run.worktree;
   if (!wt) return null;
   const finished = run.status !== 'running' && run.status !== 'waiting_human';
-  if (wt.state !== 'active') return <div className="note"><Ico i={GitBranch} /> {wt.note}</div>;
+  if (wt.state !== 'active') {
+    // (Applied, and every file taken back with 還原 since: until that is undone, nothing of it is in the project.)
+    const back = wt.state === 'applied' && !!run.outputs?.length && run.outputs.every((o) => o.restore === 'done');
+    return <div className="note"><Ico i={GitBranch} /> {back ? t('已套用，之後全部還原了', 'Applied, then everything was restored') : wt.note}</div>;
+  }
   if (!finished) return null;
   const act = async (action: 'apply' | 'keep' | 'discard') => {
     if (action === 'discard' && !(await ask(t('捨棄隔離副本中的所有變更？', 'Discard all changes in the isolated copy?'), { danger: true }))) return;

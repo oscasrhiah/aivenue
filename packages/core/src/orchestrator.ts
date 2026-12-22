@@ -2321,6 +2321,8 @@ export class Orchestrator {
       this.runs.set(id, run);
       this.loadApprovals(run);
       void this.endCutOff(run).catch(() => undefined);
+      // (Its page may be open, saying that it cannot be read.)
+      this.d.push({ topic: 'workflow', data: run });
     }
     if (this.d.store.damaged.get(id)?.title !== was.title) this.d.push({ topic: 'workflows', data: this.summaries() });
     return !!run || this.d.store.readable(id);

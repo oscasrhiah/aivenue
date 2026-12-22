@@ -2775,6 +2775,11 @@ test('執行中換流程：原本沒有的設定也換回去，常用組合的�
   const preset = { ...run, permission: 'ask', advisor: { mode: 'cross', provider: 'qwen' }, limits: { enabled: true, maxMinutes: 5 }, context: { capacity: 64000 }, contextSharing: 'summary', extraDirs: ['C:/lib'], assignment: { ...run.assignment, mode: 'auto' } };
   const now = takes(bare, preset);
   assert.deepEqual([now.permission, now.advisor.mode, now.limits.enabled, now.context, now.contextSharing, now.extraDirs, now.assignment.mode, now.verify.enabled], ['auto', 'off', false, {}, 'on_demand', [], 'manual', false]);
+  // Goal verification switched off by a setup without one: who does it stays, the one at work now is not another's.
+  const verify = { enabled: true, by: 'independent', verifier: { provider: 'gemini' }, repeatLimit: 2 };
+  assert.deepEqual(W.runPatch(bare, { ...run, verify }).verify, { ...verify, enabled: false });
+  const off = { ...run, verify: { ...verify, enabled: false } };
+  assert.deepEqual(W.runChange(off, { ...off, verify: undefined }, off), {}, 'off already: nothing to send');
   // It builds, without a code reviewer. The review picked for the next message gives it none; coming back shows the review.
   const building = { ...run, implement: { ...run.implement, reviewer: null } };
   const review = { ...W.applyReview(building, { provider: 'gemini' }), permission: 'ask' };
@@ -5319,7 +5324,7 @@ test('長工作流的總覽：本輪狀態、子代理批次與背景程序分�
     processes: [{ pid: 1, alive: true }, { pid: 2, alive: false }],
     stages: {},
   };
-  assert.deepEqual(W.runOverview(tr, run, (a) => a.title), ['This round of the workflow is complete', 'sub-agent batches 1/3 done, 1 running, 1 blocked', '1 background process(es) still running']);
+  assert.deepEqual(W.runOverview(tr, run, (a) => a.title), ['This round of the workflow is complete', 'sub-agent batches 1/3 done, 1 in progress, 1 blocked', '1 background process(es) still running']);
   // Waiting for you: in the header's word for what it waits for (a decision, an agent's question, an approval).
   assert.equal(W.runOverview(tr, { ...run, status: 'running', pending: { id: 'd' } }, (a) => a.title)[0], 'Waiting for your decision');
   assert.equal(W.runOverview(tr, { ...run, status: 'waiting_human', pending: { id: 'q', question: true } }, (a) => a.title)[0], 'Waiting for your answer');

@@ -533,7 +533,7 @@ export function runOverview(t: Tr, run: WorkflowRun, titleOf: (a: AgentRunInfo) 
     parts.push(
       [
         t(`子 agent 批次 ${c.done}/${all.length} 完成`, `sub-agent batches ${c.done}/${all.length} done`),
-        c.running ? t(`${c.running} 執行中`, `${c.running} running`) : '',
+        c.running ? t(`${c.running} 進行中`, `${c.running} in progress`) : '',
         c.blocked ? t(`${c.blocked} 受阻`, `${c.blocked} blocked`) : '',
       ]
         .filter(Boolean)
@@ -761,7 +761,7 @@ export const lastAction = (t: Tr, run: WorkflowRun, a: AgentRunInfo): string => 
 
 /** What a working agent does now, in a line: what it waits for (your OK first), else its latest action. */
 export const doingNow = (t: Tr, run: WorkflowRun, a: AgentRunInfo): string =>
-  a.resetsAt && run.status !== 'paused' ? resetWord(t, a.resetsAt) : a.status === 'paused' && run.pending?.question ? waitWord(t, 'question') : run.status === 'paused' || a.status === 'paused' ? t('已暫停', 'paused') : asksApproval(run, a) ? waitWord(t, 'approval') : (lastAction(t, run, a) || t('正在處理', 'working')).slice(0, 160);
+  a.resetsAt && run.status !== 'paused' ? resetWord(t, a.resetsAt) : a.status === 'paused' && run.pending?.question ? waitWord(t, 'question') : run.status === 'paused' || a.status === 'paused' ? t('已暫停', 'paused') : a.status === 'queued' ? t('排隊中', 'queued') : asksApproval(run, a) ? waitWord(t, 'approval') : (lastAction(t, run, a) || t('正在處理', 'working')).slice(0, 160);
 
 export const procAlive = (p: TrackedProcess) => p.alive !== false && !p.endedAt;
 

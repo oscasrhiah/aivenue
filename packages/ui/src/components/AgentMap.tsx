@@ -69,7 +69,7 @@ export function AgentMap({ run, providers, onClose }: { run: WorkflowRun; provid
   const roots = agents.filter((a) => !a.parentId || !run.agents[a.parentId]).sort(byStart);
   const childrenOf = (id: string) => agents.filter((a) => a.parentId === id).sort(byStart);
   const subs = agents.filter((a) => a.role === 'subagent' || a.role === 'advisor').length;
-  const live = agents.filter(isLive).length;
+  const working = agents.filter((a) => agentState(t, run, a).works).length;
   const current = selected ? run.agents[selected] : undefined;
   const sections = groupRoots(roots);
   // A conversation of several messages: number them in the section titles.
@@ -111,7 +111,7 @@ export function AgentMap({ run, providers, onClose }: { run: WorkflowRun; provid
             <div className="muted small num">
               {t(`${agents.length} 個 agent`, `${agents.length} agents`)}
               {subs > 0 && t(`，其中 ${subs} 個由其他 agent 派出`, `, ${subs} of them started by another agent`)}
-              {live > 0 && t(`，${live} 個執行中`, `, ${live} running`)}
+              {working > 0 && t(`，${working} 個執行中`, `, ${working} running`)}
               {' · '}
               {t('點一下 agent 看詳細內容', 'click an agent for details')}
             </div>
@@ -176,14 +176,26 @@ function groupRoots(roots: AgentRunInfo[]): Section[] {
   return out;
 }
 
-export const STATUS_ICON: Record<AgentRunInfo['status'], LucideIcon> = { queued: CircleDashed, running: LoaderCircle, paused: Pause, completed: CircleCheck, failed: CircleX, cancelled: CircleStop };
+const STATUS_ICON: Record<AgentRunInfo['status'], LucideIcon> = { queued: CircleDashed, running: LoaderCircle, paused: Pause, completed: CircleCheck, failed: CircleX, cancelled: CircleStop };
+
+/**
+ * An agent's state, the same in the map, the lists and the windows, and as its card says it: paused with its workflow,
+ * whatever it waited for; else waiting for its account's quota to reset. `works`: it is at work now, so its icon turns and
+ * it counts as running.
+ */
+export function agentState(t: T, run: WorkflowRun, a: AgentRunInfo) {
+  const paused = run.status === 'paused';
+  if (a.resetsAt && !paused) return { icon: TimerReset, label: resetWord(t, a.resetsAt), cls: 'muted', works: false };
+  const s = paused && isLive(a) ? 'paused' : a.status;
+  return { icon: STATUS_ICON[s], ...agentStatus(t, s), works: s === 'running' };
+}
 
 /** An agent's state as an icon and a word (not a coloured dot alone); also the detail windows' (DetailWindows.tsx). */
-export function Status({ t, agent, small }: { t: T; agent: AgentRunInfo; small?: boolean }) {
-  const st = agent.resetsAt ? { label: resetWord(t, agent.resetsAt), cls: 'muted' } : agentStatus(t, agent.status);
+export function Status({ t, run, agent, small }: { t: T; run: WorkflowRun; agent: AgentRunInfo; small?: boolean }) {
+  const st = agentState(t, run, agent);
   return (
     <span className={cx('state-word', st.cls, small && 'small')}>
-      <Ico i={agent.resetsAt ? TimerReset : STATUS_ICON[agent.status]} size={small ? 14 : 16} className={agent.status === 'running' ? 'spin' : undefined} />
+      <Ico i={st.icon} size={small ? 14 : 16} className={st.works ? 'spin' : undefined} />
       {st.label}
     </span>
   );
@@ -212,7 +224,7 @@ function Node({ t, run, agent, providers, onOpen }: { t: T; run: WorkflowRun; ag
         {agent.model ? modelLabel(agent.model) : t('預設模型', 'default model')}
       </div>
       <div className="am-node-meta muted num" title={[tokens > 0 ? `${fmtTokens(tokens)} tokens` : '', agent.stats.tools > 0 ? t(`${agent.stats.tools} 個動作`, `${agent.stats.tools} actions`) : '', files > 0 ? t(`改了 ${files} 個檔案`, `${files} file(s) changed`) : ''].filter(Boolean).join(t('，', ', ')) || undefined}>
-        <Status t={t} agent={agent} small />
+        <Status t={t} run={run} agent={agent} small />
         {agent.startedAt ? ` · ${elapsed(workedFrom(agent), agent.endedAt)}` : ''}
       </div>
       {!main && (
@@ -251,7 +263,7 @@ function Detail({ t, run, agent, providers, onOpen }: { t: T; run: WorkflowRun; 
     <>
       <div className="am-facts">
         <div>
-          <Status t={t} agent={agent} />
+          <Status t={t} run={run} agent={agent} />
           {' · '}
           <span className="am-mark" style={{ background: providerColor(agent.provider) }} />
           {providerName(providers, agent.provider)}
@@ -381,7 +393,7 @@ function Detail({ t, run, agent, providers, onOpen }: { t: T; run: WorkflowRun; 
         </div>
       )}
 
-      {isLive(agent) && (
+      {agentState(t, run, agent).works && (
         <div className="am-section">
           <div className="am-label">{t('正在做', 'Doing now')}</div>
           <div className="working">
@@ -396,7 +408,7 @@ function Detail({ t, run, agent, providers, onOpen }: { t: T; run: WorkflowRun; 
           <div className="am-kid-list">
             {kids.map((k) => (
               <button key={k.id} className="am-kid" onClick={() => onOpen(k.id)}>
-                <Status t={t} agent={k} small /> <b>{titleOf(t, k)}</b>
+                <Status t={t} run={run} agent={k} small /> <b>{titleOf(t, k)}</b>
                 <span className="muted" title={k.model ? modelLabel(k.model) : t('預設模型', 'default model')}>
                   {' '}
                   · {providerName(providers, k.provider)}
