@@ -3026,6 +3026,132 @@ test('等重置的時候送訊息、改設定：訊息在繼續時交給 agent�
   assert.equal((await settle(page.orch, page.id)).status, 'completed', page.r.error);
 });
 
+/** As the work is handed in, the account that verifies the goal (`fake`) is out of quota: the CLI says so, or at the user's cap; the user lets it wait. */
+async function checkWaits(why, by) {
+  const { q, windows } = quota(5);
+  const s = setup({ windows, ids: ['fake', 'fake2', 'fake3'], caps: why === 'cap' ? { fake: { '300:': 80 } } : {} });
+  const checks = [];
+  fakeAgents(s.orch, {
+    executor: [async (o, secret) => ((q.used = why === 'cap' ? 85 : 100), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))],
+    verifier: [async (o, secret, a) => (checks.push(a.spec.id), a.spec.id === 'fake' && q.used === 100 ? ended('', { exitCode: 1, error: LIMIT }) : void (await o.callTool(secret, 'submit_verification', verdict('met', true))))],
+  });
+  const id = s.orch.start(
+    config(s.cwd, {
+      plan: { enabled: by === 'planner', author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false },
+      implement: { enabled: true, author: { provider: 'fake2' }, reviewer: null, maxRounds: 3, humanGate: false },
+      verify: { enabled: true, by, ...(by === 'independent' ? { verifier: { provider: 'fake' } } : {}) },
+    }),
+  ).id;
+  const r = await waitPending(s.orch, id);
+  s.orch.decide(id, r.pending.id, 'wait');
+  await until(() => r.pending?.auto);
+  return { ...s, q, windows, id, r, checks };
+}
+
+test('等重置的是驗收者時改設定：交給別的帳號驗收（由計畫者驗收時是換計畫者）就馬上由它驗收；關掉驗收，沒有別的要做，工作流就完成；其他改動照樣等', async () => {
+  for (const why of ['cli', 'cap']) {
+    for (const by of ['independent', 'planner']) {
+      const about = `${why}, ${by}`;
+      const s = await checkWaits(why, by);
+      const before = s.checks.length;
+      s.orch.updateConfig(s.id, { permission: 'edit' });
+      assert.ok(s.r.pending?.auto, `${about}: any other setting`);
+      s.orch.updateConfig(s.id, by === 'planner' ? { plan: { author: { provider: 'fake3' } } } : { verify: { ...s.r.config.verify, verifier: { provider: 'fake3' } } });
+      assert.equal((await settle(s.orch, s.id)).status, 'completed', `${about}: ${s.r.error}`);
+      assert.deepEqual([s.checks.slice(before), s.r.stages.verify.rounds.length, routes(s.r)], [['fake3'], 1, ['done']], about);
+
+      const off = await checkWaits(why, by);
+      off.orch.updateConfig(off.id, { verify: { ...off.r.config.verify, enabled: false } });
+      assert.equal((await settle(off.orch, off.id)).status, 'completed', `${about}, switched off: ${off.r.error}`);
+      assert.deepEqual([off.checks.length, off.r.stages.verify.status, off.r.stages.verify.rounds.length], [before, 'skipped', 0], `${about}, switched off`);
+      assert.ok(off.r.log.some((l) => l.chat && /目標驗收已關閉/.test(l.text)));
+      assert.ok(!off.r.log.some((l) => /目標驗收通過/.test(l.text)));
+    }
+  }
+});
+
+test('驗收者：在用量上限的問題換成別家，之後每次驗收都用它，不再問；沒交出結果時，「重新驗收」用設定裡現在的那一個；自動換手頂替計畫者的不算改過設定，照樣等它的額度', async () => {
+  const impl = { enabled: true, author: { provider: 'fake2' }, reviewer: null, maxRounds: 5, humanGate: false };
+  for (const by of ['independent', 'planner']) {
+    const { q, windows } = quota(5);
+    const { orch, cwd } = setup({ windows, caps: { fake: { '300:': 80 } } });
+    const checks = [];
+    const defect = (n) => verdict('defect', false, [{ id: `V${n}`, severity: 'major', title: `missing ${n}` }]);
+    fakeAgents(orch, {
+      executor: [async (o, secret) => ((q.used = 85), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))],
+      verifier: [async (o, secret, a) => (checks.push(a.spec.id), void (await o.callTool(secret, 'submit_verification', checks.length < 3 ? defect(checks.length) : verdict('met', true))))],
+    });
+    const plan = { enabled: by === 'planner', author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false };
+    const id = orch.start(config(cwd, { plan, implement: impl, verify: { enabled: true, by, ...(by === 'independent' ? { verifier: { provider: 'fake' } } : {}) } })).id;
+    const r = await waitPending(orch, id);
+    assert.match(r.pending.message, /fake · 目標驗收 要怎麼繼續/);
+    orch.decide(id, r.pending.id, 'switch:fake2');
+    assert.equal((await settle(orch, id)).status, 'completed', `${by}: asked again: ${r.pending?.message}`);
+    assert.deepEqual([checks, r.config.verify.by, r.config.verify.verifier, r.config.plan.author], [['fake2', 'fake2', 'fake2'], 'independent', { provider: 'fake2' }, { provider: 'fake' }], by);
+  }
+
+  // It failed; the settings give the check to another account (or model) while the question is open.
+  for (const verifier of [{ provider: 'fake2' }, { provider: 'fake', model: 'other' }]) {
+    const { orch, cwd } = setup();
+    const checks = [];
+    fakeAgents(orch, { verifier: [async (_o, _s, a) => (checks.push([a.spec.id, a.model]), ended('', { exitCode: 1, error: 'Not logged in. Please run /login' })), async (o, secret, a) => (checks.push([a.spec.id, a.model]), void (await o.callTool(secret, 'submit_verification', verdict('met', true))))] });
+    const id = orch.start(config(cwd, { ...noPlan, implement: impl, verify: { enabled: true, by: 'independent', verifier: { provider: 'fake' } } })).id;
+    const r = await waitPending(orch, id);
+    orch.updateConfig(id, { verify: { ...r.config.verify, verifier } });
+    orch.decide(id, r.pending.id, 'retry');
+    assert.equal((await settle(orch, id)).status, 'completed', r.pending?.message);
+    assert.deepEqual([checks, r.stages.verify.rounds.length], [[['fake', undefined], [verifier.provider, verifier.model]], 1]);
+  }
+
+  // Automatic hand-over: every account is out of quota. The one that went in for the planner waits, though the settings
+  // still name the planner; another planner in the settings ends that.
+  for (const change of [false, true]) {
+    let used = 5;
+    const at = Date.now() + 3 * HOUR;
+    const { orch, cwd } = setup({ ids: ['fake', 'fake2', 'fake3', 'fake4'], windows: (id) => [{ minutes: 300, usedPercent: id === 'fake4' ? 1 : used, resetsAt: at }], registry: { list: () => ['fake', 'fake2', 'fake3'].map((id) => ({ spec: spec(id), installed: true, auth: { state: 'logged_in' } })) } });
+    const checks = [];
+    fakeAgents(orch, {
+      executor: [async (o, secret) => ((used = 100), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))],
+      verifier: [async (o, secret, a) => (checks.push(a.spec.id), used === 100 && a.spec.id !== 'fake4' ? ended('', { exitCode: 1, error: LIMIT }) : void (await o.callTool(secret, 'submit_verification', verdict('met', true))))],
+    });
+    const id = orch.start(config(cwd, { ...auto, verify: { enabled: true, by: 'planner' } })).id;
+    const r = await waitPending(orch, id);
+    const planner = r.config.plan.author.provider;
+    const last = checks.at(-1);
+    assert.deepEqual([checks[0], new Set(checks).size, last === planner], [planner, 3, false], 'each was tried');
+    orch.decide(id, r.pending.id, 'wait');
+    await until(() => r.pending?.auto);
+    clockAt(orch, Date.now() + 60000);
+    assert.ok(r.pending?.auto, 'the planner is still who the settings name');
+    const n = checks.length;
+    if (change) orch.updateConfig(id, { plan: { author: { provider: 'fake4' } } });
+    else {
+      used = 1;
+      clockAt(orch, at + 60000);
+    }
+    assert.equal((await settle(orch, id)).status, 'completed', r.error);
+    assert.deepEqual([checks.slice(n), r.config.verify.by, r.config.plan.author.provider], [[change ? 'fake4' : last], 'planner', change ? 'fake4' : planner]);
+  }
+});
+
+test('用量上限的問題還開著時，在設定裡把角色換給別的帳號：按「重新查詢額度後繼續」就由它開始，不會再問原本的帳號；拿掉審查者也一樣', async () => {
+  const { windows } = quota(85);
+  for (const [who, change, ran] of [
+    ['author', { author: { provider: 'fake2', model: 'm2' } }, ['executor on fake2 m2']],
+    ['reviewer', { reviewer: null }, ['executor on fake2 ']],
+  ]) {
+    const { orch, cwd } = setup({ windows, caps: { fake: { '300:': 80 } } });
+    const did = [];
+    fakeAgents(orch, { executor: [async (o, secret, a) => (did.push(`executor on ${a.spec.id} ${a.model ?? ''}`), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))] });
+    const id = orch.start(config(cwd, { ...noPlan, implement: { enabled: true, author: { provider: who === 'author' ? 'fake' : 'fake2' }, reviewer: who === 'author' ? null : { provider: 'fake' }, maxRounds: 3, humanGate: false } })).id;
+    const r = await waitPending(orch, id);
+    orch.updateConfig(id, { implement: change });
+    orch.decide(id, r.pending.id, 'retry');
+    assert.equal((await settle(orch, id)).status, 'completed', r.pending?.message);
+    assert.deepEqual(did, ran);
+  }
+});
+
 
 /** Aivenue starts again on the same data: closed properly, or (`crash`) only what was last saved is there. `put`: what the saved run says instead. */
 function reopen(s, o = {}, { crash = false, put } = {}) {

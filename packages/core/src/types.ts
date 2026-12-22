@@ -1363,6 +1363,11 @@ export interface AgentRunInfo {
   servedBy?: string[];
   /** Skills put in its prompt as always on (e.g. "ponytail · level full"). */
   alwaysOn?: string[];
+  /**
+   * A main agent's role as the settings had it when it got what it runs with: whose it was, and with which model
+   * ("claude opus"). Only what they say otherwise since is a change: another one may have gone in for the one they name.
+   */
+  asked?: string;
   /** Settings it ran with (taken when its turn started), to tell what a later change did and did not reach. */
   snapshot?: AgentSnapshot;
   /** Skills it reported applying (report_skill_use): reading a skill alone does not count as following it. */

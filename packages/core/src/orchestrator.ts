@@ -1574,17 +1574,17 @@ export class Orchestrator {
       if (dec.optionId === 'wait') {
         dec = await this.untilReset(run, info, got.at!, got.options, () => !hit.still() || this.roleElsewhere(run, info) !== undefined);
         asks = dec.optionId === 'retry' && !dec.auto;
-        const role = this.roleElsewhere(run, info);
-        // (No reviewer any more, as the settings are now: this one does not start.)
-        if (role === null) this.markStopped(info.id);
-        if (this.stoppedByUser.has(info.id)) return moved;
-        if (role && dec.optionId === 'retry') {
-          this.moveAgent(run, info, role.provider, role);
-          moved = true;
-          continue;
-        }
       }
       if (dec.optionId === 'abort') this.endRun(run);
+      const role = this.roleElsewhere(run, info);
+      // (Its role is nobody's any more, as the settings are now: this one does not start.)
+      if (role === null) this.markStopped(info.id);
+      if (this.stoppedByUser.has(info.id)) return moved;
+      if (role && dec.optionId === 'retry') {
+        this.moveAgent(run, info, role.provider, role);
+        moved = true;
+        continue;
+      }
       if (dec.optionId === 'raise') {
         this.raiseCap(run, info.provider, hit, dec.text);
         continue;
@@ -1606,8 +1606,8 @@ export class Orchestrator {
   }
 
   /** An agent goes on with other settings, in a new conversation. */
-  private setUp(info: AgentRunInfo, role: RoleConfig) {
-    Object.assign(info, this.startWith(role), { sessionId: undefined, context: undefined });
+  private setUp(run: WorkflowRun, info: AgentRunInfo, role: RoleConfig) {
+    Object.assign(info, this.startWith(role), { sessionId: undefined, context: undefined, asked: info.parentId ? undefined : this.askedOf(run, info) });
     this.requestedModel.set(info.id, info.model);
   }
 
@@ -1620,6 +1620,18 @@ export class Orchestrator {
     if (info.role === 'code_reviewer') return implement.reviewer ?? (review ? implement.author : undefined);
     if (info.role === 'verifier' && verify?.enabled) return verify.by === 'planner' ? (plan.enabled ? plan.author : implement.author) : verify.verifier;
     return undefined;
+  }
+
+  /**
+   * Whom the settings give the role of a main agent to, and with which model. '' is nobody: switched off, or taken away.
+   * 'auto' is whoever Aivenue picks: a verifier nobody named, the one that rules on a dispute.
+   */
+  private askedOf(run: WorkflowRun, info: AgentRunInfo): string {
+    if (info.stage === 'plan' ? !run.config.plan.enabled : info.stage === 'verify' && !run.config.verify?.enabled) return '';
+    const role = this.roleOf(run, info);
+    if (!role) return info.role === 'verifier' || info.role === 'adjudicator' ? 'auto' : '';
+    const { provider, model } = this.startWith(role);
+    return [provider, model].filter(Boolean).join(' ');
   }
 
   /** An agent's result is in (its turn may still be ending). */
@@ -1636,14 +1648,16 @@ export class Orchestrator {
     const role = this.roleOf(run, info);
     if (!role || !['running', 'queued', 'paused'].includes(info.status) || this.handedIn(info.id)) return false;
     const wanted = this.startWith(role);
-    if (wanted.provider !== info.provider || wanted.model !== this.requestedModel.get(info.id) || wanted.effort !== info.effort) return true;
+    // (Not one that went in for the planner, whom the settings still name.)
+    const standsIn = info.role === 'verifier' && wanted.provider !== info.provider && this.askedOf(run, info) === info.asked;
+    if (!standsIn && (wanted.provider !== info.provider || wanted.model !== this.requestedModel.get(info.id) || wanted.effort !== info.effort)) return true;
     return this.agentAborts.has(info.id) && !!info.snapshot && (info.snapshot.permission ?? 'auto') !== (run.config.permission ?? 'auto');
   }
 
   /** "Re-dispatch now" came while the agent was between two turns, paused, or not begun: it starts over with its role's settings. */
   private startsOver(run: WorkflowRun, info: AgentRunInfo): boolean {
     if (!this.redispatch.delete(info.id)) return false;
-    this.setUp(info, this.roleOf(run, info) ?? info);
+    this.setUp(run, info, this.roleOf(run, info) ?? info);
     return true;
   }
 
@@ -1672,7 +1686,7 @@ export class Orchestrator {
   /** An agent stopped at a usage cap goes on with another provider (its default model, or what `role` says); its role keeps that provider. */
   private moveAgent(run: WorkflowRun, info: AgentRunInfo, provider: string, role?: RoleConfig) {
     this.moveRole(run, info, provider);
-    this.setUp(info, { ...role, provider });
+    this.setUp(run, info, { ...role, provider });
   }
 
   /** The role of this agent, whose account cannot go on, is another provider's from now on. */
@@ -1691,8 +1705,15 @@ export class Orchestrator {
         stage.reviewerSessionId = undefined;
       }
     }
+    if (info.role === 'verifier' && this.roleElsewhere(run, info) === undefined) this.verifyWith(run, { provider });
     this.log(run, L(`${roleLabel(info.role)}改由 ${this.providerName(provider)} 繼續（${this.providerName(old)} 已達用量上限）`, `${this.providerName(provider)} goes on as the ${roleLabel(info.role)} (${this.providerName(old)} is at its usage cap)`), 'info', true);
     this.touch(run);
+  }
+
+  /** The goal is verified by this one from now on, as the user chose. In the planner's place, too: the planner stays the planner. */
+  private verifyWith(run: WorkflowRun, verifier: RoleConfig) {
+    run.config.verify = { ...run.config.verify!, by: 'independent', verifier };
+    run.stages.verify!.authorSessionId = undefined;
   }
 
   // ---------- waiting for a quota reset ----------
@@ -1794,15 +1815,17 @@ export class Orchestrator {
   }
 
   /**
-   * The settings now give the role of this main agent to another account than the one it waits for (null: to nobody, there
-   * is no reviewer any more). Undefined: they do not.
+   * The settings now give the role of this main agent to another account than the one it waits for (null: to nobody, its
+   * stage was switched off or there is no reviewer any more). Undefined: they do not. Nor do they while they say what they
+   * said as it started: one that went in for the planner waits for its own account.
    */
   private roleElsewhere(run: WorkflowRun, info: AgentRunInfo): RoleConfig | null | undefined {
-    if (info.parentId || (info.stage !== 'plan' && info.stage !== 'implement')) return undefined;
-    const cfg = run.config[info.stage];
-    const reviewer = run.config.review ? (cfg.reviewer ?? cfg.author) : cfg.reviewer;
-    const role = info.role === 'planner' || info.role === 'executor' ? cfg.author : info.role === 'plan_reviewer' || info.role === 'code_reviewer' ? reviewer : undefined;
-    return role?.provider === info.provider ? undefined : role;
+    if (info.parentId) return undefined;
+    const asked = this.askedOf(run, info);
+    if (!asked) return null;
+    if (asked === info.asked) return undefined;
+    const role = this.roleOf(run, info) ?? { provider: this.otherVendor(run, run.config.implement.author.provider) };
+    return role.provider === info.provider ? undefined : role;
   }
 
   /**
@@ -1867,7 +1890,8 @@ export class Orchestrator {
    * the settings can do what it offers. Only then is the round that was cut off taken up: Aivenue may close again meanwhile.
    */
   private async heldUntilReset(run: WorkflowRun, { account, at, info }: { account: string; at: number; info: AgentRunInfo }): Promise<ResumeFrom> {
-    const own = info.provider === account && (info.stage === 'plan' || info.stage === 'implement') && info.role !== 'adjudicator';
+    // (Not one held for its sub-agent's account; nobody gives an account to rule on a dispute.)
+    const own = info.provider === account && info.role !== 'adjudicator';
     const abort = { id: 'abort', label: L('停止工作流', 'Stop the workflow') };
     let dec: Chosen;
     if (info.failure?.kind === 'quota') {
@@ -4022,9 +4046,9 @@ export class Orchestrator {
         planEntry = { prompt: (alone) => P.replanPrompt(run.config, impl.replan!.why, impl.replan!.detail, true, alone) };
         continue;
       }
-      const vcfg = run.config.verify;
-      if (!vcfg?.enabled) return;
-      const { route, verification } = await this.runVerify(run, vcfg);
+      const checked = run.config.verify?.enabled && (await this.runVerify(run, run.config.verify));
+      if (!checked) return;
+      const { route, verification } = checked;
       const next = nextPhase(route, run.config.plan.enabled);
       if (next === 'done') return;
       this.nextCycle(run);
@@ -4066,26 +4090,40 @@ export class Orchestrator {
     }
   }
 
-  /** Goal verification: the planner or an independent verifier measures every metric; the router decides what is next. */
-  private async runVerify(run: WorkflowRun, vcfg: VerifyConfig): Promise<{ route: RouteDecision; verification: Verification }> {
+  /**
+   * Goal verification: the planner or an independent verifier measures every metric; the router decides what is next.
+   * Undefined: it was switched off before there was a result.
+   */
+  private async runVerify(run: WorkflowRun, vcfg: VerifyConfig): Promise<{ route: RouteDecision; verification: Verification } | undefined> {
     const stage = (run.stages.verify ??= { key: 'verify', status: 'pending', rounds: [], roundLimit: 999 });
     stage.status = 'running';
     const n = stage.rounds.length + 1;
     const round: Round = { n };
     stage.rounds.push(round);
     const earlier = stage.rounds.slice(0, -1).flatMap((r) => (r.verification ? [r.verification] : []));
-    const byPlanner = vcfg.by === 'planner';
+    let byPlanner = vcfg.by === 'planner';
     const planner = run.config.plan.enabled ? run.config.plan.author : run.config.implement.author;
     let who: RoleConfig = byPlanner ? planner : (vcfg.verifier ?? { provider: this.otherVendor(run, run.config.implement.author.provider) });
     this.log(run, L(`目標驗收 第 ${n} 次（${byPlanner ? '由計畫者' : '獨立驗收者'}：${this.providerName(who.provider)}）`, `Goal verification · check ${n} (${byPlanner ? 'by the planner' : 'independent verifier'}: ${this.providerName(who.provider)})`), 'info', true);
     this.touch(run);
     const work = [...run.stages.implement.rounds].reverse().find((r) => r.submission)?.submission?.summary ?? '';
     const tried = new Set<string>();
-    // Another one checks instead: the verifier from now on, as for every other role (the planner stays the planner).
-    const handTo = (provider: string) => {
+    // Another one checks instead: the verifier from now on, as for every other role. (Only this once where Aivenue itself
+    // puts it in the planner's place.)
+    const handTo = (provider: string, chosen = false) => {
       who = { provider };
       stage.authorSessionId = undefined;
-      if (!byPlanner && run.config.verify) run.config.verify.verifier = who;
+      if (chosen || !byPlanner) this.verifyWith(run, who);
+    };
+    /** From the start, by the settings as they are now. */
+    const anew = () => {
+      stage.rounds.pop();
+      stage.authorSessionId = undefined;
+      if (run.config.verify?.enabled) return this.runVerify(run, run.config.verify);
+      stage.status = 'skipped';
+      this.log(run, L('目標驗收已關閉：不再驗收', 'Goal verification was switched off: no more checks'), 'info', true);
+      this.touch(run);
+      return undefined;
     };
     let verification: Verification | undefined;
     for (;;) {
@@ -4108,8 +4146,9 @@ export class Orchestrator {
         task: byPlanner ? L('計畫者驗收目標', 'Planner verifies the goal') : L('獨立驗收目標', 'Verify the goal'),
       });
       round.reviewerAgentId = r.info.id;
+      // (At its usage cap it may have gone on with another account.)
       if (r.info.sessionId) {
-        if (byPlanner && who.provider === run.config.plan.author.provider && run.config.plan.enabled) run.stages.plan.authorSessionId = r.info.sessionId;
+        if (byPlanner && r.info.provider === run.config.plan.author.provider && run.config.plan.enabled) run.stages.plan.authorSessionId = r.info.sessionId;
         else stage.authorSessionId = r.info.sessionId;
       }
       verification = r.sub?.verification;
@@ -4118,26 +4157,31 @@ export class Orchestrator {
         if (basis) verification.fingerprint = basis;
         break;
       }
-      if (this.redispatch.delete(r.info.id)) {
-        stage.rounds.pop();
-        stage.authorSessionId = undefined;
-        return this.runVerify(run, run.config.verify ?? vcfg);
-      }
-      tried.add(who.provider);
+      // The settings give the check to another one now, or to nobody.
+      const changed = () => this.askedOf(run, r.info) !== r.info.asked;
+      if (this.redispatch.delete(r.info.id) || changed()) return anew();
+      tried.add(r.info.provider);
       const fallback = this.stoppedByUser.has(r.info.id) ? undefined : this.failoverTarget(run, 'review', new Set([...tried, run.config.implement.author.provider])) ?? this.failoverTarget(run, 'review', tried);
       if (fallback) {
-        this.log(run, L(`自動換手：驗收者 ${this.providerName(who.provider)} 失敗，改由 ${this.providerName(fallback)} 驗收`, `Auto failover: verifier ${this.providerName(who.provider)} failed; ${this.providerName(fallback)} verifies instead`), 'warn', true);
+        this.log(run, L(`自動換手：驗收者 ${this.providerName(r.info.provider)} 失敗，改由 ${this.providerName(fallback)} 驗收`, `Auto failover: verifier ${this.providerName(r.info.provider)} failed; ${this.providerName(fallback)} verifies instead`), 'warn', true);
         handTo(fallback);
         continue;
       }
       // There is no "accept as met": an unverified goal is not a met goal.
       const dec = await this.askNext(run, r.info, 'verify', L(`驗收者（${this.providerName(r.info.provider)}）沒有交出驗收結果：${r.res.error ?? '未呼叫 submit_verification'}`, `The verifier (${this.providerName(r.info.provider)}) submitted no verification: ${r.res.error ?? 'submit_verification was not called'}`), [
         { id: 'retry', label: L('重新驗收', 'Verify again') },
-        ...this.switchOptions(who.provider),
+        ...this.switchOptions(r.info.provider),
         { id: 'incomplete', label: L('停止並標為未完成', 'Stop, mark incomplete') },
       ]);
       if (dec.optionId === 'incomplete') throw new Incomplete(L('目標驗收沒有完成', 'goal verification did not finish'));
-      if (dec.optionId.startsWith('switch:')) handTo(dec.optionId.slice(7));
+      if (dec.optionId.startsWith('switch:') && run.config.verify?.enabled) handTo(dec.optionId.slice(7), true);
+      else if (changed()) return anew();
+      else {
+        // The same one, as the settings have it now (its effort, say).
+        const role = this.roleOf(run, r.info);
+        who = role?.provider === r.info.provider ? role : { provider: r.info.provider };
+      }
+      byPlanner = run.config.verify!.by === 'planner';
     }
     round.verification = verification;
     if (run.plan?.goal) this.memoryCapture(run, fromVerification(run.id, run.plan.goal, verification, verification.evidence?.at ?? now(), n, run.projectMemory?.checkoutId));
@@ -4752,6 +4796,7 @@ export class Orchestrator {
     o: { role: AgentRole; roleCfg: RoleConfig; stage: PhaseKey; round: number; prompt: string; mode: 'write' | 'readonly'; resume?: string; expect: Expect; task: string },
   ): Promise<{ info: AgentRunInfo; res: RunAgentResult; sub?: Submission }> {
     const info = this.newAgent(run, { role: o.role, ...this.startWith(o.roleCfg), stage: o.stage, round: o.round, depth: 0, task: o.task });
+    info.asked = this.askedOf(run, info);
     this.adoptWaitedJobs(run, info);
     // Every turn of this role ends the same way: if it handed in nothing with a submit tool while a job whose result it
     // needs runs, it is waiting, not done (its reply text is not its result). Continue it when the job ends, before its
