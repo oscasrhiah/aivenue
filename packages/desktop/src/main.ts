@@ -73,13 +73,16 @@ function askToClose(w: BrowserWindow) {
   });
 }
 
+/** Opened again while this one still closes (its window is gone, the hub waits for the agents' CLIs to end): started anew after that. */
+let again = false;
+
 // Files that external processes (agent CLIs) must execute cannot live inside app.asar.
 const unpacked = (p: string) => p.replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', () => bringForward());
+  app.on('second-instance', () => (win?.isDestroyed() ? (again = true) : bringForward()));
 
   app.whenReady().then(async () => {
     Menu.setApplicationMenu(null);
@@ -185,6 +188,15 @@ if (!app.requestSingleInstanceLock()) {
     const closing = hub.close();
     hub = undefined;
     // (A moment later: Electron takes no quit() before this event is over, and the hub may close at once.)
-    void closing.catch(() => undefined).then(() => setImmediate(() => app.quit()));
+    void closing
+      .catch(() => undefined)
+      .then(() =>
+        setImmediate(() => {
+          // (The portable version unpacks its program for each start: its own file is what is started again.)
+          const portable = process.env.PORTABLE_EXECUTABLE_FILE;
+          if (again) app.relaunch(portable ? { execPath: portable } : undefined);
+          app.quit();
+        }),
+      );
   });
 }
