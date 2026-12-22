@@ -37,6 +37,9 @@ export function FileWindow({ run, path, abs, onClose }: { run: WorkflowRun; path
   const [change, setChange] = useState<FileChange>();
   const [data, setData] = useState<FileText>();
   const [view, setView] = useState<'change' | 'content'>('change');
+  const name = path.replace(/\\/g, '/');
+  const row = run.outputs?.find((o) => !o.count && o.path.replace(/\\/g, '/') === name);
+  // Read again once it was taken back, or that undone.
   useEffect(() => {
     let live = true;
     hub.call<FileChange>('changes.file', { id: run.id, path }).then(
@@ -47,11 +50,9 @@ export function FileWindow({ run, path, abs, onClose }: { run: WorkflowRun; path
     return () => {
       live = false;
     };
-  }, [run.id, path, abs]);
-  const name = path.replace(/\\/g, '/');
+  }, [run.id, path, abs, row?.restore]);
   const compared = !!change && !change.none;
   const r = useRestore(run);
-  const row = run.outputs?.find((o) => !o.count && o.path.replace(/\\/g, '/') === name);
   const [error, setError] = useState<string>();
   const restored = t('這個檔案已還原，下面是當時的改動。', 'This file was restored; below is what had been changed.');
   const open = (reveal: boolean) => void hub.call('files.open', { path: abs, reveal }).then(() => setError(undefined), (e: Error) => setError(e.message));
@@ -137,6 +138,10 @@ function Row({ f, onImage, onDiff, onRestore }: { f: OutputFile; onImage: (src: 
   const [preview, setPreview] = useState<FileText | null>(null);
   const isImg = !f.count && isImage(f.path);
   const gone = isGone(f);
+  // Once it was taken back, or that undone, what was read before is not what is there: neither its text nor the picture.
+  const back = f.restore === 'done';
+  useEffect(() => setPreview(null), [back]);
+  const src = isImg ? fileUrl(f.abs, back ? undefined : f.mtime) : '';
   const toggle = async () => {
     setPreview(preview ? null : await readFile(f.abs));
   };
@@ -146,8 +151,8 @@ function Row({ f, onImage, onDiff, onRestore }: { f: OutputFile; onImage: (src: 
       <div className="out-head">
         <span className={cx('out-status', f.status)}>{label}</span>
         {isImg && !gone ? (
-          <button type="button" className="out-thumb-btn" onClick={() => onImage(fileUrl(f.abs, f.mtime))} aria-label={t(`放大 ${f.path}`, `Enlarge ${f.path}`)}>
-            <img className="out-thumb" src={fileUrl(f.abs, f.mtime)} alt="" />
+          <button type="button" className="out-thumb-btn" onClick={() => onImage(src)} aria-label={t(`放大 ${f.path}`, `Enlarge ${f.path}`)}>
+            <img className="out-thumb" src={src} alt="" />
           </button>
         ) : null}
         <span className={cx('out-path', gone && 'gone')}>

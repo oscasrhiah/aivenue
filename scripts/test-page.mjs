@@ -82,6 +82,12 @@ function standInHub(data) {
     },
     'attachments.upload': ({ name }) => ({ name, path: `/up/${name}`, size: 1 }),
     'processes.inspect': () => data.process,
+    // The files as they are now (`files`: what is in each, by its full path), and what a message changed in one.
+    'files.read': ({ path }) => {
+      if (!(path in data.files)) throw new Error('這個檔案現在不在');
+      return { text: data.files[path], truncated: false };
+    },
+    'changes.file': () => ({ diff: '@@ -1 +1 @@\n-before\n+agent\n', add: 1, del: 1 }),
     // A message starts the workflow the test has ready (`next`).
     'workflows.start': ({ config }) => {
       data.runs.push({ ...data.next, config });
@@ -1103,6 +1109,44 @@ test('同一個資料夾有好幾段對話在工作時，290 px 的矮側欄裡�
     assert.equal(await p.at(seen), 'true,true,true,true', hash);
     await p.at("document.querySelector('.note[role=alert] .row .btn').click()");
   }
+});
+
+const file = (path, status, o) => ({ path, abs: `/work/app/${path}`, status, size: 9, mtime: 5, restore: 'can', ...o });
+/** The files a message changed go back to how they were before it (or, with `restore` 'can', to how it left them). */
+const goBack = (p, restore, files) => p.at(`(() => { const r = window.hub.runs[0]; window.hub.files = ${JSON.stringify(files)}; window.show(r.id, { outputs: r.outputs.map((o) => ({ ...o, restore: '${restore}' })), changes: { undo: r.outputs.length } }); })()`);
+
+test('檔案還原後，開著的視窗的「內容」、展開的「預覽」和圖片都換成還原後的樣子，取消還原也一樣；還原掉的新檔案不會留下收不起來的預覽', onPage, async () => {
+  const agent = { '/work/app/notes.txt': 'by the agent', '/work/app/new.txt': 'by the agent' };
+  const before = { '/work/app/notes.txt': 'as before' };
+  const p = await open({ runs: [chat('a', 'a', { run: { changes: {}, outputs: [file('new.txt', 'added'), file('notes.txt', 'modified'), file('pic.png', 'modified')] } })], files: agent }, { hash: '#/run/a' });
+  // (The picture's address: a port nobody answers at.)
+  await p.at("window.__AIVENUE__ = { wsUrl: 'ws://127.0.0.1:1/ws' }");
+  await p.click('.outputs-head');
+  const previews = "[...document.querySelectorAll('.outputs .out-preview')].map((e) => e.textContent).join('|')";
+  const picture = "document.querySelector('.out-thumb').src";
+  const press = (row, label) => p.at(`[...document.querySelectorAll('.out-row')].find((e) => e.textContent.includes('${row}')).querySelectorAll('button').forEach((b) => b.textContent === '${label}' && b.click())`);
+  await press('new.txt', '預覽');
+  await press('notes.txt', '預覽');
+  await p.until(`${previews} === 'by the agent|by the agent'`);
+  const shown = await p.at(picture);
+  await goBack(p, 'done', before);
+  await p.until("document.querySelectorAll('.out-path.gone').length === 1");
+  await p.until(`${previews} === ''`);
+  assert.notEqual(await p.at(picture), shown, 'the picture is loaded anew');
+  await press('notes.txt', '預覽');
+  await p.until(`${previews} === 'as before'`);
+  await goBack(p, 'can', agent);
+  await p.until(`${previews} === '' && ${picture} === ${JSON.stringify(shown)}`);
+
+  // The window of one file: its content follows, while it stays open.
+  await press('notes.txt', '看差異');
+  await p.until("[...document.querySelectorAll('.dialog [role=radio]')].some((b) => b.textContent === '內容' && (b.click(), true))");
+  const content = "document.querySelector('.dialog .out-preview')?.textContent";
+  await p.until(`${content} === 'by the agent'`);
+  await goBack(p, 'done', before);
+  await p.until(`${content} === 'as before'`);
+  await goBack(p, 'can', agent);
+  await p.until(`${content} === 'by the agent'`);
 });
 
 test('背景程序的視窗在 290 px 的側欄裡，很長的日誌路徑也不會超出視窗', onPage, async () => {
