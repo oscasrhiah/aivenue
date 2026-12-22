@@ -311,6 +311,9 @@ const folderKey = (p: string) => (process.platform === 'win32' ? path.resolve(p)
 /** Two folders that share files: the same one, or one inside the other. */
 const foldersMeet = (a: string, b: string) => isInside(a, b) || isInside(b, a);
 
+/** A name inside a Chinese sentence: what begins or ends with a number or in Latin letters stands apart (「的 5 小時額度」, 「的每週額度」). */
+const apart = (name: string) => name.replace(/^(?=[!-~])|(?<=[!-~])$/g, ' ');
+
 const now = () => Date.now();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** What a promise gives, or `otherwise` when it has not come within `ms` (reading a file on a network drive can hang for good). */
@@ -1516,18 +1519,30 @@ export class Orchestrator {
   }
 
   /**
-   * The same from a reading. `until`: when every window over its cap has reset, if that is known; `still`: whether the
-   * caps stop the account with that reading, as they are when it is asked.
+   * The same from a reading: of the windows over their caps the one that resets last (or when is not known), since that one
+   * is waited for; `also`: the names of the others. `until`: when all have reset, if that is known. `holds`: whether the caps,
+   * as they are when it is asked, stop the account until then.
    */
-  private capOver(providerId: string, u: ProviderUsage | undefined): { key: string; name: string; nameZh: string; used: number; cap: number; resetsAt?: number; until?: number; still: () => boolean } | undefined {
+  private capOver(providerId: string, u: ProviderUsage | undefined): { key: string; name: string; nameZh: string; used: number; cap: number; also: string[]; until?: number; holds: (at: number) => boolean } | undefined {
     const caps = () => this.d.registry.quotaCaps?.(providerId) ?? {};
     // A window past its reset time starts over (the reading is older than that).
     const windows = (u?.official?.windows ?? []).filter((w) => !w.resetsAt || w.resetsAt > now());
-    const over = () => windows.filter((w) => w.usedPercent >= (caps()[quotaWindowKey(w)] ?? Infinity));
-    const [w] = over();
-    const name = w && quotaWindowName(w);
-    // (After 「的」 a name that begins with a number or in Latin letters stands apart: 「的 5 小時額度」, 「的每週額度」.)
-    return w && { key: quotaWindowKey(w), name, nameZh: `${/^[!-~]/.test(name) ? ' ' : ''}${name}`, used: w.usedPercent, cap: caps()[quotaWindowKey(w)], resetsAt: w.resetsAt, until: lastReset(over()), still: () => over().length > 0 };
+    const reset = (w: (typeof windows)[number]) => w.resetsAt ?? Number.MAX_SAFE_INTEGER;
+    const over = () => windows.filter((w) => w.usedPercent >= (caps()[quotaWindowKey(w)] ?? Infinity)).sort((a, b) => reset(b) - reset(a));
+    const [w, ...others] = over();
+    if (!w) return undefined;
+    const name = quotaWindowName(w);
+    return {
+      key: quotaWindowKey(w),
+      name,
+      nameZh: apart(name),
+      used: w.usedPercent,
+      cap: caps()[quotaWindowKey(w)],
+      also: others.map(quotaWindowName),
+      until: lastReset([w, ...others]),
+      // (The same reset, read again, may be some seconds off.)
+      holds: (at) => over().some((x) => reset(x) > at - RESET_LATE_MS),
+    };
   }
 
   /** Why an account at a cap cannot be used, for an agent that wanted something from it. */
@@ -1580,14 +1595,15 @@ export class Orchestrator {
         const name = this.providerName(info.provider);
         const who = `${name} · ${roleLabel(info.role)}`;
         const used = Math.round(hit.used);
-        const when = hit.resetsAt ? L(`，${resetTime(hit.resetsAt)} 重置`, `; it resets at ${resetTime(hit.resetsAt)}`) : '';
+        const when = hit.until ? L(`，${resetTime(hit.until)} 重置`, `; it resets at ${resetTime(hit.until)}`) : '';
+        const also = hit.also.length ? L(`；${apart(hit.also.join('、')).trimStart()}也達到上限`, `; the ${hit.also.join(' and the ')} ${hit.also.length > 1 ? 'are at their caps' : 'is at its cap'}, too`) : '';
         this.log(run, L(`${name} 的${hit.nameZh}已用 ${used}%，達到你設的上限 ${hit.cap}%：${who} 先停下`, `${name}'s ${hit.name} is ${used}% used, at the cap of ${hit.cap}% you set: ${who} stops`), 'warn', true);
         const dec = await this.ask(
           run,
           info.stage ?? 'run',
           L(
-            `${name} 的${hit.nameZh}已用 ${used}%，達到你設的上限 ${hit.cap}%${when}。${who} 要怎麼繼續？`,
-            `${name}'s ${hit.name} is ${used}% used, at the cap of ${hit.cap}% you set${when}. How should ${who} go on?`,
+            `${name} 的${hit.nameZh}已用 ${used}%，達到你設的上限 ${hit.cap}%${when}${also}。${who} 要怎麼繼續？`,
+            `${name}'s ${hit.name} is ${used}% used, at the cap of ${hit.cap}% you set${when}${also}. How should ${who} go on?`,
           ),
           hit.until ? withWait(options, hit.until) : options,
           true,
@@ -1605,7 +1621,7 @@ export class Orchestrator {
       if (words && info.parentId) this.agentNotes.set(info.id, [this.agentNotes.get(info.id), words].filter(Boolean).join('\n'));
       else this.tellNext(run, words);
       if (dec.optionId === 'wait') {
-        dec = await this.untilReset(run, info, got.at!, got.options, () => !hit.still() || this.roleElsewhere(run, info) !== undefined);
+        dec = await this.untilReset(run, info, got.at!, got.options, () => !hit.holds(got.at!) || this.roleElsewhere(run, info) !== undefined);
         asks = dec.optionId === 'retry' && !dec.auto;
       }
       if (dec.optionId === 'abort') this.endRun(run);
@@ -1953,7 +1969,7 @@ export class Orchestrator {
       // (The cap can only be named once the quota was read.)
       const spec = own ? this.d.registry.get(account) : undefined;
       const hit = spec && this.capOver(account, this.d.usage.cachedSummary([spec])[0]);
-      dec = await this.untilReset(run, info, at, hit ? this.capOptions(account, hit) : [...(own ? this.switchOptions(account) : []), abort], () => (hit && !hit.still()) || (own && this.roleElsewhere(run, info) !== undefined), account);
+      dec = await this.untilReset(run, info, at, hit ? this.capOptions(account, hit) : [...(own ? this.switchOptions(account) : []), abort], () => (hit && !hit.holds(at)) || (own && this.roleElsewhere(run, info) !== undefined), account);
       if (hit && dec.optionId === 'raise') this.raiseCap(run, account, hit, dec.text);
     }
     if (dec.optionId === 'abort') throw new Cancelled();

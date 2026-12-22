@@ -2810,6 +2810,44 @@ test('用量上限的問題：知道何時重置才多一個「等到…重置�
   }
 });
 
+test('兩項額度都到了你設的上限：問題說的是最晚重置的那一項，和「等到…重置後繼續」同一個時間，另一項用半句帶過；調高它的上限後，另一項還擋著就馬上再問那一項，在用量頁調高也一樣', async () => {
+  const soon = Date.now() + 2 * HOUR;
+  const late = Date.now() + 70 * HOUR;
+  const start = async () => {
+    const s = setup({ caps: { fake: { '300:': 90, '10080:': 60 } }, windows: (id) => (id === 'fake' ? [{ minutes: 300, usedPercent: 96, resetsAt: soon }, { minutes: 10080, usedPercent: 62, resetsAt: late }] : []) });
+    fakeAgents(s.orch, {});
+    const id = s.orch.start(config(s.cwd, noPlan)).id;
+    return { ...s, id, r: await waitPending(s.orch, id) };
+  };
+  const label = (r, id) => r.pending.options.find((o) => o.id === id).label;
+  const s = await start();
+  const [, time] = /^fake 的每週額度已用 62%，達到你設的上限 60%，((?:\d+\/)+\d+ \d\d:\d\d) 重置；5 小時額度也達到上限。fake · 實作 要怎麼繼續？$/.exec(s.r.pending.message) ?? assert.fail(s.r.pending.message);
+  assert.deepEqual([label(s.r, 'wait'), label(s.r, 'raise')], [`等到 ${time} 重置後繼續`, '調整上限，目前 60%']);
+  s.orch.decide(s.id, s.r.pending.id, 'raise', '100');
+  await until(() => s.r.pending);
+  assert.deepEqual(s.caps.fake, { '300:': 90, '10080:': 100 });
+  assert.match(s.r.pending.message, /^fake 的 5 小時額度已用 96%，達到你設的上限 90%，([\d/]+ )?\d\d:\d\d 重置。fake · 實作 要怎麼繼續？$/, 'the one that is left, at once');
+  s.orch.decide(s.id, s.r.pending.id, 'raise', '100');
+  assert.equal((await settle(s.orch, s.id)).status, 'completed');
+
+  // Waiting, and the caps changed on the usage page: the earlier one makes no difference, the one that is waited for does.
+  const w = await start();
+  w.orch.decide(w.id, w.r.pending.id, 'wait');
+  await until(() => w.r.pending?.auto);
+  assert.equal(w.r.pending.auto.at, late);
+  w.caps.fake['300:'] = 100;
+  clockAt(w.orch, Date.now());
+  assert.equal(w.r.pending?.auto?.at, late);
+  w.caps.fake = { '300:': 90, '10080:': 100 };
+  clockAt(w.orch, Date.now() + 30000);
+  await until(() => w.r.pending && !w.r.pending.auto);
+  assert.match(w.r.pending.message, /^fake 的 5 小時額度已用 96%/);
+  w.orch.decide(w.id, w.r.pending.id, 'wait');
+  await until(() => w.r.pending?.auto);
+  assert.equal(w.r.pending.auto.at, soon);
+  w.orch.cancel(w.id);
+});
+
 test('重置時間到了額度仍然不夠：照原來的問題再問一次，agent 沒有開始；重置之後，你設的上限照樣會把它停下', async () => {
   let started;
   const going = new Promise((res) => (started = res));
