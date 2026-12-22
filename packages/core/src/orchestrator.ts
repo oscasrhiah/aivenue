@@ -1174,8 +1174,7 @@ export class Orchestrator {
       info.status = 'paused';
       this.touch(run);
       // Stopped at a usage cap: moved to another provider, it starts the turn over in a fresh conversation there.
-      const moved = await this.capGate(run, info);
-      if (moved) resume = undefined;
+      let moved = await this.capGate(run, info);
       // It only waited for a sub-agent that waits itself, for the user or a quota reset: it goes on with that one.
       await this.untilChildGoesOn(run, info);
       // It asked the user something: the user decides (as long as they need), then it goes on with the answer.
@@ -1183,6 +1182,9 @@ export class Orchestrator {
       this.questions.delete(info.id);
       const answer = question ? await this.askUserFor(run, info, question) : undefined;
       const paused = await this.waitIfPaused(run, info);
+      // (That may have taken hours, and others use its account.)
+      if (!this.stoppedByUser.has(info.id) && (await this.capGate(run, info))) moved = true;
+      if (moved) resume = undefined;
       // Stopped while it waited for any of these: what it said in the turn that was cut off is not its result.
       if (this.stoppedByUser.has(info.id)) return { ...res, error: L('已停止', 'Stopped') };
       const said = this.takeSaid(run, info);
@@ -1957,7 +1959,7 @@ export class Orchestrator {
     this.heldForChild.delete(info.id);
     if (child && this.asking.has(child.id)) {
       this.asking.add(info.id);
-      while (this.asking.has(child.id) && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.hasNews(info) && !this.toldMore(run, info)) await sleep(500);
+      while (this.asking.has(child.id) && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.redispatch.has(info.id) && !this.hasNews(info) && !this.toldMore(run, info)) await sleep(500);
       this.asking.delete(info.id);
     }
     if (!child?.resetsAt) return;
@@ -1967,7 +1969,7 @@ export class Orchestrator {
     if (saved() && !info.parentId) saved()!.agentId ??= info.id;
     this.standStill(info, child.resetsAt);
     this.touch(run);
-    while (child.resetsAt && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.hasNews(info) && !this.toldMore(run, info)) await sleep(500);
+    while (child.resetsAt && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.redispatch.has(info.id) && !this.hasNews(info) && !this.toldMore(run, info)) await sleep(500);
     this.waitedFor.delete(info.id);
     this.standStill(info, undefined);
     if (saved()?.agentId === info.id) saved()!.agentId = undefined;
@@ -3307,15 +3309,18 @@ export class Orchestrator {
       case 'reply_user': {
         const text = String(args.text ?? '').trim().slice(0, 1000);
         if (!text) throw new Error('text is required');
-        // (Those words stand in the conversation already; so does the answer then.)
-        if (this.owesReply.delete(info.id)) {
+        const msgs = run.userMessages ?? [];
+        const open = (x: NonNullable<WorkflowRun['userMessages']>[number]) => x.deliveredTo?.includes(info.id) && !x.replies?.some((r) => r.agentId === info.id);
+        // (Those words stand in the conversation already; so does the answer then. But told a message beside them, it answers that.)
+        const told = [...(this.telling.get(info.id) ?? []), ...(this.toldIn.get(info.sessionId ?? '') ?? [])];
+        const asked = msgs.some((x) => x.text && open(x) && told.some((t) => t.includes(x.text.slice(0, 200))));
+        if (this.owesReply.delete(info.id) && !asked) {
           this.log(run, L(`${this.label(info)} 回覆你：${text}`, `${this.label(info)} answers you: ${text}`), 'info', true);
           this.touch(run);
           return 'Answer shown to the user. Now follow what they wrote and continue your task.';
         }
-        const msgs = run.userMessages ?? [];
         // The newest message this agent got and has not answered yet.
-        const m = [...msgs].reverse().find((x) => x.deliveredTo?.includes(info.id) && !x.replies?.some((r) => r.agentId === info.id)) ?? msgs[msgs.length - 1];
+        const m = [...msgs].reverse().find(open) ?? msgs[msgs.length - 1];
         if (!m) throw new Error('There is no message from the user to answer');
         const changesPlan = args.changes_plan === true;
         (m.replies ??= []).push({ agentId: info.id, who: `${this.providerName(info.provider)} · ${roleLabel(info.role)}`, text, ts: now(), changesPlan });
@@ -4757,10 +4762,7 @@ export class Orchestrator {
       const reviewerTried = new Set<string>();
       for (;;) {
         // (Taken away while it worked, or could not go on: this round goes without a review.)
-        if (!cfg.reviewer || off()) {
-          accepted = true;
-          break;
-        }
+        if (!cfg.reviewer || off()) break;
         const reviewerSpec = this.d.registry.get(cfg.reviewer.provider);
         const reviewerResume = !!(this.keepsSessions(run) && stage.reviewerSessionId && reviewerSpec?.run.resume && reviewerSpec.capabilities?.resume !== false);
         const changes = isPlan ? '' : await this.describeChanges(run);
@@ -4820,6 +4822,11 @@ export class Orchestrator {
         }
       }
       if (accepted) break;
+      if (!review) {
+        round.handoff = buildHandoff(run, key, round);
+        if (await sentBackAtGate()) continue;
+        break;
+      }
       round.review = review;
       if (key === 'implement') this.markRework(run, review!);
       this.touch(run);
@@ -7056,7 +7063,7 @@ export class Orchestrator {
     this.agentDone.set(child.id, done);
     // Most advice arrives within a tool call's time limit; otherwise hand back an id to wait on.
     await this.waitOrMail(run, asker, this.waitMs(asker, 5), call, { done });
-    if (child.status === 'running' || child.status === 'queued' || child.resetsAt) {
+    if (['running', 'queued', 'paused'].includes(child.status) || child.resetsAt) {
       return JSON.stringify({ advisor_id: child.id, status: 'running', hint: `The advisor is still thinking. Call wait_subagent {"subagent_id": "${child.id}"} to get the advice.` });
     }
     if (child.status !== 'completed') throw new Error(`The advisor failed: ${child.error ?? child.status}`);
@@ -7414,6 +7421,8 @@ export class Orchestrator {
         ])
           .then((d) => {
             if (d.optionId !== 'stop') return this.tellNext(run, d.text);
+            // (Stopped by the user, also when Aivenue closes before the agents have ended.)
+            run.stopAsked = true;
             this.incompleteWhy.set(run.id, L(`${lim.noProgressMinutes} 分鐘沒有進展`, `no progress for ${lim.noProgressMinutes} min`));
             this.cancel(run.id);
           })
