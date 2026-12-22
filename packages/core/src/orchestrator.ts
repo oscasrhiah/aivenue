@@ -108,7 +108,7 @@ import { CliPool } from './cliPool';
 import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneLine, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexCalls, codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
-import { applyWorktree, leftStages } from './applyCopy';
+import { applyChanges, leftStages } from './applyCopy';
 import { createWorktree, fromKept, gitStamp, isCopy, keepWorktree, keptApart, lineEnds, nextCopy, noFilters, removeFolder, removeLeftCopies, removeWorktree, safeGit } from './worktree';
 import { deleteNulFile, isNulFile } from './nulFiles';
 import * as P from './prompts';
@@ -3837,18 +3837,22 @@ export class Orchestrator {
       this.log(run, note, 'info', true);
       this.saveNow(run, true);
     };
-    const act = async () => {
+    const ready = async () => {
       await this.closeClis(run);
       await this.putBackHalf(run);
-      if (action === 'apply') return await this.applyCopy(run, w, done('applied'));
+    };
+    try {
+      if (action === 'apply') {
+        const said = await this.changing(wt.origCwd, () => ready().then(() => this.applyCopy(run, w, done('applied'))));
+        await removeWorktree(w).catch(() => undefined);
+        return said;
+      }
+      await ready();
       if (action === 'keep') return await keepWorktree(w, done('kept'), this.leftDir(run));
       const note = L('已捨棄隔離副本', 'Isolated copy discarded');
       done('discarded')(note);
       if (!(await removeWorktree(w))) this.log(run, L(`副本裡有檔案正被其他程式開著，剩下的會在之後啟動 Aivenue 時刪除：${wt.path}`, `Another program has files of the copy open; what is left of it is deleted at a later start of Aivenue: ${wt.path}`), 'info', true);
       return note;
-    };
-    try {
-      return await (action === 'apply' ? this.changing(wt.origCwd, act) : act());
     } finally {
       this.copyBusy.delete(id);
     }
@@ -4044,7 +4048,7 @@ export class Orchestrator {
     let after: ((rows: OutputFile[]) => Promise<void>) | undefined;
     // (Not kept: it is applied all the same, only without 還原.)
     const before = async () => void (after = files && (await aroundApply(dir, cwd, [...new Set(files)].map((p) => p.slice(below.length))).catch(() => undefined)));
-    return applyWorktree(wt, async (note, kept) => {
+    return applyChanges(wt, async (note, kept) => {
       // (There stands the user's own file, which the agents did not change.)
       const own = new Set(kept);
       run.outputs = run.outputs?.filter((o) => !own.has(below + o.path.replace(/\\/g, '/')));

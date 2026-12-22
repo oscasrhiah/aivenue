@@ -90,7 +90,7 @@ const databaseOf = (p: string) => /^(.+)-(?:wal|shm|journal)$/.exec(p)?.[1];
  * goes: what became of the copy is to be on record by then (`kept`: files of the agents that did not go over the user's
  * own). `left`: where files go that stay out of the project.
  */
-export async function applyWorktree(wt: Worktree, done?: (note: string, kept: string[]) => void | Promise<void>, left = `${wt.path}-files`, first?: () => Promise<void>): Promise<string> {
+export async function applyChanges(wt: Worktree, done?: (note: string, kept: string[]) => void | Promise<void>, left = `${wt.path}-files`, first?: () => Promise<void>): Promise<string> {
   const eol = await readyToStore(wt);
   const staged = await stageAll(wt, eol, left);
   const raw = await git(wt.path, [...eol, 'diff', '--cached', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-ext-diff', wt.baseCommit]);
@@ -99,7 +99,7 @@ export async function applyWorktree(wt: Worktree, done?: (note: string, kept: st
   const files = all.filter((c) => c.was !== SUBMODULE && c.is !== SUBMODULE);
   const { extra, caches } = await extraFiles(wt, staged.trees);
   // (One copy at a time in a project.)
-  const said = await inTurn(wt.repo, async () => {
+  return inTurn(wt.repo, async () => {
     await leftStages(wt, left);
     const stage = path.join(wt.repo, `.aivenue-${randomBytes(6).toString('hex')}`);
     await fsp.mkdir(stage);
@@ -145,7 +145,12 @@ export async function applyWorktree(wt: Worktree, done?: (note: string, kept: st
       await dropStage(stage, wt.path);
     }
   });
-  await removeWorktree(wt).catch(() => undefined);
+}
+
+/** applyChanges, and the copy goes. */
+export async function applyWorktree(...a: Parameters<typeof applyChanges>): Promise<string> {
+  const said = await applyChanges(...a);
+  await removeWorktree(a[0]).catch(() => undefined);
   return said;
 }
 
