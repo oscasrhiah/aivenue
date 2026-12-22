@@ -1791,7 +1791,7 @@ export class Orchestrator {
     if (saved() && !info.parentId) saved()!.agentId ??= info.id;
     this.standStill(info, child.resetsAt);
     this.touch(run);
-    while (child.resetsAt && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.mail.get(info.id)?.length && !this.agentNotes.has(info.id)) await sleep(500);
+    while (child.resetsAt && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.hasNews(info) && !this.agentNotes.has(info.id)) await sleep(500);
     this.standStill(info, undefined);
     if (saved()?.agentId === info.id) saved()!.agentId = undefined;
     this.touch(run);
@@ -5343,14 +5343,23 @@ export class Orchestrator {
   }
 
   /**
-   * Wait for `done` or `ready`, at most `ms`. A message for the waiting agent ends the wait early: an agent that waits
-   * for a sub-agent still hears its question, and two that wait for each other do not hang. So does its CLI giving up.
+   * Whether the next tool result has something for this agent that ends its waiting: a message, a sub-agent that failed or
+   * was stopped, a job that ended, something the user allowed late. (Not `notices`: waiting itself leaves hints there.)
+   */
+  private hasNews(info: AgentRunInfo): boolean {
+    return !!(this.mail.get(info.id)?.length || this.inbox.get(info.id)?.length || this.jobNotices.get(info.id)?.size || this.lateNews.get(info.id)?.size);
+  }
+
+  /**
+   * Wait for `done` or `ready`, at most `ms`. News for the waiting agent ends the wait early: an agent that waits
+   * for a sub-agent still hears its question, or that another one failed, and two that wait for each other do not hang.
+   * So does its CLI giving up.
    */
   private async waitOrMail(run: WorkflowRun, info: AgentRunInfo, ms: number, call: ToolCall, o: { done?: Promise<unknown>; ready?: () => boolean }) {
     const until = now() + ms;
     let over = false;
     const watch = async () => {
-      while (!over && now() < until && !o.ready?.() && !this.mail.get(info.id)?.length && !call.gone.aborted && !this.stoppedByUser.has(info.id)) {
+      while (!over && now() < until && !o.ready?.() && !this.hasNews(info) && !call.gone.aborted && !this.stoppedByUser.has(info.id)) {
         // (Not "no progress": the user is not asked about a wait, however long one call of it lasts.)
         run.lastProgressAt = now();
         // Nor is the agent silent while its call is open: the page, which counts the minutes itself, hears so now and then.
@@ -5577,7 +5586,7 @@ export class Orchestrator {
     if (child.status === 'running' || child.status === 'queued' || child.resetsAt) await this.waitOrMail(run, info, timeout, call, { done: this.agentDone.get(id) });
     // It waits for a quota reset: this agent's turn ends too, instead of asking again every few minutes until then.
     const noQuota = child.resetsAt && `It waits for a quota reset at ${new Date(child.resetsAt).toISOString()}.`;
-    if (noQuota && !this.mail.get(info.id)?.length && !call.gone.aborted && this.resumes(info.provider)) {
+    if (noQuota && !this.hasNews(info) && !call.gone.aborted && this.resumes(info.provider)) {
       this.heldForChild.set(info.id, id);
       this.pausedAgents.add(info.id);
       const turn = this.agentAborts.get(info.id);
@@ -6724,7 +6733,7 @@ export class Orchestrator {
           }
           this.touch(run);
         }
-        if (w.state !== 'waiting' || now() >= until || this.mail.get(info.id)?.length) break;
+        if (w.state !== 'waiting' || now() >= until || this.hasNews(info)) break;
         await this.waitOrMail(run, info, Math.max(500, Math.min(until, (w.lastCheck ?? now()) + w.intervalSec * 1000, w.timeoutAt) - now()), call, {});
       }
     } finally {

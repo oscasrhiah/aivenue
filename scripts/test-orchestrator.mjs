@@ -751,6 +751,49 @@ test('使用者停止、重跑 sub agent：上層 agent 收到通知並改收新
   assert.equal(r.agents[firstId].status, 'cancelled');
 });
 
+test('等一個子 agent 或等條件時，有通知就馬上結束等待：別的子 agent 失敗、被停止、背景程序結束、你補按了允許', async () => {
+  const { orch, cwd } = setup();
+  const got = {};
+  let id;
+  fakeAgents(orch, {
+    subagent: [
+      (_o, _s, opts) => whenCut(opts),
+      async () => (await new Promise((res) => setTimeout(res, 300)), { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: 'the build tool is missing' }),
+      (_o, _s, opts) => whenCut(opts),
+    ],
+    executor: [
+      async (o, secret) => {
+        const r = o.runs.get(id);
+        const spawn = async (task) => JSON.parse(await o.callTool(secret, 'spawn_subagent', { provider: 'fake2', task })).subagent_id;
+        const [long, , other] = [await spawn('long'), await spawn('fails'), await spawn('other')];
+        const never = { check: `node -e "process.exit(1)"`, interval_sec: 60 };
+        /** What a wait gives back once `happens` has happened (without it: only after 50 s). */
+        const during = async (tool, args, happens) => {
+          const call = o.callTool(secret, tool, args);
+          if (happens) setTimeout(happens, 1000);
+          return Promise.race([call, new Promise((res) => setTimeout(() => res('still waits'), 6000))]);
+        };
+        got.failed = await during('wait_subagent', { subagent_id: long });
+        got.stopped = await during('wait_for', never, () => o.stopAgent(id, other));
+        await o.callTool(secret, 'track_process', { pid: process.pid, purpose: 'training', cleanup: 'keep', notify_when_done: true });
+        got.job = await during('wait_subagent', { subagent_id: long }, () => o.processEnded(r, r.processes[0]));
+        const me = Object.values(r.agents).find((a) => a.role === 'executor').id;
+        got.allowed = await during('wait_for', never, () => o.lateNews.set(me, new Map([['x', 'The user has now allowed it']])));
+        await o.callTool(secret, 'stop_subagent', { subagent_id: long });
+        await until(() => r.agents[long].endedAt);
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  id = orch.start(config(cwd, { ...onlyWork, subagents: { enabled: true, allowed: ['fake2'], maxDepth: 1, maxConcurrent: 3 } })).id;
+  const r = await settle(orch, id, 40000);
+  assert.match(got.failed, /"status":"running"[\s\S]*AIVENUE NOTICE[\s\S]*FAILED[\s\S]*the build tool is missing/);
+  assert.match(got.stopped, /"status":"waiting"[\s\S]*AIVENUE NOTICE[\s\S]*STOPPED/);
+  assert.match(got.job, /AIVENUE NOTICE[\s\S]*training/);
+  assert.match(got.allowed, /AIVENUE NOTICE[\s\S]*The user has now allowed it/);
+  assert.equal(r.status, 'completed', r.error);
+});
+
 test('10 分鐘沒有動靜：主要 agent 也算，一個回合只標一次；等子 agent、等你核准的時間不算，停下後接著做的回合重新計時；派出子 agent 的照舊只收到一次通知', async () => {
   const { orch, cwd } = setup({ resumable: true });
   const got = {};
@@ -868,7 +911,8 @@ test('sub agent 額度用完 → 換一家重跑，上層改收新的結果', as
         targets = o.switchTargets(run.id, first); // 使用者打開 ⇄
         o.rerunAgent(run.id, first, 'fake2'); // 使用者選了 fake2
         second = Object.values(run.agents).find((a) => a.rerunOf === first);
-        await o.callTool(secret, 'wait_subagent', { subagent_id: second.id, timeout_sec: 5 });
+        // (The first wait ends at once: it brings the notice of the new run.)
+        for (let i = 0; i < 2; i++) await o.callTool(secret, 'wait_subagent', { subagent_id: second.id, timeout_sec: 5 });
         await o.callTool(secret, 'submit_work', { summary: 'done' });
       },
     ],
@@ -7978,7 +8022,8 @@ test('子 agent 收尾後才收到的工作沒做成（額度用完），派工�
         await until(() => run.agents[id].endedAt);
         got.end = withMail(await o.callTool(secret, 'wait_subagent', { subagent_id: id }));
         got.again = o.rerunAgent(run.id, id);
-        await o.callTool(secret, 'wait_subagent', { subagent_id: got.again });
+        // (The first wait ends at once: it brings the notice of the new run.)
+        for (let i = 0; i < 2; i++) await o.callTool(secret, 'wait_subagent', { subagent_id: got.again });
         await o.callTool(secret, 'submit_work', { summary: 'done' });
       },
     ],
