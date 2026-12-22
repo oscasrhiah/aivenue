@@ -10,6 +10,7 @@ import { CopyButton } from './CopyButton';
 import { InlineMarkdown, Markdown } from './Markdown';
 import { MsgTime } from './MsgTime';
 import { ProgressList, ProgressToggle, progressSettled } from './Progress';
+import { QuotaUsed } from './QuotaUsed';
 
 /** Whether an independent review's report is the result shown (completed, or incomplete with its report). */
 export function reviewShown(run: WorkflowRun): boolean {
@@ -207,6 +208,7 @@ export function ReviewResult({ run, providers }: { run: WorkflowRun; providers: 
           ))}
         </details>
       )}
+      <QuotaUsed run={run} providers={providers} />
     </div>
   );
 }

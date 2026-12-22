@@ -28,6 +28,7 @@ import { flowInUse, settingsOf, setupOf, withSettings, type Setup } from '../../
 import { followUpGoal } from '../followUp';
 import { chatLines, deliverableRows, isLive, resultText, verificationStates, workItems, type ChatLine, type VerificationState } from '../timeline';
 import { CheckRows } from '../components/Checks';
+import { QuotaUsed } from '../components/QuotaUsed';
 import { FinalWho, ReviewResult, reviewShown } from '../components/ReviewResult';
 import { cx, duration, folderName, fullTime, modelLabel, msgTime, providerName, recentFolders, resetAt, resetWord, roleLabel, saidOwner, waitKind, waitWord, wfStatus, type WaitKind } from '../util';
 import { Markdown } from '../components/Markdown';
@@ -1091,6 +1092,7 @@ function FinalResult({ run, providers }: { run: WorkflowRun; providers: Provider
           ))}
         </details>
       )}
+      <QuotaUsed run={run} providers={providers} />
       </div>
       )}
     </div>

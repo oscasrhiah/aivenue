@@ -2611,6 +2611,129 @@ test('等重置的子 agent 被停止、上層已經結束、或交接後工作�
   }
 });
 
+// ---------- 工作流用掉多少額度：開始與結束時的讀數 ----------
+
+/** Accounts with a made-up quota; `last`: the hub's last reading of each, `at`: when a new one is from, `asked`: whose quota was read anew. */
+function readings(o = {}) {
+  const asked = [];
+  const window = (usedPercent) => ({ minutes: 300, usedPercent, resetsAt: Date.now() + 2 * HOUR, detail: 'not kept' });
+  const usage = {
+    cachedSummary: (specs) => specs.map((s) => ({ providerId: s.id, official: o.last?.[s.id] })),
+    summary: async ([s], how) => {
+      asked.push(`${s.id}${how?.refresh ? '' : ' (last)'}`);
+      const w = await o.read?.(s.id, asked.length);
+      return [{ providerId: s.id, official: w && { windows: [w], updatedAt: o.at ?? Date.now(), source: 'codex-live' }, officialError: o.error }];
+    },
+  };
+  return { asked, window, usage, registry: { get: (id) => (['fake', 'fake2', 'free'].includes(id) ? { ...spec(id), ...(id === 'free' ? {} : { quota: { reader: o.reader ?? 'test' }, accountOf: o.accountOf }) } : undefined), ...o.registry } };
+}
+
+test('工作流記下每個帳號開始時的官方額度（五分鐘內的讀數直接用，否則重新查，agent 不用等）和結束後的，結束不用等它；沒有額度的、用金鑰計費的不記', async () => {
+  let used = 20;
+  let answer;
+  const slow = new Promise((res) => (answer = res));
+  const q = readings({ read: async (id) => (id === 'fake2' && (await slow), q.window(id === 'fake' ? used : 5)), last: {} });
+  q.usage.cachedSummary = ([s]) => [{ providerId: s.id, official: s.id === 'fake' ? { windows: [q.window(12)], updatedAt: Date.now() - 4 * 60000 } : { windows: [q.window(3)], updatedAt: Date.now() - 6 * 60000 } }];
+  const { orch, cwd } = setup({ ids: ['fake', 'fake2', 'free'], ...q });
+  const seen = [];
+  fakeAgents(orch, { executor: [async (o, secret) => (seen.push(structuredClone(orch.runs.get(id).quota)), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))] });
+  const id = orch.start(config(cwd, { ...noPlan, implement: { enabled: true, author: { provider: 'fake' }, reviewer: { provider: 'fake2' }, maxRounds: 1, humanGate: false } })).id;
+  const r = await settle(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  const { updatedAt } = r;
+  assert.equal(seen[0].fake.before.windows[0].usedPercent, 12, 'the last reading, four minutes old');
+  assert.ok(Date.now() - seen[0].fake.before.at > 3 * 60000, 'with its own time');
+  assert.deepEqual(q.asked, ['fake2', 'fake', 'fake2'], 'the other is older than five minutes; then both once more, at the end');
+  assert.deepEqual(r.quota.fake2, {}, 'over, and its first reading still under way');
+  await until(() => r.quota.fake.after);
+  assert.deepEqual(Object.keys(r.quota.fake.after.windows[0]).sort(), ['label', 'minutes', 'resetsAt', 'usedPercent']);
+  assert.equal(r.quota.fake.after.windows[0].usedPercent, 20);
+  answer();
+  await until(() => r.quota.fake2.after);
+  assert.equal(r.quota.fake2.before, null, 'read only after the end: that is not how it started');
+  assert.equal(r.updatedAt, updatedAt, 'the reading does not make an old conversation a new one');
+  await until(() => JSON.parse(fs.readFileSync(path.join(orch.d.store.dirOf(id), 'run.json'), 'utf8')).quota.fake2.after);
+
+  // The next message is a workflow of its own.
+  used = 30;
+  const next = await settle(orch, orch.start(config(cwd, { ...noPlan, continueFrom: id, implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id);
+  await until(() => next.quota.fake.after);
+  assert.deepEqual([next.quota.fake.after.windows[0].usedPercent, r.quota.fake.after.windows[0].usedPercent], [30, 20]);
+
+  const none = readings({ registry: { authMode: (p) => (p === 'fake' ? 'api' : 'subscription') } });
+  const x = setup({ ids: ['fake', 'fake2', 'free'], ...none });
+  fakeAgents(x.orch, {});
+  const plain = await settle(x.orch, x.orch.start(config(x.cwd, { ...noPlan, implement: { enabled: true, author: { provider: 'fake' }, reviewer: { provider: 'free' }, maxRounds: 1, humanGate: false } })).id);
+  assert.equal(plain.status, 'completed', plain.error);
+  assert.deepEqual([plain.quota, none.asked], [undefined, []]);
+});
+
+test('額度讀不到就照實記；讀數裡的視窗已經重置過的不拿來當開始；關閉 Aivenue 時不再去查；接續的工作流沿用開始的讀數，結束的重新讀', async () => {
+  const failed = readings({ read: async () => undefined });
+  const a = setup(failed);
+  fakeAgents(a.orch, {});
+  const r = await settle(a.orch, a.orch.start(config(a.cwd, noPlan)).id);
+  await until(() => r.quota.fake.after === null);
+  assert.deepEqual(r.quota, { fake: { before: null, after: null }, fake2: { before: null, after: null } });
+
+  // What an old log of Codex says is not how it started; and one with nothing newer does not say that nothing was used.
+  const readBy = async (x) => {
+    const { orch, cwd } = setup(x);
+    fakeAgents(orch, {});
+    const run = await settle(orch, orch.start(config(cwd, { ...noPlan, implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id);
+    await until(() => !run.quota || x.asked.length === (x.reads ?? 2));
+    await new Promise((res) => setTimeout(res, 20));
+    return run.quota?.fake;
+  };
+  const old = readings({ read: async () => old.window(30), at: Date.now() - 6 * 60000 });
+  assert.equal((await readBy(old)).before, null);
+  const at = Date.now() - 60000;
+  const same = readings({ last: { fake: { windows: [failed.window(30)], updatedAt: at } }, read: async () => same.window(30), at });
+  const kept = await readBy({ ...same, reads: 1 });
+  assert.deepEqual([kept.before.at, kept.after], [at, null]);
+  // Accounts whose quota can never be read (an extra Copilot account, Antigravity not connected): nothing; one that fails: that.
+  const never = () => undefined;
+  assert.equal(await readBy(readings({ reader: 'copilot', accountOf: 'copilot', read: never })), undefined);
+  assert.deepEqual(await readBy(readings({ reader: 'antigravity', read: never })), { before: undefined, after: undefined });
+  assert.deepEqual(await readBy(readings({ reader: 'antigravity', read: never, error: 'HTTP 500' })), { before: null, after: null });
+
+  const past = readings({ read: async () => past.window(1) });
+  past.usage.cachedSummary = ([s]) => [{ providerId: s.id, official: { windows: [{ ...past.window(99), resetsAt: Date.now() - 1000 }], updatedAt: Date.now() - 60000 } }];
+  const s = await working(past);
+  await until(() => s.orch.runs.get(s.id).quota.fake.before);
+  assert.equal(s.orch.runs.get(s.id).quota.fake.before.windows[0].usedPercent, 1);
+  s.orch.suspendAll();
+  await new Promise((res) => setTimeout(res, 200));
+  assert.deepEqual(past.asked, ['fake'], 'not read while it closes');
+
+  const again = readings({ read: async () => again.window(50) });
+  const b = setup({ dir: s.dir, ...again });
+  fakeAgents(b.orch, { executor: [{ error: 'boom' }, defaults.executor] });
+  b.orch.autoResume();
+  const run = await waitPending(b.orch, s.id);
+  b.orch.cancel(s.id);
+  await until(() => run.quota.fake.after);
+  assert.deepEqual([run.status, run.quota.fake.before.windows[0].usedPercent], ['cancelled', 1]);
+  b.orch.resumeInterrupted(s.id);
+  assert.equal(run.quota.fake.after, undefined, 'it goes on: that was not the end');
+  await settle(b.orch, s.id);
+  await until(() => run.quota.fake.after);
+  assert.equal(run.quota.fake.before.windows[0].usedPercent, 1);
+
+  // A sign-in that lapsed over night is renewed as its CLI starts: read again a minute later (here at once).
+  const real = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...a) => real(fn, ms === 60000 ? 1 : ms, ...a);
+  try {
+    const lapsed = readings({ read: async (_id, n) => (n > 1 ? lapsed.window(7) : undefined) });
+    const c = await working(lapsed);
+    await until(() => c.orch.runs.get(c.id).quota.fake.before);
+    assert.deepEqual([c.orch.runs.get(c.id).quota.fake.before.windows[0].usedPercent, lapsed.asked.length], [7, 2]);
+    c.orch.cancel(c.id);
+  } finally {
+    globalThis.setTimeout = real;
+  }
+});
+
 // ---------- 專案記憶接入工作流（docs/memory-phase1.md §3、§7、§8） ----------
 
 /** Wait until the workflow is completely done, including what it writes to the memory at the end. */

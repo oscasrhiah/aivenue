@@ -38,7 +38,7 @@ const bundled = await build({
       export { reviewMarkdown } from './packages/ui/src/reviewText';
       export { lastReset, resetTime, usedUp, whileWaiting, withWait } from './packages/core/src/quotaWait';
       export { msgTime, duration, resetAt, resetWord, waitKind, waitWord, askerOf, attention, attentionLabel, wfStatus, summaryWait, recentFolders, folderName, RECENT_FAILURE_MS } from './packages/ui/src/util';
-      export { lowQuotas, quotaLeft, quotaText, quotaUsers } from './packages/ui/src/quota';
+      export { lowQuotas, quotaLeft, quotaText, quotaUsed, quotaUsers } from './packages/ui/src/quota';
       export { UsageTracker } from './packages/core/src/usage';
       export { parseMarkdown, plain as mdPlain } from './packages/ui/src/markdown';
       export { resolveTarget as shotTarget, readPort, Cdp } from './packages/core/src/screenshot';
@@ -754,6 +754,43 @@ test('剩餘額度：好幾個帳號時最少的在前（一樣少時晚重置�
     'Codex（工作）的 5 小時額度剩 6%，12/23 01:05 重置，22:15 查詢',
     'Gemini 的 Gemini Pro 剩 7%，23:30 重置，22:15 查詢',
   ]);
+});
+
+test('工作流用掉多少額度：每個帳號一行，先寫最短的那一項，其餘、讀數的時間和「其他使用也算在內」在說明裡；不到 1%、中間重置過、讀不到都照實寫；舊紀錄、還沒讀完的不寫', () => {
+  const names = [account('claude', { spec: { name: 'Claude Code' } }), account('codex'), account('codex~2', { spec: { name: 'Codex（工作）' } }), account('agy', { spec: { name: 'Antigravity' } })];
+  const at = (h, m, ...windows) => ({ at: quotaAt(h, m), windows: windows.map(([minutes, usedPercent, resetsAt, label]) => ({ minutes, usedPercent, resetsAt, label })) });
+  const used = (quota, t = zhT, endedAt = quotaAt(15, 40)) => W.quotaUsed(t, names, { endedAt, quota });
+  const reset = quotaAt(18, 0);
+  const week = quotaAt(8, 0, 25);
+  const claude = { before: at(14, 2, [300, 31, reset], [10080, 51, week]), after: at(15, 40, [300, 38, reset], [10080, 52, week]) };
+  assert.deepEqual(used({ claude }), [{ id: 'claude', line: 'Claude Code：5 小時額度用掉 7%，剩 62%', more: `每週額度用掉 1%，剩 48%。${W.msgTime(quotaAt(14, 2))} 和 ${W.msgTime(quotaAt(15, 40))} 的官方讀數相減，這段時間裡這個帳號的其他使用也算在內。` }]);
+  assert.deepEqual(used({ claude }, enT), [{ id: 'claude', line: 'Claude Code: 7% of the 5-hour quota used, 62% left', more: `1% of the weekly quota used, 48% left. The official readings of ${W.msgTime(quotaAt(14, 2))} and ${W.msgTime(quotaAt(15, 40))} compared: what else used this account in that time is counted too.` }]);
+  const line = (before, after) => used({ codex: { before, after } })[0]?.line;
+  assert.equal(line(at(14, 0, [300, 31, reset]), at(15, 0, [300, 31, reset])), 'Codex：5 小時額度用掉不到 1%，剩 69%');
+  assert.equal(line(at(14, 0, [300, 31, reset]), at(15, 0, [300, 31.9, reset])), 'Codex：5 小時額度用掉不到 1%，剩 68%');
+  // Reset in between: its time passed, less is used, or it named no time and is longer over than it lasts.
+  const over = 'Codex：5 小時額度中間重置過，算不出來';
+  assert.equal(line(at(14, 0, [300, 31, quotaAt(14, 30)]), at(15, 0, [300, 40, quotaAt(19, 30)])), over);
+  assert.equal(line(at(14, 0, [300, 31, reset]), at(15, 0, [300, 4, quotaAt(19, 30)])), over);
+  assert.equal(line(at(9, 0, [300, 0]), at(15, 0, [300, 4, quotaAt(19, 30)])), over);
+  assert.equal(line(at(14, 0, [300, 0]), at(15, 0, [300, 4, reset])), 'Codex：5 小時額度用掉 4%，剩 96%', 'it began with this workflow');
+  // The other window still says something.
+  assert.match(used({ codex: { before: at(14, 0, [300, 31, quotaAt(14, 30)], [10080, 10, week]), after: at(15, 0, [300, 4, reset], [10080, 13, week]) } })[0].more, /^每週額度用掉 3%，剩 87%。/);
+  // One that was not among those read at the start.
+  assert.equal(line(at(14, 0, [10080, 10, week]), at(15, 0, [300, 4, reset], [10080, 13, week])), 'Codex：5 小時額度在開始時沒有讀數，算不出來');
+  // Could not be read, at the start or at the end.
+  assert.equal(line(null, at(15, 0, [300, 4, reset])), 'Codex：讀不到額度');
+  assert.equal(line(at(14, 0, [300, 31, reset]), null), 'Codex：讀不到額度');
+  assert.deepEqual(used({ codex: { before: null, after: null } })[0].more, '');
+  // Not read yet, never read (Aivenue closed first), from before, still at work: nothing.
+  assert.deepEqual(used({ codex: { before: at(14, 0, [300, 31, reset]) } }), []);
+  assert.deepEqual(used(undefined), []);
+  assert.deepEqual(W.quotaUsed(zhT, names, { quota: { claude } }), []);
+  // Pools of models: the one used most; names that carry numbers are still the same window.
+  const pools = used({ agy: { before: at(14, 0, [43200, 10, undefined, '每月額度 4500 / 5000 credits'], [0, 0, reset, 'Gemini 3 Flash'], [0, 5, reset, 'Gemini Pro 共用額度（2 個模型）']), after: at(15, 0, [43200, 12, undefined, '每月額度 4400 / 5000 credits'], [0, 0, reset, 'Gemini 3 Flash'], [0, 30, reset, 'Gemini Pro 共用額度（2 個模型）']) } })[0];
+  assert.equal(pools.line, 'Antigravity：每月額度 4400 / 5000 credits 用掉 2%，剩 88%');
+  assert.match(pools.more, /^Gemini Pro 共用額度（2 個模型）用掉 25%，剩 70%。Gemini 3 Flash 用掉不到 1%，剩 100%。/);
+  assert.equal(used({ 'codex~2': claude })[0].line, 'Codex（工作）：5 小時額度用掉 7%，剩 62%');
 });
 
 test('剩餘額度看哪些帳號：這次的角色、跨家顧問、獨立驗收者；關閉的、Claude 原生顧問、由計畫者驗收的不另外算；獨立審查沒有驗收者', () => {

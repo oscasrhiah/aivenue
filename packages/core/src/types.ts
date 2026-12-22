@@ -1567,6 +1567,18 @@ export interface HumanDecision {
   auto?: { at: number; optionId: string };
 }
 
+/** An account's official quota when it was read. */
+export interface QuotaReading {
+  at: number;
+  windows: Pick<NonNullable<ProviderUsage['official']>['windows'][number], 'minutes' | 'label' | 'usedPercent' | 'resetsAt'>[];
+}
+
+/** As the account's first agent of a workflow started, and once the workflow had ended. null: it could not be read; absent: not read (yet). */
+export interface QuotaUse {
+  before?: QuotaReading | null;
+  after?: QuotaReading | null;
+}
+
 /** "incomplete": it ended (a limit, or the user stopped retrying) without meeting the goal — never reported as done. */
 export type WorkflowStatus = 'running' | 'paused' | 'waiting_human' | 'completed' | 'incomplete' | 'failed' | 'cancelled' | 'interrupted';
 
@@ -1630,6 +1642,8 @@ export interface WorkflowRun {
    * `agentId`: the main agent that waits, nothing else of the workflow starts before then; without it, a sub-agent waits.
    */
   resets?: Record<string, { at: number; agentId?: string }>;
+  /** The official quota of each account that worked on it, for what it used of it. */
+  quota?: Record<string, QuotaUse>;
   error?: string;
   /** Result of automatic assignment (auto mode only). */
   assignment?: AssignmentResult;

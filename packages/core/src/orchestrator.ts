@@ -34,6 +34,8 @@ import type {
   TrackedProcess,
   HumanDecision,
   ProviderUsage,
+  QuotaReading,
+  QuotaUse,
   TestResult,
   WorkflowConfig,
   WorkflowRun,
@@ -88,7 +90,7 @@ import { fromNote, fromRuling, fromUserMessage, fromVerification, goalVersionOf,
 import { classifyTool } from './providers/parsers';
 import { L } from './i18n';
 import { LIMIT_PATTERN, quotaWindowKey, quotaWindowName, type UsageTracker } from './usage';
-import { lastReset, resetsAt, resetTime, usedUp, whileWaiting, withWait } from './quotaWait';
+import { lastReset, readingOf, resetsAt, resetTime, usedUp, whileWaiting, withWait } from './quotaWait';
 import type { CapabilityStore, ResolvedMcpServer } from './capabilities';
 import { attachmentsBlock, isImage, type AttachmentStore } from './attachments';
 import { profileForInputs } from './readability';
@@ -231,6 +233,8 @@ const STALL_MS = 10 * 60000;
 /** How often agents that wait for a quota reset look at the clock, and how long after the reset they go on (resets come late). */
 const RESET_CHECK_MS = 30000;
 const RESET_LATE_MS = 60000;
+/** How old an account's quota reading may be to stand for the start of a workflow. */
+const START_READING_MS = 5 * 60000;
 /** How long the preflight waits for a provider's sign-in check that is still running. */
 const AUTH_WAIT_MS = 30000;
 
@@ -770,6 +774,7 @@ export class Orchestrator {
     run.status = 'running';
     run.endedAt = undefined;
     run.error = undefined;
+    for (const q of Object.values(run.quota ?? {})) delete q.after;
     if (!held) run.resumes = (run.resumes ?? 0) + 1;
     const stage = from && run.stages[from.stage];
     if (stage) stage.status = 'running';
@@ -3383,6 +3388,7 @@ export class Orchestrator {
       this.aborts.delete(run.id);
       this.touch(run);
       this.d.store.saveNow(run);
+      this.quotaAtEnd(run);
       // Only a stopped one can go on from here (the list is up to 5 MB in a folder of many files).
       if (run.status !== 'cancelled') fs.rm(this.startList(run), { force: true }, () => undefined);
       // Not a reason to keep the process alive (a hub that is stopping has nothing left to release).
@@ -4342,6 +4348,7 @@ export class Orchestrator {
     let liveSecret: string = secret;
     let keptAlive = false;
     this.d.usage.recordRun(info.provider, this.usageModel(info));
+    this.quotaAtStart(run, info.provider);
     try {
       let auth;
       let mcpServers;
@@ -4523,6 +4530,51 @@ export class Orchestrator {
       wf?.signal.removeEventListener('abort', onWfAbort);
       this.agentAborts.delete(info.id);
     }
+  }
+
+  /**
+   * The account's quota as its first agent of this workflow starts, for what the workflow used of it: the last reading if it
+   * is fresh, else a new one, which the agent does not wait for. Nothing for an account without a quota, or paid by a key,
+   * or an extra Copilot account (usage.ts: those cannot be read).
+   */
+  private quotaAtStart(run: WorkflowRun, provider: string) {
+    const spec = this.d.registry.get(provider);
+    if (run.quota?.[provider] || !spec?.quota || (spec.quota.reader === 'copilot' && spec.accountOf) || this.d.registry.authMode?.(provider) === 'api') return;
+    const use: QuotaUse = ((run.quota ??= {})[provider] = {});
+    const last = readingOf(this.d.usage.cachedSummary([spec])[0]);
+    if (last && now() - last.at <= START_READING_MS && !last.windows.some((w) => w.resetsAt && w.resetsAt <= now())) {
+      use.before = last;
+      return;
+    }
+    const read = async () => {
+      if (run.endedAt) return;
+      const r = await this.readQuota(spec);
+      // (Over before it could be read, or read from an old log of Codex: that is not how it started.)
+      use.before = r && (run.endedAt || now() - r.at > START_READING_MS) ? null : r;
+      this.touch(run, run.endedAt && run.updatedAt);
+    };
+    // A sign-in that has lapsed is renewed as the CLI starts (Claude Code): read then, a minute later.
+    void read().then(() => use.before || setTimeout(() => void read(), 60000).unref?.());
+  }
+
+  /** The same once the workflow is over: read anew, in the background. Not while Aivenue closes: it would only start CLIs. */
+  private quotaAtEnd(run: WorkflowRun) {
+    if (this.closing) return;
+    for (const [provider, use] of Object.entries(run.quota ?? {})) {
+      const spec = this.d.registry.get(provider);
+      if (!spec) continue;
+      void this.readQuota(spec).then((r) => {
+        // (A log of Codex that has nothing newer does not say that nothing was used.)
+        use.after = r && use.before && r.at <= use.before.at ? null : r;
+        this.touch(run, run.updatedAt);
+      });
+    }
+  }
+
+  /** null: it could not be read. undefined: there is nothing to read yet (Antigravity's quota is not connected in the settings). */
+  private async readQuota(spec: ProviderSpec): Promise<QuotaReading | null | undefined> {
+    const [u] = await this.d.usage.summary([spec], { refresh: true }).catch(() => []);
+    return spec.quota?.reader === 'antigravity' && u && !u.official && !u.officialError ? undefined : readingOf(u);
   }
 
   /** The model an agent's usage is counted under: what was asked for, else the provider default (the same key every turn). */

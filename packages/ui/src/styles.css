@@ -7439,6 +7439,13 @@ label > input[type="radio"] {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+/* What it used of the accounts' quotas, last in the result (and first in the cost window). */
+.quota-used {
+  margin-top: var(--sp-3);
+}
+.cost-window .quota-used {
+  margin-top: 0;
+}
 .final-files {
   display: inline-flex;
   flex-wrap: wrap;

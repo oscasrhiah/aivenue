@@ -1,9 +1,9 @@
 import { L } from './i18n';
-import type { AgentRunInfo, HumanDecision, ProviderUsage, WorkflowRun } from './types';
+import type { AgentRunInfo, HumanDecision, ProviderUsage, QuotaReading, WorkflowRun } from './types';
 
 /**
- * Going on by itself after a quota reset: which reset counts, and the options of the questions that offer it. The
- * waiting itself is the orchestrator's (untilReset, checkResets).
+ * Going on by itself after a quota reset: which reset counts, and the options of the questions that offer it. Also an
+ * account's reading as a workflow keeps it. The waiting itself is the orchestrator's (untilReset, checkResets).
  */
 
 type QuotaWindow = NonNullable<ProviderUsage['official']>['windows'][number];
@@ -48,3 +48,7 @@ export function withWait(options: Options, at: number): Options {
 
 /** The options once that was chosen: trying now, then the question's others as they were. */
 export const whileWaiting = (options: Options): Options => [{ id: 'retry', label: L('現在就試一次', 'Try now') }, ...options.filter((o) => o.id !== 'retry')];
+
+/** An account's official reading as a workflow keeps it. null: there is none. */
+export const readingOf = (u: ProviderUsage | undefined): QuotaReading | null =>
+  u?.official?.windows.length ? { at: u.official.updatedAt, windows: u.official.windows.map(({ minutes, label, usedPercent, resetsAt }) => ({ minutes, label, usedPercent, resetsAt })) } : null;
