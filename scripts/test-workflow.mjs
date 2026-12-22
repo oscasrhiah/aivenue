@@ -5291,7 +5291,7 @@ test('長工作流的總覽：本輪狀態、子代理批次與背景程序分�
     processes: [{ pid: 1, alive: true }, { pid: 2, alive: false }],
     stages: {},
   };
-  assert.deepEqual(W.runOverview(tr, run, (a) => a.title), ['This round of the workflow is complete', 'sub-agent batches 1/3 done, 1 running, 1 blocked', '1 background process(es) still running']);
+  assert.deepEqual(W.runOverview(tr, run, (a) => a.title), ['This round of the workflow is complete', 'sub-agent batches 1/3 done, 1 in progress, 1 blocked', '1 background process(es) still running']);
   // Waiting for you: in the header's word for what it waits for (a decision, an agent's question, an approval).
   assert.equal(W.runOverview(tr, { ...run, status: 'running', pending: { id: 'd' } }, (a) => a.title)[0], 'Waiting for your decision');
   assert.equal(W.runOverview(tr, { ...run, status: 'waiting_human', pending: { id: 'q', question: true } }, (a) => a.title)[0], 'Waiting for your answer');

@@ -1076,7 +1076,7 @@ function BatchOverview({ run, parent, items, providers }: { run: WorkflowRun; pa
   const [showDone, setShowDone] = useState(false);
   if (!list.length) return null;
   const parentLive = ['running', 'paused', 'queued'].includes(parent.status);
-  const label: Record<BatchState, string> = { blocked: t('受阻', 'Blocked'), running: t('執行中', 'Running'), stopped: t('已停止', 'Stopped'), done: t('完成', 'Done') };
+  const label: Record<BatchState, string> = { blocked: t('受阻', 'Blocked'), running: t('進行中', 'In progress'), stopped: t('已停止', 'Stopped'), done: t('完成', 'Done') };
   const toggle = (k: string) => setOpen((s) => new Set(s.has(k) ? [...s].filter((x) => x !== k) : [...s, k]));
   return (
     <div className="subs batches">

@@ -533,7 +533,7 @@ export function runOverview(t: Tr, run: WorkflowRun, titleOf: (a: AgentRunInfo) 
     parts.push(
       [
         t(`子 agent 批次 ${c.done}/${all.length} 完成`, `sub-agent batches ${c.done}/${all.length} done`),
-        c.running ? t(`${c.running} 執行中`, `${c.running} running`) : '',
+        c.running ? t(`${c.running} 進行中`, `${c.running} in progress`) : '',
         c.blocked ? t(`${c.blocked} 受阻`, `${c.blocked} blocked`) : '',
       ]
         .filter(Boolean)

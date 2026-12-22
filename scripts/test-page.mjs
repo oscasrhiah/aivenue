@@ -373,6 +373,7 @@ test('在等額度重置、排隊、等你回答或暫停的子 agent：分工�
     const p = await open({ runs: [r] }, { hash: '#/run/a', width: 1440 });
     await p.until(`!!document.querySelector('.batch-row') && !!${panel}`);
     assert.equal(await p.at(turns('.batch-row')), works, `${why}: the row turns`);
+    assert.equal(await p.at(text('.batch-head')), '子 agent 批次 · 進行中 1', why);
     assert.equal(await p.at(text('.batch-why')), row, why);
     assert.deepEqual(await p.at(`((e) => [e.querySelector('svg').getAttribute('aria-label'), !!e.querySelector('.spin')])(${panel})`), [state, works], `${why}: in the work panel`);
     assert.deepEqual(await p.at(`[${text('.am-open')}, !!document.querySelector('.am-open .am-dot'), document.querySelector('.am-open').title.split('\\n')[1]]`), [works ? '分工圖· 1' : '分工圖', works, `這則訊息派出的 agent：${works ? 1 : 0} 個執行中，共 1 個`], `${why}: the map's button`);
