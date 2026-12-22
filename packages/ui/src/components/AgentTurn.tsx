@@ -5,6 +5,7 @@ import type { AgentRunInfo, FailureKind, Handoff, IssueResponse, ObservedCheck, 
 import { fileUrl, hub, useAgentEvents } from '../api';
 import { useT } from '../i18n';
 import { agentRole, cx, duration, firstLine, fullTime, saidOwner, modelLabel, providerName, similar, subTitle, turnEnd, waitWord } from '../util';
+import { sayFailed } from './Ask';
 import { Clamp } from './Clamp';
 import { SwitchProvider } from './RunTools';
 import { LiveFeed, Transcript, visible } from './Transcript';
@@ -737,7 +738,7 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
   const noteCount = (run.notes ?? []).filter((n) => n.agentId === agent.id).length;
   const internalCount = new Set(events.filter(isInternal).map((e) => e.seq)).size;
   const live = run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human';
-  const act = (method: 'agents.stop' | 'agents.close' | 'agents.rerun') => hub.call(method, { workflowId: run.id, agentId: agent.id }).catch((e) => alert((e as Error).message));
+  const act = (method: 'agents.stop' | 'agents.close' | 'agents.rerun') => hub.call(method, { workflowId: run.id, agentId: agent.id }).catch(sayFailed(t));
   const parentLive = !agent.parentId || ['running', 'paused', 'queued'].includes(run.agents[agent.parentId]?.status ?? '');
   const snap = agent.snapshot;
   const snapText = snap
@@ -1114,7 +1115,7 @@ function BatchRow({ run, b, providers, open, onToggle, parentLive }: { run: Work
         : b.state === 'done'
           ? turnSummary(t, run, a).join(' · ')
           : t('已停止', 'stopped');
-  const rerun = () => hub.call('agents.rerun', { workflowId: run.id, agentId: a.id }).catch((e) => alert((e as Error).message));
+  const rerun = () => hub.call('agents.rerun', { workflowId: run.id, agentId: a.id }).catch(sayFailed(t));
   const within = (id: string | undefined): boolean => !!id && (b.attempts.some((x) => x.id === id) || within(run.agents[id]?.parentId));
   return (
     <div className={cx('batch', b.state)} data-batch={b.attempts.map((x) => x.id).join(' ')}>

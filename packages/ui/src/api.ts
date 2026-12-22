@@ -24,8 +24,9 @@ function socketUrl(): string {
   return `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?token=${token ?? ''}`;
 }
 
-/** How long a call waits for the hub (across reconnects) before it fails. */
+/** How long a call waits for the hub (across reconnects) before it fails; not those that wait for the user, in the system's file window. */
 const CALL_TIMEOUT_MS = 120_000;
+const WAITS_FOR_USER = new Set(['host.pickFolder', 'attachments.pick', 'skills.import', 'providers.setProgram']);
 
 class HubClient {
   private ws?: WebSocket;
@@ -37,7 +38,7 @@ class HubClient {
    * with an effect outside Aivenue's records (replay.ts) that was already sent: its result is unknown, so it fails
    * instead and the user checks. `sent`: it went out on a connection.
    */
-  private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; msg: string; method: string; sent: boolean; timer: ReturnType<typeof setTimeout> }>();
+  private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; msg: string; method: string; sent: boolean; timer?: ReturnType<typeof setTimeout> }>();
   private listeners = new Map<string, Set<Listener>>();
   private statusListeners = new Set<() => void>();
   private retry = 0;
@@ -126,10 +127,11 @@ class HubClient {
     const id = ++this.seq;
     const msg = JSON.stringify({ id, method, params, op: `${this.clientId}-${id}` });
     return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const giveUp = () => {
         this.pending.delete(id);
         reject(new Error('與 Aivenue 的連線中斷，這個操作沒有得到回應'));
-      }, CALL_TIMEOUT_MS);
+      };
+      const timer = WAITS_FOR_USER.has(method) ? undefined : setTimeout(giveUp, CALL_TIMEOUT_MS);
       const entry = { resolve, reject, msg, method, sent: false, timer };
       this.pending.set(id, entry);
       // Not connected now: sent when the connection opens.

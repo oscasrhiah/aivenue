@@ -545,6 +545,18 @@ test('供應商頁：Claude Code 有「只用 Aivenue 分享的 MCP 與 Skill」
   await p.until(`!${input}.checked`);
 });
 
+test('英文介面：側欄的收合沒有存成時，那句說明也是英文；停止 agent 失敗時說出原因（VS Code 不顯示瀏覽器自己的對話框）', async () => {
+  const agent = { id: 'a1', role: 'executor', provider: 'codex', status: 'running', depth: 0, stage: 'implement', round: 1, task: '', startedAt: NOW - 60000, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] } };
+  const run = chat('r1', 'My chat', { run: { status: 'running', endedAt: undefined, agents: { a1: agent }, stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'running', rounds: [{ n: 1, authorAgentId: 'a1' }] } } } });
+  const p = await open({ runs: [run], settings: { locale: 'en', theme: 'light', accent: '#3156c6' } }, { hash: '#/run/r1' });
+  await p.at("window.refuse = 'disk full'");
+  await p.click('.side-top .icon-btn, .side-hide');
+  assert.equal(await p.until("document.querySelector('.side-note')?.textContent"), 'The sidebar change was not saved and was undone: disk full');
+  await p.at("window.refused['agents.stop'] = 'not now'");
+  await p.click('[aria-label="Stop this agent"]');
+  assert.match(await p.until("document.querySelector('[role=alertdialog]')?.innerText"), /^not now\s+OK$/);
+});
+
 test('能力頁：另一邊存了別的角色的指示時，正在寫的那段留著；共用伺服器的金鑰只在另一邊時說出來，編輯視窗也不寫「已加密保存」，沒有輸入就存檔也不會把那一列拿掉', async () => {
   const server = { id: 'docs', enabled: true, transport: 'http', url: 'https://example.com/mcp', headers: { Authorization: { secret: true }, 'X-Team': 'web' } };
   const caps = (instructions, missingKeys = {}) => ({ config: { mcpServers: [server], instructions, skills: {} }, skills: [], projectSkills: [], missingKeys });

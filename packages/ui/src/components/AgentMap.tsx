@@ -6,6 +6,7 @@ import { Dialog } from './Kit';
 import type { AgentRunInfo, ProviderInfo, WorkflowRun } from '../../../core/src/types';
 import { hub, useAgentEvents } from '../api';
 import { failureLabel } from './AgentTurn';
+import { sayFailed } from './Ask';
 import { useT } from '../i18n';
 import { agentRole, agentStatus, cx, elapsed, firstLine, fmtTokens, modelLabel, providerColor, providerName, roleLabel, roleTone, subTitle } from '../util';
 import { Clamp } from './Clamp';
@@ -460,7 +461,7 @@ function Detail({ t, run, agent, providers, onOpen }: { t: T; run: WorkflowRun; 
 /** Stop, re-run and close one agent; plus why it failed or what it waits for. */
 function AgentActions({ t, run, agent }: { t: T; run: WorkflowRun; agent: AgentRunInfo }) {
   const live = run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human';
-  const act = (method: string) => hub.call(method, { workflowId: agent.workflowId ?? run.id, agentId: agent.id }).catch((e) => alert((e as Error).message));
+  const act = (method: string) => hub.call(method, { workflowId: agent.workflowId ?? run.id, agentId: agent.id }).catch(sayFailed(t));
   const parentLive = !agent.parentId || isLive(run.agents[agent.parentId] ?? agent);
   const canRerun = live && ((agent.role === 'subagent' && parentLive) || (agent.role !== 'subagent' && agent.role !== 'advisor' && agent.status === 'running'));
   return (

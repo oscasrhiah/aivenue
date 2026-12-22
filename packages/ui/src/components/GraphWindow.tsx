@@ -5,6 +5,7 @@ import { hub, useCodegraph, useExtensions, useGraphify } from '../api';
 import { useT } from '../i18n';
 import { Ico } from '../icons';
 import { cx, fullTime, msgTime } from '../util';
+import { sayFailed } from './Ask';
 import { Dialog, Seg, ShowAll, StateWord } from './Kit';
 import { mainPart } from '../graphView';
 
@@ -287,7 +288,7 @@ function GraphView({ cwd, kind, status }: { cwd: string; kind: Kind; status: Vie
     setAsking(true);
     hub
       .call(METHODS[kind].rebuild, { cwd })
-      .catch((e) => alert((e as Error).message))
+      .catch(sayFailed(t))
       .finally(() => setAsking(false));
   };
   const building = status?.state === 'building';

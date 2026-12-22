@@ -49,7 +49,7 @@ export function recoveryFor(kind: FailureKind, attempt: number, L: (zh: string, 
       return attempt <= 2 ? { retry: true, delayMs, failover: false, action: L(`模型服務暫時故障：${delayMs / 1000} 秒後重試（第 ${attempt}/2 次）`, `Model service error: retrying in ${delayMs / 1000}s (attempt ${attempt}/2)`) } : { retry: false, delayMs: 0, failover: true, action: L('模型服務持續故障：改用其他供應商', 'Model service still failing: switching provider') };
     }
     case 'auth':
-      return { retry: false, delayMs: 0, failover: true, action: L('登入失效：請到「供應商」重新登入', 'Signed out: sign in again under Providers') };
+      return { retry: false, delayMs: 0, failover: true, action: L('登入失效：請到「供應商與帳號」重新登入', 'Signed out: sign in again under Providers') };
     case 'logic':
     case 'unknown':
       return { retry: false, delayMs: 0, failover: false, action: L('不是服務問題：由你決定重試或換人', 'Not a service problem: you decide to retry or switch') };

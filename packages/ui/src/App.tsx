@@ -8,7 +8,7 @@ import { useOverlayKeys } from './components/Kit';
 import { RenameInput } from './components/Rename';
 import { deleteConversation, MoreMenu } from './components/RunTools';
 import { UpdateLink } from './components/UpdateLink';
-import { saveSettings, SettingsProvider, useDarkTheme, useT } from './i18n';
+import { saveSettings, useDarkTheme, useT } from './i18n';
 import { Chat } from './pages/Chat';
 import { Settings } from './pages/Settings';
 import { setShown, useJustEnded } from './seen';
@@ -439,7 +439,7 @@ export function App() {
     wasOpen.current = open;
   }, [drawer, menu]);
   return (
-    <SettingsProvider>
+    <>
       <PageTitle threads={threads} />
       <div className={cx('app', route.page === 'settings' && 'in-settings', sideHidden && 'side-hidden')}>
         {/* Settings has its own column (with a way back), so the chat list steps aside. */}
@@ -476,6 +476,6 @@ export function App() {
         </main>
       </div>
       <AskHost />
-    </SettingsProvider>
+    </>
   );
 }

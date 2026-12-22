@@ -604,7 +604,7 @@ export class ProviderRegistry {
       // bill that key instead of the plan, and the usage caps, read from the plan, would then never trip.
       const unset = spec?.apiKey ? [spec.apiKey.env, spec.apiKey.baseUrlEnv].filter((k): k is string => !!k && !!envValue(k)) : [];
       const notice = unset.length
-        ? [L(`${spec!.name} 設定為訂閱方式：已忽略環境變數 ${unset.join('、')}，用訂閱帳號登入與計費。要用 API 金鑰計費，請在「供應商」改成 API 方式。`, `${spec!.name} is set to its subscription: ${unset.join(', ')} in the environment is ignored, so the plan's sign-in and billing are used. To bill an API key, switch it to API on the Providers page.`)]
+        ? [L(`${spec!.name} 設定為訂閱方式：已忽略環境變數 ${unset.join('、')}，用訂閱帳號登入與計費。要用 API 金鑰計費，請在「供應商與帳號」改成 API 方式。`, `${spec!.name} is set to its subscription: ${unset.join(', ')} in the environment is ignored, so the plan's sign-in and billing are used. To bill an API key, switch it to API on the Providers page.`)]
         : [];
       return { env: {}, args, notices: [...(shared.notices ?? []), ...notice], unset };
     }

@@ -27,7 +27,7 @@ export async function readClaudeQuota(configDir?: string): Promise<Official | un
     headers: { authorization: `Bearer ${oauth.accessToken}`, 'anthropic-beta': 'oauth-2025-04-20', 'content-type': 'application/json', 'user-agent': 'Aivenue' },
     signal: AbortSignal.timeout(20000),
   });
-  if (res.status === 401 || res.status === 403) throw new Error(L('Claude 拒絕查詢額度（登入可能已失效），請在「供應商」重新登入 Claude Code', 'Claude refused the quota request (the sign-in may have expired); sign in to Claude Code again under Providers'));
+  if (res.status === 401 || res.status === 403) throw new Error(L('Claude 拒絕查詢額度（登入可能已失效），請在「供應商與帳號」重新登入 Claude Code', 'Claude refused the quota request (the sign-in may have expired); sign in to Claude Code again under Providers'));
   if (!res.ok) throw new Error(`Claude API HTTP ${res.status}`);
   const data = (await res.json()) as Record<string, Limit>;
   const known: [string, number, string?, string?][] = [

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { useT } from '../i18n';
+import { useT, type T } from '../i18n';
 import { cx } from '../util';
 import { useDialogKeys } from './Kit';
 
@@ -23,6 +23,9 @@ export function ask(message: string, opts: { detail?: string; ok?: string; cance
     show({ message, ...opts, resolve });
   });
 }
+
+/** For a call's `catch`: says why it failed. (Not alert(): VS Code webviews show none.) */
+export const sayFailed = (t: T) => (e: Error) => void ask(e.message, { ok: t('知道了', 'OK'), cancel: false });
 
 /** Where the questions show; mounted once at the root. Closed, the focus goes back to what asked (when still there). */
 export function AskHost() {

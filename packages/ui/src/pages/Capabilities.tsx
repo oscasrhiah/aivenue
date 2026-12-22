@@ -500,7 +500,7 @@ function McpServers() {
           <Hint
             className="cap-desc"
             text={t(
-              '設定一次，執行時自動提供給所選供應商的每一個 agent，不必在 Claude、Codex、Antigravity 各設定一次。各 CLI 自己原本設定的 MCP 仍然有效；Claude Code 的可以在「供應商」頁關掉。',
+              '設定一次，執行時自動提供給所選供應商的每一個 agent，不必在 Claude、Codex、Antigravity 各設定一次。各 CLI 自己原本設定的 MCP 仍然有效；Claude Code 的可以在「供應商與帳號」頁關掉。',
               "Configure once; every agent of the selected providers gets these servers at run time, so you no longer configure Claude, Codex and Antigravity separately. Each CLI's own MCP settings still apply; those of Claude Code can be turned off on the Providers page.",
             )}
           />
@@ -1056,7 +1056,7 @@ function ExtensionCard({ s }: { s: ExtensionStatus }) {
             text={
               (s.omniroute && !s.omniroute.connections
                 ? t('下一步：按「連接免費供應商」接上至少一家，OmniRoute 內建的免登入模型太短，跑不動 agent。', 'Next: press "Connect free providers" and connect at least one; OmniRoute’s built-in no-sign-in models are too short to run an agent.')
-                : t('在「供應商」頁和角色設定可以選 OmniRoute 的模型，自動指派只會把它用在子 agent 與壓縮。', 'Pick OmniRoute models on the Providers page and in role settings; automatic assignment only uses it for sub-agents and compaction.')) +
+                : t('在「供應商與帳號」頁和角色設定可以選 OmniRoute 的模型，自動指派只會把它用在子 agent 與壓縮。', 'Pick OmniRoute models on the Providers page and in role settings; automatic assignment only uses it for sub-agents and compaction.')) +
               ' ' +
               t('它只在這台電腦上執行，位址是 127.0.0.1，管理密碼是自動產生的亂數。', 'It runs on this computer only, at 127.0.0.1, with a generated dashboard password.')
             }
