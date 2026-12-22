@@ -3,7 +3,8 @@ import { Activity, ArrowDown, ArrowUp, ChevronDown, ChevronRight, ChevronUp, Cir
 import { Ico } from '../icons';
 import type { AdvisorConfig, AgentRunInfo, AssignmentResult, Attachment, HumanDecision, ModelInfo, PermissionLevel, PreflightItem, ProviderInfo, WorkflowConfig, WorkflowRun, WorkflowStatus } from '../../../core/src/types';
 import { fileUrl, hub, useAgentEvents, useDeleted, useHostInfo, useProviders, useThreads, useUsage, useWorkflow, useWorkflows } from '../api';
-import { SwitchChoices } from '../components/AccountSwitch';
+import { QuotaLine, SwitchChoices } from '../components/AccountSwitch';
+import { quotaLeft, quotaText, quotaUsers } from '../quota';
 import { profileForInputs, readability, type Reason } from '../../../core/src/readability';
 import { decideProblemText, decideProblems } from '../../../core/src/reviewDecide';
 import { navigate, useWide } from '../App';
@@ -26,7 +27,7 @@ import { followUpGoal } from '../followUp';
 import { chatLines, deliverableRows, resultText, verificationStates, workItems, type ChatLine, type VerificationState } from '../timeline';
 import { CheckRows } from '../components/Checks';
 import { FinalWho, ReviewResult, reviewShown } from '../components/ReviewResult';
-import { cx, duration, folderName, fullTime, modelLabel, providerName, recentFolders, roleLabel, saidOwner, waitKind, waitWord, wfStatus, type WaitKind } from '../util';
+import { cx, duration, folderName, fullTime, modelLabel, msgTime, providerName, recentFolders, roleLabel, saidOwner, waitKind, waitWord, wfStatus, type WaitKind } from '../util';
 import { Markdown } from '../components/Markdown';
 import { CopyButton } from '../components/CopyButton';
 import { headClickToggles, isFolded, previewLine, setFolded } from '../finalFold';
@@ -141,10 +142,11 @@ const confirmStop = (t: T) =>
 
 /**
  * The providers on a new chat, in one line: how many can work and how many are signed out, with a link to manage them;
- * the line opens to each provider and its state (also in its tooltip).
+ * the line opens to each provider and its state, and what is left of its quota (also in its tooltip).
  */
 function ProviderLine({ providers }: { providers: ProviderInfo[] }) {
   const t = useT();
+  const usage = useUsage();
   const [open, setOpen] = useState(false);
   if (!providers.length) return null;
   const state = (p: ProviderInfo) =>
@@ -154,9 +156,16 @@ function ProviderLine({ providers }: { providers: ProviderInfo[] }) {
   const ready = providers.filter((p) => state(p) === 'ready').length;
   const out = providers.filter((p) => state(p) === 'out').length;
   const checking = providers.filter((p) => state(p) === 'checking').length;
+  // The tightest quota behind the state; all of them, when they were read or why they could not be, in the tooltip.
+  const quota = (p: ProviderInfo) => {
+    const u = usage.find((x) => x.providerId === p.spec.id);
+    const left = state(p) === 'ready' ? quotaLeft(t, p, u) : '';
+    return left ? { left, all: [quotaText(t, u), u?.official ? t(`${msgTime(u.official.updatedAt)} 查詢`, `read ${msgTime(u.official.updatedAt)}`) : u?.officialError].filter(Boolean).join(t('，', ', ')) } : undefined;
+  };
+  const said = (p: ProviderInfo) => [word[state(p)], quota(p)?.left].filter(Boolean).join(t('，', ', '));
   return (
     <div className="home-providers">
-      <button type="button" className="home-prov-btn" aria-expanded={open} aria-controls="home-prov-list" title={providers.map((p) => `${p.spec.name}：${word[state(p)]}`).join('\n')} onClick={() => setOpen(!open)}>
+      <button type="button" className="home-prov-btn" aria-expanded={open} aria-controls="home-prov-list" title={providers.map((p) => `${p.spec.name}：${said(p)}`).join('\n')} onClick={() => setOpen(!open)}>
         <Ico i={open ? ChevronDown : ChevronRight} size={14} />
         {[t(`可用 ${ready} 家`, `${ready} available`), out ? t(`${out} 家未登入`, `${out} signed out`) : '', checking ? t('檢查登入狀態中…', 'Checking sign-ins…') : ''].filter(Boolean).join(t('，', ', '))}
       </button>
@@ -167,8 +176,8 @@ function ProviderLine({ providers }: { providers: ProviderInfo[] }) {
       {open && (
         <ul id="home-prov-list" className="home-prov-list">
           {providers.map((p) => (
-            <li key={p.spec.id} className={state(p)}>
-              <Ico i={icon[state(p)]} size={14} className={state(p) === 'checking' ? 'spin' : undefined} /> {p.spec.name} <span className="muted">{word[state(p)]}</span>
+            <li key={p.spec.id} className={state(p)} title={quota(p)?.all}>
+              <Ico i={icon[state(p)]} size={14} className={state(p) === 'checking' ? 'spin' : undefined} /> {p.spec.name} <span className="muted">{said(p)}</span>
             </li>
           ))}
         </ul>
@@ -1275,7 +1284,6 @@ export function Chat({ id }: { id?: string }) {
     follow.current = atEnd(el);
     setAway(!follow.current);
   };
-  const preview = useAssignPreview(run ? null : draft, providers);
 
   // Content that grows on its own (a card's records arriving, a live step) keeps a following view at the bottom.
   const lastInput = useRef(0);
@@ -1313,6 +1321,8 @@ export function Chat({ id }: { id?: string }) {
     () => (run && runShown && origCwd && runShown.cwd === run.config.cwd ? { ...runShown, cwd: origCwd } : runShown),
     [run, runShown, origCwd],
   );
+  // Who automatic assignment would pick for the next message: a new one, or the follow-up of one that is over.
+  const preview = useAssignPreview(active ? null : shown, providers);
   const changeSettings = (d: RoleDraft) => {
     if (!run) return updateDraft(d);
     setRunDraft(d);
@@ -1437,15 +1447,18 @@ export function Chat({ id }: { id?: string }) {
     ) : (
       <div className="center-fill muted">{t('載入中…', 'Loading…')}</div>
     );
-  // Providers that will see the attachments: auto picks (before the run) or the configured roles.
+  // Providers that will see the attachments: whom auto picks for the next message, or the configured roles.
+  const auto = !active && isAuto(shown);
   const roleProviders = ((): RoleTarget[] => {
-    const a = !run && isAuto(shown) ? preview.result : undefined;
+    const a = auto ? preview.result : undefined;
     // Auto picks run each provider's default model; configured roles may name their own.
     const of = (picked: string | undefined, role: { provider?: string; model?: string } | null | undefined): RoleTarget | undefined =>
       picked ? { provider: picked } : role?.provider ? { provider: role.provider, model: role.model } : undefined;
     const list: (RoleTarget | undefined)[] = [];
-    if (shown.plan.enabled) list.push(of(a?.plan.author, shown.plan.author), shown.plan.reviewer ? of(a?.plan.reviewer, shown.plan.reviewer) : undefined);
-    if (shown.implement.enabled) list.push(of(a?.implement.author, shown.implement.author), shown.implement.reviewer ? of(a?.implement.reviewer, shown.implement.reviewer) : undefined);
+    // An independent review runs its reviewer alone, whatever the other stages say.
+    if (shown.review) list.push(of(a?.implement.reviewer, shown.implement.reviewer ?? shown.implement.author));
+    if (!shown.review && shown.plan.enabled) list.push(of(a?.plan.author, shown.plan.author), shown.plan.reviewer ? of(a?.plan.reviewer, shown.plan.reviewer) : undefined);
+    if (!shown.review && shown.implement.enabled) list.push(of(a?.implement.author, shown.implement.author), shown.implement.reviewer ? of(a?.implement.reviewer, shown.implement.reviewer) : undefined);
     return list.filter((x): x is RoleTarget => !!x);
   })();
   // No provider signed in at all (a new chat): one empty state says so and leads to signing in; the notes that would say
@@ -1557,6 +1570,9 @@ export function Chat({ id }: { id?: string }) {
               : t('描述要完成的任務…', 'Describe the task…')
         }
       />
+      {/* Where the next message starts a workflow (one at work already has its accounts), and once it is known whom auto
+          assignment would pick. */}
+      {!active && !noProvider && !(auto && !preview.result) && <QuotaLine ids={quotaUsers(shown, roleProviders.map((r) => r.provider))} providers={providers} onOpen={() => setRolesOpen(true)} />}
     </>
   );
 

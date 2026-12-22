@@ -18,7 +18,7 @@ export const useState = (init) => {
 export const useEffect = (f) => { globalThis.hookEffects.push(f); };
 export const useMemo = (f) => f();
 export const useRef = (v) => ({ current: v });
-export const useSyncExternalStore = () => undefined;
+export const useSyncExternalStore = (subscribe, now) => { globalThis.hookEffects.push(() => subscribe(() => {})); return now(); };
 `;
 
 const bundled = await build({
@@ -111,6 +111,36 @@ test('另一個視窗刪除對話：已開著這段對話的頁面清掉它並�
   assert.equal(globalThis.hookStates[0], null, 'the open page no longer holds the deleted workflow');
   assert.equal(globalThis.hookStates[1], true, 'the page knows it was deleted');
   assert.deepEqual(globalThis.hookStates[2], []);
+});
+
+test('用量與額度整個頁面只要一次：開哪一段對話都不會再向背景服務要（也就不會再問供應商），之後照推送更新；自動指派的預覽只在額度變了才重算', async () => {
+  const { api, sockets, push } = standInHub({});
+  await tick();
+  const page = () => {
+    globalThis.hookIndex = 0;
+    const seen = { usage: api.useUsage(), quotas: api.useQuotas() };
+    for (const f of globalThis.hookEffects.splice(0)) f();
+    return seen;
+  };
+  assert.deepEqual(page().usage, []);
+  await tick();
+  page();
+  page();
+  await tick();
+  assert.equal(sockets[0].sent.filter((m) => m.method === 'usage.get').length, 1);
+  const read = (input, used) => [{ providerId: 'codex', today: { input }, official: { windows: [{ minutes: 300, usedPercent: used }] } }];
+  push('usage', read(1, 97.2));
+  const before = page();
+  assert.equal(before.usage[0].official.windows[0].usedPercent, 97.2);
+  push('usage', read(2, 97.3));
+  assert.equal(page().usage[0].today.input, 2);
+  assert.equal(page().quotas, before.quotas, 'more tokens counted: the same quota');
+  push('usage', read(3, 98));
+  assert.notEqual(page().quotas, before.quotas);
+  // The hub came back (another start): asked for again, once.
+  sockets[0].onopen();
+  await tick();
+  assert.equal(sockets[0].sent.filter((m) => m.method === 'usage.get').length, 2);
 });
 
 test('側欄收合存在設定裡（不是頁面自己的 localStorage）：App 與 VS Code 各自一份，改一邊不動另一邊；重新開啟後讀回', async () => {

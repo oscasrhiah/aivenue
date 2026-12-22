@@ -5,7 +5,7 @@ import type { AdvisorConfig, AssignmentResult, AutoAssignPrefs, ContextConfig, C
 import { PreflightList, useMenuKeys } from './RunTools';
 import { ModelPicker } from './ModelPicker';
 import { PERMISSION_ICON, PermissionButton, permissionLabel, permissionRisk, SafetySection, useOpensDown } from './Safety';
-import { hub, useModels } from '../api';
+import { hub, useModels, useQuotas } from '../api';
 import { advisorPairing } from '../../../core/src/advisorPairing';
 import { DECIDE_ITEM_MAX, DECIDE_MAX, decideItems, decideProblemText, decideProblems } from '../../../core/src/reviewDecide';
 import { fmtContext } from '../../../core/src/modelContext';
@@ -43,10 +43,11 @@ export const DEFAULT_AUTO: AutoAssignPrefs = { priority: 'balanced', crossReview
 
 export const isAuto = (d: RoleDraft) => d.assignment?.mode === 'auto';
 
-/** Live preview of what auto mode would pick right now. */
+/** Live preview of what auto mode would pick right now (it steps back from an account with little quota left). */
 export function useAssignPreview(draft: RoleDraft | null, providers: ProviderInfo[]): { result?: AssignmentResult; error?: string } {
   const [state, setState] = useState<{ result?: AssignmentResult; error?: string }>({});
-  const key = JSON.stringify([draft?.assignment, providers.map((p) => [p.spec.id, p.auth.state, p.installed])]);
+  const quotas = useQuotas();
+  const key = JSON.stringify([draft?.assignment, providers.map((p) => [p.spec.id, p.auth.state, p.installed]), quotas]);
   useEffect(() => {
     if (!draft || !isAuto(draft)) return setState({});
     let alive = true;

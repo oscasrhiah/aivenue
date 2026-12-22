@@ -273,7 +273,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
       if (p.patch.locale) void registry.checkAll();
       return v;
     },
-    'usage.get': (p?: { refresh?: boolean }) => usage.summary(registry.specs(), { refresh: p?.refresh }),
+    'usage.get': (p?: { refresh?: boolean; last?: boolean }) => usage.summary(registry.specs(), { refresh: p?.refresh, last: p?.last }),
     // Antigravity's quota needs a Google sign-in of its own (the CLI's stays in the OS keyring).
     'quota.antigravity.status': () => usage.antigravity!.status(),
     'quota.antigravity.connect': () => usage.antigravity!.connect(opts.hooks.openExternal),

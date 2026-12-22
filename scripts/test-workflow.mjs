@@ -36,6 +36,8 @@ const bundled = await build({
       export { followUpGoal } from './packages/ui/src/followUp';
       export { reviewMarkdown } from './packages/ui/src/reviewText';
       export { msgTime, duration, waitKind, waitWord, askerOf, attention, attentionLabel, wfStatus, summaryWait, recentFolders, folderName, RECENT_FAILURE_MS } from './packages/ui/src/util';
+      export { lowQuotas, quotaLeft, quotaText, quotaUsers } from './packages/ui/src/quota';
+      export { UsageTracker } from './packages/core/src/usage';
       export { parseMarkdown, plain as mdPlain } from './packages/ui/src/markdown';
       export { resolveTarget as shotTarget, readPort, Cdp } from './packages/core/src/screenshot';
       export { doingNow } from './packages/ui/src/timeline';
@@ -401,6 +403,125 @@ test('訊息時間：今天只顯示時分；今年較早的加上月日；更�
   assert.match(W.msgTime(new Date(2026, 10, 16, 23, 59).getTime(), now), /^11\/16 23:59$/);
   assert.match(W.msgTime(new Date(2026, 0, 2, 8, 0).getTime(), now), /^1\/2 08:00$/);
   assert.match(W.msgTime(new Date(2025, 11, 31, 18, 45).getTime(), now), /^2025\/12\/31 18:45$/);
+});
+
+// ---------- 剩餘額度：送出前的一行與供應商清單（packages/ui/src/quota.ts） ----------
+
+const quotaNow = new Date(2026, 11, 22, 22, 16).getTime();
+const quotaAt = (h, m, day = 22) => new Date(2026, 11, day, h, m).getTime();
+const account = (id, { spec, ...over } = {}) => ({ spec: { id, name: id[0].toUpperCase() + id.slice(1), quota: { reader: 'x' }, ...spec }, authMode: 'subscription', ...over });
+/** An account's reading: [minutes, used %, resets at, label] per window, read at 22:15. */
+const reading = (id, ...windows) => ({ providerId: id, official: { updatedAt: quotaAt(22, 15), windows: windows.map(([minutes, usedPercent, resetsAt, label]) => ({ minutes, usedPercent, resetsAt, label })) } });
+const zhT = (z) => z;
+const enT = (_z, e) => e;
+
+test('剩餘額度：這則訊息會用到的帳號只要有一項剩不到一成就說出來，最少的在前，寫重置與查詢時間；剛好一成、已過重置時間、讀不到、用金鑰計費的都不說', () => {
+  const providers = ['claude', 'codex', 'gemini'].map((id) => account(id));
+  const say = (ids, usage, t = zhT) => W.lowQuotas(t, ids, providers, usage, quotaNow);
+  const codex = reading('codex', [300, 97, quotaAt(23, 20)], [10080, 88, quotaAt(8, 0, 25)]);
+  assert.deepEqual(say(['claude', 'codex', 'codex'], [reading('claude', [300, 20, quotaAt(23, 0)]), codex]), { lines: ['Codex 的 5 小時額度剩 3%，23:20 重置，22:15 查詢'], accounts: 1 });
+  assert.deepEqual(say(['codex'], [codex], enT).lines, ['Codex: 3% left of the 5-hour quota, resets 23:20, read 22:15']);
+  // Nobody of this message's accounts: another account's quota is not its business.
+  assert.deepEqual(say(['claude'], [codex]), { lines: [], accounts: 0 });
+  // The border: automatic assignment holds an account back from 90% used on; said here once less than 10% is left.
+  assert.equal(say(['codex'], [reading('codex', [300, 90, quotaAt(23, 0)])]).accounts, 0);
+  assert.deepEqual(say(['codex'], [reading('codex', [300, 90.4, quotaAt(23, 0)])]).lines, [], 'shown as 10%: not less');
+  assert.equal(say(['codex'], [reading('codex', [300, 91, quotaAt(23, 0)])]).accounts, 1);
+  assert.match(say(['codex'], [reading('codex', [300, 103, quotaAt(23, 0)])]).lines[0], /剩 0%/);
+  // The window has reset since it was read; a reset exactly now has too. Without a reset time it counts, and says none.
+  assert.deepEqual(say(['codex'], [reading('codex', [300, 97, quotaAt(22, 15)])]).lines, []);
+  assert.deepEqual(say(['codex'], [reading('codex', [300, 97, quotaNow])]).lines, []);
+  assert.deepEqual(say(['codex'], [reading('codex', [300, 97])]).lines, ['Codex 的 5 小時額度剩 3%，22:15 查詢']);
+  // No reading, or not read yet: nothing is said.
+  assert.deepEqual(say(['codex'], [{ providerId: 'codex', officialError: 'x' }]).lines, []);
+  assert.deepEqual(say(['codex', 'nobody'], []).lines, []);
+  // Paid by an API key: the subscription's quota is not what it uses.
+  assert.deepEqual(W.lowQuotas(zhT, ['codex'], [account('codex', { authMode: 'api' })], [codex], quotaNow).lines, []);
+});
+
+test('剩餘額度：好幾個帳號時最少的在前（一樣少時晚重置的在前），每一項都列出，算的是帳號數；中文與英文名稱之間留空格', () => {
+  const providers = [account('claude', { spec: { name: 'Claude Code' } }), account('codex'), account('codex~work', { spec: { name: 'Codex（工作）' } }), account('gemini')];
+  const r = W.lowQuotas(zhT, ['claude', 'codex', 'codex~work', 'gemini'], providers, [
+    reading('claude', [300, 95, quotaAt(23, 0)], [10080, 99, quotaAt(9, 0, 26), '每週額度（Opus）']),
+    reading('codex', [300, 97, quotaAt(23, 20)], [10080, 97, quotaAt(8, 0, 25)]),
+    reading('codex~work', [300, 94, quotaAt(1, 5, 23)]),
+    reading('gemini', [0, 93, quotaAt(23, 30), 'Gemini Pro'], [0, 10, quotaAt(23, 30), 'Gemini Flash']),
+  ], quotaNow);
+  assert.equal(r.accounts, 4);
+  assert.deepEqual(r.lines, [
+    'Claude Code 的每週額度（Opus）剩 1%，12/26 09:00 重置，22:15 查詢',
+    'Codex 的每週額度剩 3%，12/25 08:00 重置，22:15 查詢',
+    'Codex 的 5 小時額度剩 3%，23:20 重置，22:15 查詢',
+    'Claude Code 的 5 小時額度剩 5%，23:00 重置，22:15 查詢',
+    'Codex（工作）的 5 小時額度剩 6%，12/23 01:05 重置，22:15 查詢',
+    'Gemini 的 Gemini Pro 剩 7%，23:30 重置，22:15 查詢',
+  ]);
+});
+
+test('剩餘額度看哪些帳號：這次的角色、跨家顧問、獨立驗收者；關閉的、Claude 原生顧問、由計畫者驗收的不另外算；獨立審查沒有驗收者', () => {
+  const verify = { enabled: true, by: 'independent', verifier: { provider: 'gemini' } };
+  const advisor = { mode: 'cross', provider: 'qwen' };
+  const users = (c) => W.quotaUsers(c, ['claude', 'codex']);
+  assert.deepEqual(users({}), ['claude', 'codex']);
+  assert.deepEqual(users({ advisor, verify }), ['claude', 'codex', 'qwen', 'gemini']);
+  assert.deepEqual(users({ advisor: { mode: 'claude', provider: 'qwen' }, verify: { ...verify, enabled: false } }), ['claude', 'codex']);
+  assert.deepEqual(users({ advisor: { mode: 'off', provider: 'qwen' }, verify: { ...verify, by: 'planner' } }), ['claude', 'codex']);
+  // Left to automatic assignment: picked only when the message is sent.
+  assert.deepEqual(users({ verify: { enabled: true, by: 'independent' } }), ['claude', 'codex']);
+  assert.deepEqual(users({ review: {}, advisor, verify }), ['claude', 'codex', 'qwen']);
+});
+
+test('供應商清單的剩餘額度：寫最少的那一項；平常讀得到、這次讀不到才寫「額度無法取得」；沒有額度可查的工具、用金鑰的、還沒讀的都不寫', () => {
+  const left = (p, u, t = zhT) => W.quotaLeft(t, p, u, quotaNow);
+  const codex = account('codex');
+  assert.equal(left(codex, reading('codex', [300, 20, quotaAt(23, 0)], [10080, 12, quotaAt(8, 0, 25)])), '5 小時剩 80%');
+  assert.equal(left(codex, reading('codex', [300, 20, quotaAt(23, 0)], [10080, 88, quotaAt(8, 0, 25)])), '每週剩 12%', 'the tightest');
+  assert.equal(left(codex, reading('codex', [300, 20, quotaAt(23, 0)]), enT), '5-hour 80% left');
+  assert.equal(left(codex, { providerId: 'codex' }), '額度無法取得');
+  // An old reading whose windows have all reset: what is left now is not known.
+  assert.equal(left(codex, reading('codex', [300, 97, quotaAt(20, 0)])), '額度無法取得');
+  assert.equal(left(codex, undefined), '', 'not read yet');
+  assert.equal(left(account('codex', { authMode: 'api' }), reading('codex', [300, 97, quotaAt(23, 0)])), '');
+  const plain = account('opencode', { spec: { quota: undefined } });
+  assert.equal(left(plain, { providerId: 'opencode' }), '', 'nothing to read');
+  assert.equal(left(plain, { providerId: 'opencode', limitHit: { at: quotaNow - 3600000, message: 'limit' } }), '最近碰到額度上限');
+  assert.equal(left(plain, { providerId: 'opencode', limitHit: { at: quotaNow - 6 * 3600000, message: 'limit' } }), '');
+  // The menu of a used-up quota's decision lists every window that still holds.
+  assert.equal(W.quotaText(zhT, reading('codex', [300, 20, quotaAt(23, 0)], [10080, 50, quotaAt(8, 0, 25)]), quotaNow), '5 小時剩 80% · 每週剩 50%');
+  assert.equal(W.quotaText(zhT, reading('codex', [300, 100, quotaAt(22, 0)], [10080, 50, quotaAt(8, 0, 25)]), quotaNow), '每週剩 50%');
+});
+
+test('額度查詢：頁面在背景服務第一次查詢還沒完時開啟，用同一次查詢，不另外再問一次；之後開的頁面拿上次的數字，再舊也不去問；要求重新查詢的照樣重新查', async (ctx) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-quota-'));
+  fs.writeFileSync(path.join(dir, 'usage.json'), '{"modelsBackfilled":true}');
+  const u = new W.UsageTracker(dir, () => undefined);
+  const asked = [];
+  u.antigravity = { read: () => new Promise((r) => asked.push(r)) };
+  const specs = [{ id: 'antigravity', name: 'Antigravity', quota: { reader: 'antigravity' } }];
+  const q = (n) => ({ windows: [{ minutes: 0, usedPercent: n }], updatedAt: n });
+  const first = u.summary(specs, { refresh: true });
+  const page = u.summary(specs, { last: true });
+  assert.equal(asked.length, 1, 'the page waits for the reading under way');
+  const again = u.summary(specs, { refresh: true });
+  assert.equal(asked.length, 2, 'asked for anew');
+  asked[0](q(10));
+  assert.equal((await page)[0].official.updatedAt, 10);
+  await first;
+  const late = u.summary(specs, { refresh: true });
+  assert.equal(asked.length, 3);
+  asked[1](q(20));
+  asked[2](q(30));
+  await Promise.all([again, late]);
+  assert.equal((await u.summary(specs))[0].official.updatedAt, 30);
+  assert.equal(asked.length, 3, 'read a moment ago');
+  // An hour later: a page gets the last numbers, with the time they were read; who needs new ones has them read.
+  const at = Date.now() + 3600000;
+  ctx.mock.method(Date, 'now', () => at);
+  assert.equal((await u.summary(specs, { last: true }))[0].official.updatedAt, 30);
+  assert.equal(asked.length, 3);
+  void u.summary(specs);
+  assert.equal(asked.length, 4);
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 // ---------- shared context ----------
