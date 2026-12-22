@@ -107,7 +107,7 @@ import { CliPool } from './cliPool';
 import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneLine, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexCalls, codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
-import { applyWorktree } from './applyCopy';
+import { applyWorktree, leftStages } from './applyCopy';
 import { createWorktree, fromKept, gitStamp, isCopy, keepWorktree, keptApart, lineEnds, nextCopy, noFilters, removeFolder, removeLeftCopies, removeWorktree, safeGit } from './worktree';
 import { deleteNulFile, isNulFile } from './nulFiles';
 import * as P from './prompts';
@@ -2383,8 +2383,14 @@ export class Orchestrator {
   /** What is left of deleted conversations and of isolated copies dealt with: Aivenue was closed meanwhile, or a program had something of it open. */
   private async sweep(): Promise<void> {
     for (const id of this.d.store.putAwayBefore()) this.d.store.clear(id, await removeLeftCopies(this.d.dataDir, id));
-    // (`at`: the user dealt with it. Without, it was found not to be whole, and may hold work.)
-    for (const { id, worktree: wt } of [...this.runs.values()]) if (wt?.at && !this.executions.has(id) && fs.existsSync(wt.path)) await (wt.state === 'kept' ? removeFolder(wt) : removeWorktree(wt));
+    for (const run of [...this.runs.values()]) {
+      const wt = run.worktree;
+      if (!wt || this.executions.has(run.id) || this.copyBusy.has(run.id)) continue;
+      if (wt.state === 'active') await this.putBackHalf(run);
+      if (wt.state === 'applied') await leftStages(wt);
+      // (`at`: the user dealt with it. Without, it was found not to be whole, and may hold work.)
+      if (wt.at && fs.existsSync(wt.path)) await (wt.state === 'kept' ? removeFolder(wt) : removeWorktree(wt));
+    }
   }
 
   /**
@@ -2604,9 +2610,9 @@ export class Orchestrator {
   /** Those of conversations deleted since: a CLI that served one is closed only later. */
   private keptRunning: number[] = [];
 
-  /** Every stop in progress is over, and a workflow that had just ended has kept what it changed, in five seconds at most (Aivenue is closing). */
+  /** Every stop in progress is over, every isolated copy applied or kept to the end, and a workflow that had just ended has kept what it changed, in five seconds at most (Aivenue is closing). */
   async stopsDone(): Promise<void> {
-    await Promise.allSettled([...this.stops.values()]);
+    await Promise.allSettled([...this.stops.values(), ...this.copyWork]);
     const ending = [...this.executions].filter(([id]) => !this.runs.get(id)?.stoppedAt).map(([, done]) => done);
     await within<unknown>(5000, Promise.allSettled(ending), () => undefined);
     await allEnded();
@@ -3748,8 +3754,17 @@ export class Orchestrator {
     await allEnded();
   }
 
+  /** …and what is at work on them: closing waits for it, or the project would be changed in part. */
+  private copyWork = new Set<Promise<unknown>>();
+
   /** Apply / keep / discard the result of an isolated (worktree) run. */
-  async worktreeAction(id: string, action: 'apply' | 'discard' | 'keep'): Promise<string> {
+  worktreeAction(id: string, action: 'apply' | 'discard' | 'keep'): Promise<string> {
+    const work = this.onCopy(id, action).finally(() => this.copyWork.delete(work));
+    this.copyWork.add(work);
+    return work;
+  }
+
+  private async onCopy(id: string, action: 'apply' | 'discard' | 'keep'): Promise<string> {
     const run = this.runs.get(id);
     const wt = run?.worktree;
     if (!run || !wt) throw new Error(L('這個工作流沒有使用隔離模式', 'This workflow does not use isolation'));
@@ -3766,12 +3781,17 @@ export class Orchestrator {
       run.worktree = { ...wt, branch, state, note, at: now() };
       // Follow-ups and "open folder" now point back at the user's project.
       run.config.cwd = wt.origCwd;
-      if (state === 'applied') for (const o of run.outputs ?? []) o.abs = path.join(wt.origCwd, o.path);
+      if (state === 'applied') {
+        for (const o of run.outputs ?? []) o.abs = path.join(wt.origCwd, o.path);
+        // (What went with the copy, a folder for builds, is no file any more that could be opened.)
+        run.outputs = run.outputs?.filter((o) => o.status === 'deleted' || fs.existsSync(o.abs));
+      }
       this.log(run, note, 'info', true);
       this.saveNow(run, true);
     };
     try {
       await this.closeClis(run);
+      await this.putBackHalf(run);
       if (action === 'apply') return await this.applyCopy(run, w, done('applied'));
       if (action === 'keep') return await keepWorktree(w, done('kept'), this.leftDir(run));
       const note = L('已捨棄隔離副本', 'Isolated copy discarded');
@@ -3913,7 +3933,21 @@ export class Orchestrator {
   /** The run's folder for what it changed (changes.ts). */
   private changesDir = (run: WorkflowRun) => path.join(this.d.store.dirOf(run.id), 'changes');
   /** …and for files of its isolated copy that neither the project nor git could take: deleted with the conversation. */
-  private leftDir = (run: WorkflowRun) => path.join(this.d.store.dirOf(run.id), 'left-in-copy');
+  private leftDir = (run: WorkflowRun) => path.join(this.d.store.dirOf(run.id), 'left-in-copy', path.basename(run.worktree!.path));
+
+  /** Aivenue was ended while the copy of this run was being applied: the project gets back what it had. */
+  private async putBackHalf(run: WorkflowRun): Promise<void> {
+    const not = await leftStages(run.worktree!, this.leftDir(run)).catch(() => undefined);
+    if (!not) return;
+    this.log(
+      run,
+      not.length
+        ? L(`上次套用到一半 Aivenue 就結束了。專案裡的檔案已經放回原來的樣子，但這些之後又改過，所以沒有動：${not.slice(0, 5).join('、')}${not.length > 5 ? ` 等 ${not.length} 個` : ''}；它們原本的內容放在 ${this.leftDir(run)}`, `Aivenue was ended while this was being applied. The files of your project are as they were before, except these, which changed again since: ${not.slice(0, 5).join(', ')}${not.length > 5 ? ` and ${not.length - 5} more` : ''}. What they held before is in ${this.leftDir(run)}`)
+        : L('上次套用到一半 Aivenue 就結束了，專案裡的檔案已經放回原來的樣子，可以再按一次「套用」', 'Aivenue was ended while this was being applied. The files of your project are as they were before: you can press "Apply" again'),
+      'warn',
+      true,
+    );
+  }
 
   /** The run whose isolated copy still waits for the user's choice. */
   private copyWaiting(id: string): WorkflowRun & { worktree: NonNullable<WorkflowRun['worktree']> } {
@@ -3940,15 +3974,12 @@ export class Orchestrator {
   private async applyCopy(run: WorkflowRun, wt: Worktree, done: (note: string) => void): Promise<string> {
     const dir = this.changesDir(run);
     const cwd = run.worktree!.origCwd;
+    // Their paths in the working folder (it may be one below the repository's own; those outside it are not its files).
+    const below = path.relative(wt.path, wt.cwd).split(path.sep).filter(Boolean).map((d) => `${d}/`).join('');
+    const files = await copyChanges(wt, dir).then((all) => all.flatMap((f) => (f.from ? [f.from, f.path] : [f.path])).filter((p) => p.startsWith(below)), () => undefined);
     let after: ((rows: OutputFile[]) => Promise<void>) | undefined;
-    try {
-      // Their paths in the working folder (it may be one below the repository's own; those outside it are not its files).
-      const below = path.relative(wt.path, wt.cwd).split(path.sep).filter(Boolean).map((d) => `${d}/`).join('');
-      const files = (await copyChanges(wt, dir)).flatMap((f) => (f.from ? [f.from, f.path] : [f.path])).filter((p) => p.startsWith(below));
-      after = await aroundApply(dir, cwd, [...new Set(files)].map((p) => p.slice(below.length)));
-    } catch {
-      // Not kept: it is applied all the same, only without 還原.
-    }
+    // (Not kept: it is applied all the same, only without 還原.)
+    const before = async () => void (after = files && (await aroundApply(dir, cwd, [...new Set(files)].map((p) => p.slice(below.length))).catch(() => undefined)));
     return applyWorktree(wt, async (note) => {
       for (const o of run.outputs ?? []) delete o.restore;
       // (Until the files are kept as they are now, there is nothing 還原 could go by.)
@@ -3958,7 +3989,7 @@ export class Orchestrator {
       run.changes = {};
       this.touch(run);
       this.saveNow(run, true);
-    }, this.leftDir(run));
+    }, this.leftDir(run), before);
   }
 
   /** `held`: resumed while it waited for a quota reset, so where it goes on (`from`) is found after that. */
@@ -3977,7 +4008,7 @@ export class Orchestrator {
         if (left || (again && copyUnfinished(run))) await removeLeftCopies(this.d.dataDir, run.id, { cwd: run.config.cwd, known: left?.path, unused: true });
         const name = again ? await nextCopy(run.config.cwd, this.d.dataDir, run.id, left ? 2 : 1) : run.id;
         // (A kept result that was merged is in the project by now.)
-        const wt = left?.state === 'kept' && (await keptApart(left)) ? await fromKept(left, name) : await createWorktree(run.config.cwd, this.d.dataDir, name);
+        const wt = left?.state === 'kept' && (await keptApart(left)) ? await fromKept(left, name, this.leftDir(run)) : await createWorktree(run.config.cwd, this.d.dataDir, name);
         run.worktree = { path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, filters: wt.filters, origCwd: run.config.cwd, cwd: wt.cwd, state: 'active', ...(lost && held ? { redo: true as const } : {}) };
         run.config.cwd = wt.cwd;
         // (A CLI finds its conversations by folder, and one of the discarded copy knows files that are gone.)

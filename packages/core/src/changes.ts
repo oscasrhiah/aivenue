@@ -5,7 +5,7 @@ import type { ChangedFile, FileChange, OutputFile, RestorePlan, RestoreResult, R
 import { L } from './i18n';
 import { SKIP, type Snapshot } from './outputs';
 import { decodeShellOutput } from './proc';
-import { assertIntact, changedSubmodules, extraFiles, gitStamp, noFilters, ownRepos, safeGit, without, type Worktree } from './worktree';
+import { assertIntact, changedSubmodules, extraFiles, gitStamp, inside, noFilters, safeGit, without, type Worktree } from './worktree';
 
 /*
  * What a workflow changed, line by line, and taking it back. The user's repository is only looked at: git works on a
@@ -118,12 +118,12 @@ type Copy = Pick<Worktree, 'path' | 'baseCommit' | 'repo'>;
 
 /** Where git keeps its index and new objects while it looks at the copy: in the run's folder (`dir`). */
 const ownFiles = (dir: string) => ({ GIT_INDEX_FILE: path.join(dir, 'copy.index'), GIT_OBJECT_DIRECTORY: path.join(dir, 'copy-objects') });
-/** That index stays in one piece: git would write the other part of a split one into the user's .git. */
-const WHOLE = ['-c', 'core.splitIndex=false'];
+/** That index stays in one piece: git would write the other part of a split one into the user's .git. (And of a project checked out in part all is looked at: an agent may have made a file outside that part.) */
+const WHOLE = ['-c', 'core.splitIndex=false', '-c', 'core.sparseCheckout=false'];
 
-/** `git diff` of the copy as it is now against its starting point. `plain`: noFilters' switches. */
-const diffCopy = (wt: Copy, dir: string, plain: string[], args: string[], files: string[] = [], encoding?: BufferEncoding) =>
-  run(wt.path, [...plain, ...WHOLE, '-c', `core.bigFileThreshold=${MAX_TEXT}`, 'diff', '-M', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', ...args, wt.baseCommit, '--', ...files.map((f) => `:(top,literal)${f}`)], { env: ownFiles(dir), encoding });
+/** `git diff` of the copy as it is now against its starting point. `plain`: noFilters' switches; `paths`: pathspecs. */
+const diffCopy = (wt: Copy, dir: string, plain: string[], args: string[], paths: string[], encoding?: BufferEncoding) =>
+  run(wt.path, [...plain, ...WHOLE, '-c', `core.bigFileThreshold=${MAX_TEXT}`, 'diff', '-M', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty', ...args, wt.baseCommit, '--', ...paths], { env: ownFiles(dir), encoding });
 
 /** The files that differ in an isolated copy, and how many lines each way. `dir`: the run's folder for this. */
 export function copyChanges(wt: Copy, dir: string): Promise<ChangedFile[]> {
@@ -135,13 +135,14 @@ export function copyChanges(wt: Copy, dir: string): Promise<ChangedFile[]> {
     await fsp.mkdir(path.join(own.GIT_OBJECT_DIRECTORY, 'info'), { recursive: true });
     await fsp.writeFile(path.join(own.GIT_OBJECT_DIRECTORY, 'info', 'alternates'), `${path.resolve(wt.path, objects.trim())}\n`);
     // Files the copy got since are new to its index: named there without their content (-N), nothing is stored to look.
-    const { made, fetched } = await ownRepos(wt);
-    await run(wt.path, [...plain, ...WHOLE, 'add', '-N', '--', '.', ...NO_NUL, ...without([...made, ...fetched])], { env: own });
+    const { fetched, trees, links, not } = await inside(wt);
+    const out = without([...trees, ...links]);
+    await run(wt.path, [...plain, ...WHOLE, 'add', '-N', '--', '.', ...NO_NUL, ...not], { env: own });
     // Counted without the line ends; listed with them, or newer versions of git leave out a file that changed only those.
-    const [list, lines, extra] = await all([diffCopy(wt, dir, plain, ['--raw', '-z']), diffCopy(wt, dir, plain, ['--numstat', '-z', '--ignore-cr-at-eol']), extraFiles(wt, own)]);
+    const [list, lines, { extra }] = await all([diffCopy(wt, dir, plain, ['--raw', '-z'], [':/', ...out]), diffCopy(wt, dir, plain, ['--numstat', '-z', '--ignore-cr-at-eol'], [':/', ...out]), extraFiles(wt, trees, own)]);
     // A repository made in the copy is one entry for git, and an empty folder of a submodule one that is gone: what
     // comes along is its files, and the ones .gitignore leaves out, where the project has none of that name.
-    const subs = fetched.length ? await changedSubmodules(wt) : [];
+    const subs = await changedSubmodules(wt, fetched);
     const folders = new Set([...list.matchAll(/:(?:000000 160000|160000 \d+) \w+ \w+ \w\0([^\0]*)/g)].map((m) => m[1]));
     return [...parseChanges(list + lines).filter((f) => !folders.has(f.path)), ...subs.map((p): ChangedFile => ({ path: p, status: 'modified' })), ...extra.filter((p) => !fs.existsSync(path.join(wt.repo, p))).map((p): ChangedFile => ({ path: p, status: 'added' }))].sort((a, b) => a.path.localeCompare(b.path));
   });
@@ -155,7 +156,7 @@ export function copyFileChange(wt: Copy, dir: string, file: { path: string; from
       return { note: L('被 .gitignore 排除，或在 agent 另外建立的 git 專案裡，所以沒有可以比較的內容。套用時會一起帶過去。', '.gitignore leaves it out, or it is in a git project an agent made, so there is nothing to compare it with. Applying brings it along.') };
     if (/^160000 /.test(await run(wt.path, ['ls-tree', wt.baseCommit, '--', `:(top,literal)${file.path}`])))
       return { note: L('這是子模組。它裡面的變更不會帶進專案，套用時另外放著，並寫出位置。', 'A submodule. What changed inside it does not come into the project: applying puts it aside and says where.') };
-    return fileChange(await diffCopy(wt, dir, await noFilters(wt.path), ['-U3', '--ignore-cr-at-eol'], [...(file.from ? [file.from] : []), file.path], 'latin1'));
+    return fileChange(await diffCopy(wt, dir, await noFilters(wt.path), ['-U3', '--ignore-cr-at-eol'], [...(file.from ? [file.from] : []), file.path].map((f) => `:(top,literal)${f}`), 'latin1'));
   });
 }
 
@@ -813,11 +814,12 @@ export function restore(dir: string, cwd: string, rows: OutputFile[], o: { row?:
     const { made, gone, failed } = await bring(dir, cwd, items.map((c) => ({ path: c.path, to: c.from! })), own ? end.dirs.filter((d) => own.has(d)) : end.dirs, own ? [] : end.lost);
     const not = new Set(failed.map((f) => f.path));
     for (const c of items) if (!not.has(c.path)) c.done = true;
-    const taken = undo.files.filter((f) => !not.has(f.path));
+    // (One that could not be brought back keeps what an earlier one had taken from it.)
+    const taken = [...undo.files.filter((f) => !not.has(f.path)), ...(earlier?.files.filter((f) => not.has(f.path)) ?? [])];
     await writeJson(dir, 'undo.json', { ...undo, files: taken, dirs: [...undo.dirs, ...made], lost: [...undo.lost, ...gone] });
     await writeJson(dir, 'end.json', end);
     markRows(rows, end.changes);
-    markUndo(rows, undo.files.filter((f) => !not.has(f.path)));
+    markUndo(rows, taken);
     await trim(dir);
     return { files: items.length - failed.length, undo: taken.length, cannot: [...cannot, ...failed] };
   });

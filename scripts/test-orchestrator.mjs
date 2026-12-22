@@ -10658,6 +10658,84 @@ test('保留的分支合併之後再接續：從專案現在的樣子做起，�
   }
 });
 
+test('套用到一半關閉 Aivenue：等它做完才結束；被強制結束的，下次啟動把專案放回原來的樣子並在對話裡說明', async () => {
+  const s = setup();
+  gitProject(s.cwd);
+  fakeAgents(s.orch, { executor: [async (o, secret, a) => (fs.writeFileSync(path.join(a.cwd, 'a.txt'), 'agent'), await writesOne(o, secret, a))] });
+  const run = async () => finished(s.orch, s.orch.start(config(s.cwd, { ...withoutPlan, isolation: 'worktree' })).id);
+  const [killed, closed] = [await run(), await run()];
+  const texts = () => ['a.txt', 'one.txt'].map((f) => fs.existsSync(path.join(s.cwd, f)) && fs.readFileSync(path.join(s.cwd, f), 'utf8'));
+  // Closed the ordinary way: it is carried through, and on record.
+  void s.orch.worktreeAction(closed.id, 'apply');
+  s.orch.suspendAll();
+  await s.orch.stopsDone();
+  assert.deepEqual(texts(), ['agent', '1']);
+  const { orch: second } = setup({ dir: s.dir });
+  assert.equal(second.runs.get(closed.id).worktree.state, 'applied');
+  await second.restoreFiles(closed.id);
+  assert.deepEqual(texts(), ['a', false]);
+  // Ended with one of the two files in place.
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const real = nfs.promises.rename;
+  let half;
+  const reached = new Promise((res) => (half = res));
+  nfs.promises.rename = (from, to) => (String(to).endsWith('one.txt') ? (half(), new Promise(() => {})) : real(from, to));
+  try {
+    void second.worktreeAction(killed.id, 'apply');
+    await reached;
+  } finally {
+    nfs.promises.rename = real;
+  }
+  assert.deepEqual(texts(), ['agent', false]);
+  second.d.store.freeze([]);
+  const { orch } = setup({ dir: s.dir });
+  await orch.sweep();
+  const again = orch.runs.get(killed.id);
+  assert.deepEqual([texts(), again.worktree.state], [['a', false], 'active']);
+  assert.match(again.log.at(-1).text, /專案裡的檔案已經放回原來的樣子/);
+  assert.deepEqual(fs.readdirSync(s.cwd).filter((f) => f.startsWith('.aivenue')), []);
+});
+
+test('被 .gitignore 排除的成果：保留之後接續，下一個 agent 拿得到；再保留一次，前一份還在。兩段對話同時套用，還原其中一段不會動到另一段的', async () => {
+  const { orch, cwd } = setup();
+  const git = gitProject(cwd);
+  fs.writeFileSync(path.join(cwd, '.gitignore'), '*.bin\n');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'models stay out');
+  const seen = [];
+  let wrote;
+  const ready = new Promise((res) => (wrote = res));
+  const model = (a) => path.join(a.cwd, 'model.bin');
+  fakeAgents(orch, {
+    executor: [
+      async (_o, _s, a) => (fs.writeFileSync(model(a), 'first'), wrote(), cutOff(a, 's1')),
+      async (o, secret, a) => (seen.push(fs.readFileSync(model(a), 'utf8')), fs.writeFileSync(model(a), 'second'), void (await o.callTool(secret, 'submit_work', { summary: 'done' }))),
+    ],
+  });
+  const id = orch.start(config(cwd, { ...withoutPlan, isolation: 'worktree' })).id;
+  await ready;
+  orch.cancel(id);
+  await finished(orch, id);
+  await orch.worktreeAction(id, 'keep');
+  orch.resumeInterrupted(id);
+  await finished(orch, id);
+  await orch.worktreeAction(id, 'keep');
+  const left = path.join(orch.d.store.dirOf(id), 'left-in-copy');
+  assert.deepEqual([seen, [id, `${id}-2`].map((n) => fs.readFileSync(path.join(left, n, 'model.bin'), 'utf8'))], [['first'], ['first', 'second']]);
+
+  const lines = (...changed) => ['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((l) => (changed.includes(l) ? `${l} by an agent` : l)).join('\n') + '\n';
+  fs.writeFileSync(path.join(cwd, 'both.txt'), lines());
+  const chats = [];
+  for (const at of ['1', '9']) {
+    fakeAgents(orch, { executor: [async (o, secret, a) => (fs.writeFileSync(path.join(a.cwd, 'both.txt'), lines(at)), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))] });
+    chats.push(await finished(orch, orch.start(config(cwd, { ...withoutPlan, isolation: 'worktree' })).id));
+  }
+  await Promise.all(chats.map((r) => orch.worktreeAction(r.id, 'apply')));
+  assert.equal(fs.readFileSync(path.join(cwd, 'both.txt'), 'utf8'), lines('1', '9'));
+  await orch.restoreFiles(chats[1].id);
+  assert.equal(fs.readFileSync(path.join(cwd, 'both.txt'), 'utf8'), lines('1'));
+});
+
 test('同一段對話後面的訊息正在專案裡工作時，前一則的副本先不能套用，並說明原因；保留和捨棄可以', async () => {
   const { orch, cwd } = setup();
   gitProject(cwd);
