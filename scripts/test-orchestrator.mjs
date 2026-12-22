@@ -7974,6 +7974,50 @@ test('Aivenue 關閉時中斷的工作流也能還原，並說明不確定之後
 const cutOff = (a, sessionId) =>
   new Promise((res) => (a.signal.aborted ? res() : a.signal.addEventListener('abort', () => res(), { once: true }))).then(() => ({ lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: '已停止', sessionId }));
 
+test('等背景程序時你說的話馬上讀到：送出的訊息、暫停後按「繼續」時寫的都一樣，讀完接著等；暫停過也不會多跑一輪；你停掉那個程序，它知道是你停的', async () => {
+  const { orch, cwd } = setup({ resumable: true });
+  const prompts = [];
+  let pid;
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret) => {
+        pid = shortJob(cwd, 'train.log', 'never', 60000);
+        await o.callTool(secret, 'track_process', { pid, purpose: 'training', cleanup: 'agent', log: 'train.log', notify_when_done: true });
+        return ended('waiting', { sessionId: 's1' });
+      },
+      async (o, secret, opts) => {
+        prompts.push(opts.prompt);
+        assert.equal(opts.resumeSessionId, 's1');
+        if (prompts.length === 3) await o.callTool(secret, 'submit_work', { summary: 'x' });
+        return ended(`Read ${prompts.length}.`, { sessionId: 's1' });
+      },
+    ],
+  });
+  try {
+    const id = orch.start(implOnly(cwd)).id;
+    const r = orch.runs.get(id);
+    const waits = () => Object.values(r.agents).some((x) => /等待背景程序結束|Waiting for background job/.test(x.waiting ?? ''));
+    await until(waits);
+    await orch.interject(id, 'use the small dataset');
+    await until(() => prompts.length === 1 && waits(), 3000);
+    assert.match(prompts[0], /use the small dataset[\s\S]*while you wait for PID \d+ \(training\)[\s\S]*end your turn again without submitting/);
+    orch.pause(id);
+    await new Promise((res) => setTimeout(res, 100));
+    orch.resume(id, 'and seed 7');
+    await until(() => prompts.length === 2 && waits(), 3000);
+    assert.match(prompts[1], /and seed 7/);
+    assert.doesNotMatch(prompts[1], /small dataset/);
+    orch.pause(id);
+    orch.resume(id);
+    await orch.stopProcess(id, pid);
+    assert.equal((await settle(orch, id)).status, 'completed');
+    assert.match(prompts[2], /\(training\): STOPPED BY THE USER after \d+ s/);
+    assert.equal(prompts.length, 3, 'no turn after it handed in');
+  } finally {
+    endJobs([pid]);
+  }
+});
+
 test('等背景程序時也收得到訊息：實作者先回答子 agent 再繼續等；子 agent 收到追加的工作，那一輪才開始的背景程序結束後也會接續', async () => {
   const { orch, cwd } = setup({ resumable: true });
   const got = { prompts: [] };

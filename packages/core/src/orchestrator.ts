@@ -922,7 +922,7 @@ export class Orchestrator {
     this.log(run, note?.trim() ? L(`繼續執行，並告訴 agent：${note.trim()}`, `Resumed, telling the agents: ${note.trim()}`) : L('繼續執行', 'Resumed'), 'info', true);
     this.touch(run);
     p.note = [p.pending, note?.trim()].filter(Boolean).join('\n') || undefined;
-    if (p.note && !this.tellWaiting(run, p.note) && !p.heard) run.untold = [run.untold, p.note].filter(Boolean).join('\n');
+    if (p.note && !this.tellWaiting(run, p.note, true) && !p.heard) run.untold = [run.untold, p.note].filter(Boolean).join('\n');
     p.release();
     this.showReset(run);
     this.checkResets();
@@ -974,9 +974,9 @@ export class Orchestrator {
     this.touch(run);
   }
 
-  /** The user's words for the agents that wait for a quota reset: each reads them as it goes on. Whether a main agent is among them. */
-  private tellWaiting(run: WorkflowRun, text: string): boolean {
-    const waiting = Object.values(run.agents).filter((a) => a.resetsAt && (a.status === 'paused' || a.status === 'queued'));
+  /** The user's words for the agents that wait for a quota reset (`jobs`: or for a job, between two turns): each reads them as it goes on. Whether a main agent is among them. */
+  private tellWaiting(run: WorkflowRun, text: string, jobs = false): boolean {
+    const waiting = Object.values(run.agents).filter((a) => (a.resetsAt && (a.status === 'paused' || a.status === 'queued')) || (jobs && this.jobWaits.has(a.id)));
     for (const a of waiting) this.agentNotes.set(a.id, [this.agentNotes.get(a.id), text].filter(Boolean).join('\n'));
     return waiting.some((a) => !a.parentId);
   }
@@ -2350,7 +2350,11 @@ export class Orchestrator {
       // Not known: the user can look first; at the end of a workflow it is stopped, as was agreed when it was registered.
       if (same === undefined && byUser) throw new Error(L(`讀不到 PID ${p.pid} 的啟動時間，無法確認它還是登記的那個程式，所以沒有停止。`, `The start time of PID ${p.pid} cannot be read, so it is not sure that it still is the program that was registered: nothing was stopped.`));
       if (same !== false) {
-        if (!(await killPid(p.pid, this.registeredPids))) throw new Error(L(`停不掉 PID ${p.pid}（${p.purpose}），可能沒有權限。`, `PID ${p.pid} (${p.purpose}) could not be stopped; Aivenue may not have the permission.`));
+        // (Before it is gone: the agent that waits for it may see it end at once.)
+        if (byUser) p.stoppedByUser = true;
+        const gone = await killPid(p.pid, this.registeredPids);
+        if (!gone) p.stoppedByUser = undefined;
+        if (!gone) throw new Error(L(`停不掉 PID ${p.pid}（${p.purpose}），可能沒有權限。`, `PID ${p.pid} (${p.purpose}) could not be stopped; Aivenue may not have the permission.`));
         if (byUser) this.log(run, L(`你停止了 PID ${p.pid}（${p.purpose}）`, `You stopped PID ${p.pid} (${p.purpose})`), 'info', true);
         else this.log(run, L(`已停止背景程序 ${p.pid}（${p.purpose}）`, `Stopped background process ${p.pid} (${p.purpose})`));
       }
@@ -4773,6 +4777,12 @@ export class Orchestrator {
     wf?.signal.addEventListener('abort', onWfAbort);
     // (Also when its role's settings were changed, to apply now, while this turn was being prepared.)
     if (wf?.signal.aborted || this.redispatch.has(info.id)) ac.abort();
+    // Marked while it had no turn (it waited for a job): there is none to take up again after this one. Only a message that
+    // came since this turn's prompt was written does that, at once.
+    if (this.agentNotes.has(info.id)) {
+      this.pausedAgents.add(info.id);
+      ac.abort();
+    } else this.pausedAgents.delete(info.id);
     info.status = 'running';
     info.startedAt ??= now();
     // A turn begins: how long the agent was held before (a pause, a question, a cap) is no silence of it.
@@ -5580,13 +5590,19 @@ export class Orchestrator {
   private async readMail(run: WorkflowRun, info: AgentRunInfo, mode: 'write' | 'readonly', prev: RunAgentResult, task: string): Promise<RunAgentResult> {
     const mail = this.mail.get(info.id) ?? [];
     const open = () => mail.filter((m) => !run.messages!.some((x) => x.replyTo === m.id));
-    const prompt = P.lateMailPrompt(this.takeMail(run, info), this.waitedJobs(run, info).map((p) => `PID ${p.pid} (${p.purpose})`));
+    const said = this.agentNotes.get(info.id);
+    this.agentNotes.delete(info.id);
+    const since = now();
+    const prompt = P.lateMailPrompt([this.takeMail(run, info), said && this.userSays(run, info, said).trim()].filter(Boolean).join('\n\n'), this.waitedJobs(run, info).map((p) => `PID ${p.pid} (${p.purpose})`));
     const res = await this.invokePausable(run, info, prompt, mode, prev.sessionId, prev.lastSeq, { goesOn: true, fresh: `${task}\n\nDONE SO FAR, as another agent reported it:\n${prev.finalText}\n\n${prompt}` });
     const text = res.finalText.trim();
     if (res.error) {
+      // (Not read: it comes with its next turn.)
+      if (said && !res.answered) this.agentNotes.set(info.id, [said, this.agentNotes.get(info.id)].filter(Boolean).join('\n'));
       for (const m of open()) m.readAt = undefined;
       this.mail.set(info.id, [...open(), ...(this.mail.get(info.id) ?? [])]);
     } else if (text) for (const q of open()) if (q.kind === 'question') this.post(run, { from: info.id, to: q.from, kind: 'note', replyTo: q.id, text: text.slice(0, MESSAGE_CHARS) });
+    if (said) this.autoReply(run, info, since);
     return res;
   }
 
@@ -7013,7 +7029,7 @@ export class Orchestrator {
           info.waiting = waiting;
           this.touch(run);
         }
-        await this.sleepFor(run, info, 3000);
+        for (const until = now() + 3000; now() < until && !called() && !stopped(); ) await sleep(250);
       }
     } finally {
       this.jobWaits.delete(info.id);
@@ -7029,12 +7045,13 @@ export class Orchestrator {
    * that handed in nothing; `done` says whether a continued turn handed in what its role must (always false for a
    * sub-agent, whose reply is its result).
    * Mail that asks something of it (a question, work, an answer, anything from the agent that started it) reaches it
-   * while it waits, and a sub-agent also after its last tool call: what that one replies is added to its report.
+   * while it waits, and a sub-agent also after its last tool call: what that one replies is added to its report. So does
+   * what the user says meanwhile.
    */
   private async continueTurn(run: WorkflowRun, info: AgentRunInfo, mode: 'write' | 'readonly', res: RunAgentResult, done: (r: RunAgentResult) => boolean, task: string): Promise<RunAgentResult> {
     const report: string[] = [];
     let failed = false;
-    const called = () => !failed && this.resumes(info.provider) && !!res.sessionId && !this.stoppedByUser.has(info.id) && !!this.mail.get(info.id)?.some((m) => m.kind !== 'note' || !!m.replyTo || m.from === info.parentId);
+    const called = () => !failed && this.resumes(info.provider) && !!res.sessionId && !this.stoppedByUser.has(info.id) && (this.agentNotes.has(info.id) || !!this.mail.get(info.id)?.some((m) => m.kind !== 'note' || !!m.replyTo || m.from === info.parentId));
     while (!res.error && !this.aborted(run)) {
       const waits = this.waitedJobs(run, info).length > 0;
       if (called() && (waits || info.role === 'subagent')) {

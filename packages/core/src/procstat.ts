@@ -87,7 +87,7 @@ const samples = new Map<string, { bytes: number; at: number; speed?: number }>()
 export function inspectProcess(p: TrackedProcess, cwd: string): ProcessDetail {
   const now = Date.now();
   const alive = stillRuns(p);
-  const d: ProcessDetail = { pid: p.pid, purpose: p.purpose, cleanup: p.cleanup, agentId: p.agentId, alive, startedAt: p.startedAt, runtimeSec: Math.round(((alive ? now : (p.endedAt ?? p.checkedAt ?? now)) - p.startedAt) / 1000), memMB: alive ? memoryMB(p.pid) : undefined };
+  const d: ProcessDetail = { pid: p.pid, purpose: p.purpose, cleanup: p.cleanup, agentId: p.agentId, alive, startedAt: p.startedAt, runtimeSec: Math.round(((alive ? now : (p.endedAt ?? p.checkedAt ?? now)) - p.startedAt) / 1000), memMB: alive ? memoryMB(p.pid) : undefined, ...(p.stoppedByUser && !alive ? { stoppedByUser: true } : {}) };
   if (p.watchFile) {
     const target = path.resolve(cwd, p.watchFile);
     d.watchFile = target;
