@@ -533,7 +533,7 @@ export class RunStore {
     const waiting = run.pending && !run.pending.auto ? (run.pending.question ? 'question' : 'decision') : run.status === 'waiting_human' ? 'decision' : run.status === 'running' && run.approvals?.length ? 'approval' : undefined;
     const resumesAt = waiting ? undefined : resetsAt(run);
     const processes = run.processes?.filter((p) => p.alive !== false && !p.endedAt).length;
-    return { id: run.id, threadId: run.config.threadId ?? run.id, replacedBy: run.replacedBy, title: run.config.title, status: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt, cwd: run.worktree?.origCwd ?? run.config.cwd, ...(waiting ? { waiting } : {}), ...(resumesAt ? { resumesAt } : {}), ...(run.worktree?.state === 'active' ? { copyLeft: true } : {}), ...(processes ? { processes } : {}) };
+    return { id: run.id, threadId: run.config.threadId ?? run.id, replacedBy: run.replacedBy, title: run.config.title, status: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt, cwd: run.worktree?.origCwd ?? run.config.cwd, ...(waiting ? { waiting } : {}), ...(resumesAt ? { resumesAt } : {}), ...(run.worktree?.state === 'active' ? { copyLeft: true } : {}), ...(run.worktree?.filesLeft ? { filesLeft: true } : {}), ...(processes ? { processes } : {}) };
   }
 
   /** Throws when they cannot be read now (readWhole). */

@@ -660,7 +660,7 @@ function AdvisorOptions({ value, onChange, providers, disabled, mains }: { value
           <label>{t('最多請教', 'Max calls')}</label>
           <OptionalLimit label={t('最多請教', 'Max calls')} disabled={disabled} value={value.maxCalls ?? 5} min={1} onChange={(maxCalls) => onChange({ ...value, maxCalls })} />
         </div>
-        <div className="muted tiny">{t('每段對話的請教次數上限。', 'Consultations allowed per conversation.')}</div>
+        <div className="muted tiny">{t('每則訊息的請教次數上限。', 'Consultations allowed per message.')}</div>
         <FactRounds value={value} onChange={onChange} disabled={disabled} />
       </>
     );

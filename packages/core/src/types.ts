@@ -1813,9 +1813,9 @@ export interface WorkflowRun {
   approvals?: ApprovalRequest[];
   /**
    * Worktree isolation: where the agents work and what happened to the result. `redo`: a new copy in place of a discarded
-   * one, made while the workflow still waits for a quota reset; the work is done again there first.
+   * one, made while the workflow still waits for a quota reset; the work is done again there first. `filesLeft`: see WorkflowSummary.
    */
-  worktree?: { path: string; branch: string; baseCommit: string; repo: string; filters?: string; origCwd: string; cwd: string; state: 'active' | 'applied' | 'discarded' | 'kept'; note?: string; /** When it was applied, kept or discarded. */ at?: number; redo?: true };
+  worktree?: { path: string; branch: string; baseCommit: string; repo: string; filters?: string; origCwd: string; cwd: string; state: 'active' | 'applied' | 'discarded' | 'kept'; note?: string; filesLeft?: boolean; /** When it was applied, kept or discarded. */ at?: number; redo?: true };
   /** `chat` entries are shown as divider lines in the conversation. */
   log: { ts: number; text: string; level: 'info' | 'warn' | 'error'; chat?: boolean }[];
   /**
@@ -1982,6 +1982,8 @@ export interface WorkflowSummary {
   held?: boolean;
   /** Its isolated copy was not applied, kept or discarded yet: deleting the conversation removes it too. */
   copyLeft?: boolean;
+  /** Files of an isolated copy that neither the project nor git took are kept with its records: they are deleted with it. */
+  filesLeft?: boolean;
   /** Its background processes that have not ended: they go on after the conversation is deleted, and nothing leads to them then. */
   processes?: number;
 }

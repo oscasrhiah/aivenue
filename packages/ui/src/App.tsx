@@ -202,7 +202,7 @@ function SideRow({ w, active, onRename }: { w: ThreadSummary; active: boolean; o
     const links = [...side.querySelectorAll<HTMLElement>('a.side-item')];
     const at = links.findIndex((a) => row.current!.contains(a));
     const then = [...links.slice(at + 1), ...links.slice(0, at).reverse(), side.querySelector<HTMLElement>('a.side-link')];
-    if (!(await deleteConversation(t, w.ids, w.copyLeft, w.processes))) return;
+    if (!(await deleteConversation(t, w.ids, w))) return;
     // (The open one: on to a new chat, whose message box takes the focus. Not when another page was opened meanwhile.)
     if (w.ids.some((id) => location.hash === `#/run/${id}`)) return navigate('new');
     const now = document.activeElement;

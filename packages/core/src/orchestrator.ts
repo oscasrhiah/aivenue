@@ -3818,7 +3818,7 @@ export class Orchestrator {
     // On record at once, also while Aivenue is closing: a kept result asked about again could be discarded, and with it
     // the only branch that holds it.
     const done = (state: 'applied' | 'kept' | 'discarded') => (note: string, branch = wt.branch) => {
-      run.worktree = { ...wt, branch, state, note, at: now() };
+      run.worktree = { ...wt, branch, state, note, at: now(), ...(fs.existsSync(this.leftDir(run)) ? { filesLeft: true } : {}) };
       // Follow-ups and "open folder" now point back at the user's project.
       run.config.cwd = wt.origCwd;
       if (state === 'applied') {
@@ -4060,7 +4060,7 @@ export class Orchestrator {
         const name = again ? await nextCopy(run.config.cwd, this.d.dataDir, run.id, left ? 2 : 1) : run.id;
         // (A kept result that was merged is in the project by now.)
         const wt = left?.state === 'kept' && (await keptApart(left)) ? await fromKept(left, name, this.leftDir(run)) : await createWorktree(run.config.cwd, this.d.dataDir, name);
-        run.worktree = { path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, filters: wt.filters, origCwd: run.config.cwd, cwd: wt.cwd, state: 'active', ...(lost && held ? { redo: true as const } : {}) };
+        run.worktree = { path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, filters: wt.filters, origCwd: run.config.cwd, cwd: wt.cwd, state: 'active', ...(lost && held ? { redo: true as const } : {}), ...(run.worktree?.filesLeft ? { filesLeft: true } : {}) };
         run.config.cwd = wt.cwd;
         // (A CLI finds its conversations by folder, and one of the discarded copy knows files that are gone.)
         if (left) for (const st of Object.values(run.stages)) if (st) st.authorSessionId = st.reviewerSessionId = undefined;

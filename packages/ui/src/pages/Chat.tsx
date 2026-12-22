@@ -1693,7 +1693,7 @@ export function Chat({ id }: { id?: string }) {
     if (run && (await confirmStop(t))) hub.call('workflows.cancel', { id: run.id }).catch((e) => setError((e as Error).message));
   };
   const deleteRun = async () => {
-    if (run && (await deleteConversation(t, thread?.ids ?? [run.id], thread ? thread.copyLeft : run.worktree?.state === 'active', thread ? thread.processes : run.processes?.filter(procAlive).length))) navigate('new');
+    if (run && (await deleteConversation(t, thread?.ids ?? [run.id], thread ?? { copyLeft: run.worktree?.state === 'active', filesLeft: run.worktree?.filesLeft, processes: run.processes?.filter(procAlive).length }))) navigate('new');
   };
   // A failure is said once: when a turn's error line already gives it whole, the end of the chat does not repeat it (the
   // record line 「工作流失敗」 says the state there; without that line, a note with the word does).
@@ -1829,7 +1829,7 @@ export function Chat({ id }: { id?: string }) {
             <button className="btn primary" onClick={() => navigate('new')}>
               {t('開新對話', 'Start a new chat')}
             </button>
-            <button className="btn danger" onClick={() => void deleteConversation(t, [lost.id], lost.copyLeft).then((gone) => gone && navigate('new'))}>
+            <button className="btn danger" onClick={() => void deleteConversation(t, [lost.id], lost).then((gone) => gone && navigate('new'))}>
               {t('刪除對話…', 'Delete chat…')}
             </button>
           </div>

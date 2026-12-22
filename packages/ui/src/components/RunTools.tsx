@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
 import { ArrowLeftRight, BookCheck, ChartColumn, CircleCheck, CircleX, Download, Ellipsis, FileText, Layers, Library, Pencil, Search, Trash2, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { Ico } from '../icons';
-import type { PreflightItem, ProviderInfo, WorkflowRun } from '../../../core/src/types';
+import type { PreflightItem, ProviderInfo, WorkflowRun, WorkflowSummary } from '../../../core/src/types';
 import { hub } from '../api';
 import { useT, type T } from '../i18n';
 import { agentRole, cx, providerName, roleLabel } from '../util';
@@ -178,14 +178,16 @@ export function MoreMenu({ label, items, className, openSignal }: { label: strin
 
 /**
  * Delete a conversation (every message of it) after one confirmation, the same from the chat's ⋯ and from its row in
- * the chat list. Project files are not touched; an isolated copy nobody dealt with (`copyLeft`) goes too, background
- * processes still running (`processes`: how many) go on: the question then says so. True when it was deleted.
+ * the chat list. Project files are not touched; an isolated copy nobody dealt with (`copyLeft`) goes too, and so do the
+ * files put aside when one was applied or kept (`filesLeft`); background processes still running (`processes`: how many)
+ * go on: the question then says so. True when it was deleted.
  */
-export async function deleteConversation(t: T, ids: string[], copyLeft?: boolean, processes?: number): Promise<boolean> {
+export async function deleteConversation(t: T, ids: string[], { copyLeft, filesLeft, processes }: Pick<WorkflowSummary, 'copyLeft' | 'filesLeft' | 'processes'>): Promise<boolean> {
   const sure = await ask(ids.length > 1 ? t(`刪除這段對話的 ${ids.length} 則訊息？`, `Delete this chat's ${ids.length} messages?`) : t('刪除這段對話？', 'Delete this chat?'), {
     detail: [
       t('紀錄一起刪除，無法復原。不會動到專案檔案。', 'Its records go too, for good. Project files are not touched.'),
       copyLeft && t('它的隔離副本還沒有處理，裡面的變更和分支也會刪除。', 'Its isolated copy was not dealt with yet: the changes in it and its branch go too.'),
+      filesLeft && t('隔離副本套用或保留時另外放著的檔案也會刪除，要留著請先複製出來。', 'The files put aside when its isolated copy was applied or kept go too: copy out what you want to keep.'),
       !!processes &&
         t(
           `還有 ${processes} 個背景程序在執行，刪除後會繼續，之後只能從系統的工作管理員停止。`,

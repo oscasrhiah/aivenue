@@ -10728,7 +10728,7 @@ test('刪除對話：還沒處理的隔離副本，連同副本資料夾、git �
   const [r, kept] = [await run(), await run()];
   const listed = (id) => orch.summaries().find((s) => s.id === id)?.copyLeft;
   await orch.worktreeAction(kept.id, 'keep');
-  assert.deepEqual([listed(r.id), listed(kept.id)], [true, undefined]);
+  assert.deepEqual([listed(r.id), listed(kept.id), kept.worktree.filesLeft], [true, undefined, undefined]);
   assert.ok(fs.existsSync(r.worktree.path));
   // Its background process was to keep running: a CLI of this conversation that is closed later still leaves it alone.
   // (One that ended is none of them, recorded or not.)
@@ -11109,6 +11109,8 @@ test('被 .gitignore 排除的成果：保留之後接續，下一個 agent 拿�
   await orch.worktreeAction(id, 'keep');
   const left = path.join(orch.d.store.dirOf(id), 'left-in-copy');
   assert.deepEqual([seen, [id, `${id}-2`].map((n) => fs.readFileSync(path.join(left, n, 'model.bin'), 'utf8'))], [['first'], ['first', 'second']]);
+  // (Deleting the chat takes them along: the question before says so.)
+  assert.deepEqual(orch.summaries().map((x) => [x.copyLeft, x.filesLeft]), [[undefined, true]]);
 
   const lines = (...changed) => ['1', '2', '3', '4', '5', '6', '7', '8', '9'].map((l) => (changed.includes(l) ? `${l} by an agent` : l)).join('\n') + '\n';
   fs.writeFileSync(path.join(cwd, 'both.txt'), lines());

@@ -1339,8 +1339,8 @@ const FOCUS = "document.activeElement.getAttribute('href') ?? document.activeEle
 test('刪除對話的詢問說出還在執行的背景程序：整段對話加起來有幾個、刪除後會繼續、之後怎麼停，從清單和從對話的選單都一樣；沒有就不提', onPage, async () => {
   const later = chat('a2', 'a', { run: { summary: { processes: 1 } } });
   later.config.threadId = 'a1';
-  const p = await open({ runs: [chat('a1', 'a', { daysAgo: 1, run: { summary: { processes: 1, copyLeft: true } } }), later, chat('b', 'b')] }, { hash: '#/run/a2', rows: 2 });
-  const two = ['刪除這段對話的 2 則訊息？', '紀錄一起刪除，無法復原。不會動到專案檔案。它的隔離副本還沒有處理，裡面的變更和分支也會刪除。還有 2 個背景程序在執行，刪除後會繼續，之後只能從系統的工作管理員停止。'];
+  const p = await open({ runs: [chat('a1', 'a', { daysAgo: 1, run: { summary: { processes: 1, copyLeft: true, filesLeft: true } } }), later, chat('b', 'b')] }, { hash: '#/run/a2', rows: 2 });
+  const two = ['刪除這段對話的 2 則訊息？', '紀錄一起刪除，無法復原。不會動到專案檔案。它的隔離副本還沒有處理，裡面的變更和分支也會刪除。隔離副本套用或保留時另外放著的檔案也會刪除，要留著請先複製出來。還有 2 個背景程序在執行，刪除後會繼續，之後只能從系統的工作管理員停止。'];
   await askDelete(p, 'a2');
   assert.deepEqual(await p.at(QUESTION), two);
   await p.press('Escape');
