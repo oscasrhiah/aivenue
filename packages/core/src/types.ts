@@ -1269,6 +1269,8 @@ export interface RestorePlan {
   unsure?: boolean;
   /** Another workflow that worked in the same folder at the same time: what it changed goes back too. */
   other?: string;
+  /** Of these files, the ones an earlier 還原 still keeps the content of: that is deleted now. */
+  goes?: string[];
 }
 
 /** What 還原 or 取消還原 did. With `later`, files not asked about yet, it did nothing. `undo`: how many files 取消還原 can now put back, where that changed. */

@@ -8607,6 +8607,31 @@ test('還原時留下的內容，接續原工作流之後也還在：取消還�
   assert.deepEqual([fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), fs.readFileSync(path.join(cwd, 'b.txt'), 'utf8')], ['agent\ntwo hours of my own\n', 'agent\n']);
 });
 
+test('隔離副本停止後先套用，還原，再接續：還原時留下的內容還在，取消還原拿得回你自己寫的', async () => {
+  const { orch, cwd } = setup();
+  gitFolder(cwd, { 'a.txt': 'a\n', 'b.txt': 'b\n' });
+  let wrote;
+  const ready = new Promise((r) => (wrote = r));
+  fakeAgents(orch, {
+    executor: [
+      async (_o, _s, a) => (fs.writeFileSync(path.join(a.cwd, 'a.txt'), 'agent\n'), wrote(), cutOff(a, 's1')),
+      async (o, secret, a) => (fs.writeFileSync(path.join(a.cwd, 'b.txt'), 'agent\n'), void (await o.callTool(secret, 'submit_work', { summary: 'done' }))),
+    ],
+  });
+  const id = orch.start(config(cwd, { ...noPlan, isolation: 'worktree' })).id;
+  await ready;
+  orch.cancel(id);
+  await finished(orch, id);
+  await orch.worktreeAction(id, 'apply');
+  fs.appendFileSync(path.join(cwd, 'a.txt'), 'two hours of my own\n');
+  assert.equal((await orch.restoreFiles(id, undefined, ['a.txt'])).files, 1);
+  orch.resumeInterrupted(id);
+  const r = await finished(orch, id);
+  assert.deepEqual([r.status, r.changes], ['completed', { undo: 1 }], r.error);
+  assert.equal((await orch.undoRestore(id)).files, 1);
+  assert.equal(fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), 'agent\ntwo hours of my own\n');
+});
+
 test('Aivenue 關閉時中斷的工作流也能還原，並說明不確定之後有沒有再改過；還原後接續，檔案清單照算；同一段時間在同一個資料夾工作的另一個對話會說出來', async () => {
   const first = setup();
   gitFolder(first.cwd, { 'a.txt': 'a\n' });

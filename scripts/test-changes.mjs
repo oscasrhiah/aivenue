@@ -724,6 +724,19 @@ test('一個一個還原：每一個檔案當時的內容都留著，最後一�
   assert.deepEqual(state(cwd), { 'a.txt': 'A\ntwo hours of my own\n', 'b.txt': 'B\n', 'c.txt': 'C\n' });
 });
 
+test('同一個檔案還原過、又改過，再還原一次之前先說出上次留下的內容會刪掉', async () => {
+  const { cwd, changes } = project({ 'a.txt': 'a\n' });
+  const w = await workflow(cwd, changes, () => write(cwd, { 'a.txt': 'A\n' }), { goesOn: true });
+  write(cwd, { 'a.txt': 'A\ntwo hours of my own\n' });
+  await restoreAll(changes, cwd, w.rows, { anyway: ['a.txt'] });
+  // The workflow goes on and changes the file again.
+  await C.recordStart(changes, cwd, { goesOn: true });
+  write(cwd, { 'a.txt': 'second try\n' });
+  const now = C.snapshot(cwd);
+  await C.recordEnd(changes, cwd, w.base, now, C.diffSnapshots(cwd, w.base, now));
+  assert.deepEqual(await C.planRestore(changes, cwd), { files: 1, later: [], cannot: [], goes: ['a.txt'] });
+});
+
 test('資料夾的一列只還原它自己的檔案：裡面另外成一列的資料夾不動', async () => {
   const { cwd, changes } = project({ 'x.txt': 'x\n' });
   const many = (d, n) => Object.fromEntries([...Array(n)].map((_, i) => [`data/${d}/${i}.txt`, 'n']));

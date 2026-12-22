@@ -388,7 +388,7 @@ export function recordStart(dir: string, cwd: string, o: { goesOn?: boolean } = 
       for (const c of earlier) if (c.from !== undefined && !c.inexact) kept[c.path] = c.from;
       const left = { ...a.left, ...b.left };
       await writeJson(dir, 'start.json', { cwd, stamp: sha(stamp), kept, left });
-      await Promise.all(['end.json', 'undo.json'].map((f) => fsp.rm(path.join(dir, f), { force: true })));
+      await fsp.rm(path.join(dir, 'end.json'), { force: true });
       return { left: Object.keys(left).length };
     } catch (e) {
       await fsp.rm(path.join(dir, 'start.json'), { force: true });
@@ -763,7 +763,10 @@ async function endOf(dir: string, cwd: string): Promise<End> {
 export function planRestore(dir: string, cwd: string, row?: RestoreRow, rows?: RestoreRow[]): Promise<RestorePlan> {
   return inTurn(dir, async () => {
     const { todo, later, cannot } = await look(dir, cwd, await endOf(dir, cwd), row, rows);
-    return { files: todo.length, later, cannot };
+    // Brought back before and changed again since: of one file only the last content taken away stays kept.
+    const goes: string[] = [];
+    for (const f of (await readJson<Undo>(dir, 'undo.json'))?.files ?? []) if (todo.some((c) => c.path === f.path) && !(await holds(dir, path.join(cwd, f.path), f.was))) goes.push(f.path);
+    return { files: todo.length, later, cannot, ...(goes.length ? { goes } : {}) };
   });
 }
 
