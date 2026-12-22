@@ -1013,7 +1013,7 @@ export function AdvisorButton({ value, providers, onChange, onOpen, mains }: { v
         {onChange && <Ico i={ChevronDown} size={14} className="wf-chev" />}
       </button>
       {open && onChange && (
-        <div className={cx('perm-menu adv-menu', down && 'down')} role="dialog" aria-label={t('顧問模式', 'Advisor')} ref={menu} style={shift ? { left: -shift } : undefined}>
+        <div className={cx('perm-menu adv-menu', down && 'down')} role="dialog" aria-label={t('顧問模式', 'Advisor')} ref={menu} style={{ left: shift ? -shift : undefined, maxHeight: room }}>
           <div role="radiogroup" aria-label={t('顧問模式', 'Advisor')} className="adv-modes">
           {(['off', 'claude', 'cross'] as const).map((m) => (
             <button key={m} type="button" role="radio" tabIndex={m === value.mode ? 0 : -1} aria-checked={m === value.mode} className={cx('perm-item', m === value.mode && 'on')} onClick={() => onChange(withMode(value, m, providers))}>
@@ -1172,7 +1172,10 @@ export function RoleSettings({
   const setPrefs = (patch: Partial<AutoAssignPrefs>) => set({ assignment: { mode: 'auto', auto: { ...prefs, ...patch } } });
   const preview = useAssignPreview(readOnly ? null : draft, providers);
   // What the check before sending or 「立即預檢」 found, for the sections it is about.
-  const [checks, setChecks] = useState(found);
+  // Kept with the settings they were found for: once those were changed, nothing is known yet.
+  const asDrawn = JSON.stringify(draft);
+  const [checked, setChecked] = useState({ items: found, of: asDrawn });
+  const checks = checked.of === asDrawn ? checked.items : undefined;
   useEffect(() => {
     const first = found?.find((c) => c.level === 'error');
     if (!first) return;
@@ -1495,7 +1498,7 @@ export function RoleSettings({
 
         <AdvisorSection disabled={readOnly} providers={providers} value={draft.advisor ?? { mode: 'off' }} onChange={(advisor) => set({ advisor })} mains={claudeMains(t, draft, providers, preview.result)} />
 
-        {!readOnly && <PreflightSection draft={draft} onDryRun={onDryRun} items={checks} setItems={setChecks} runId={runId} />}
+        {!readOnly && <PreflightSection draft={draft} onDryRun={onDryRun} items={checks} setItems={(items) => setChecked({ items, of: asDrawn })} runId={runId} />}
 
         {!readOnly && (
           <section className="sect">

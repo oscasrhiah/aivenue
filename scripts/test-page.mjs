@@ -576,6 +576,30 @@ test('工作流設定有八段先收成一行，寫出目前的值，和預設�
   assert.deepEqual(await p.at(ROWS), usual.with(2, '+專案記憶：只讀，和預設不同').with(3, '子 agent：關閉，和預設不同'));
 });
 
+test('「預檢與試跑」那一列只說現在的設定：改了設定就回到「送出時自動檢查」，檢查途中改的也不算；沒有改的，結果留著', onPage, async () => {
+  const draft = { cwd: '/work/app', plan: stage, implement: stage, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' } };
+  const p = await open({ runs: [], providers: PROVIDERS, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', draft } });
+  await p.click('.composer .wf-folder');
+  await p.until(`!!${row('預檢與試跑')}`);
+  await p.at(`${row('預檢與試跑')}.querySelector('.sect-toggle').click()`);
+  const value = `${row('預檢與試跑')}.querySelector('.sect-value').textContent`;
+  const check = () => p.at(`[...${row('預檢與試跑')}.querySelectorAll('.btn')].find((b) => b.textContent === '立即預檢').click()`);
+  const level = (name) => p.at(`[...document.querySelectorAll('.wf-modal .perm-radio [role=radio]')].find((b) => b.textContent.trim() === '${name}').click()`);
+  await p.at(`${row('權限與安全')}.querySelector('.sect-toggle').click()`);
+  await check();
+  await p.until(`${value} === '沒有問題'`);
+  await level('自動編輯');
+  await p.until(`${value} === '送出時自動檢查'`);
+  await p.at("window.hold = ['workflows.preflight']");
+  await check();
+  await p.until(`${value} === '檢查中…'`);
+  await level('手動核准');
+  await p.at('window.go(); window.hold = []');
+  await p.until(`${value} === '送出時自動檢查'`);
+  await check();
+  await p.until(`${value} === '沒有問題'`);
+});
+
 test('工作流設定收起來的段落：裡面有要你看的事就自己展開（這個權限做不到、顧問不會生效、預檢找不到額外資料夾），也收得回去；一行沒寫到的設定改過一樣有標示', onPage, async () => {
   const claude = { provider: 'claude', model: 'claude-opus-5-5' };
   const draft = { cwd: '/work/app', plan: { ...stage, author: claude }, implement: { ...stage, author: claude, reviewer: { provider: 'codex' } }, subagents: { enabled: true, allowed: ['claude', 'codex'], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' }, permission: 'ask', isolation: 'worktree', extraDirs: ['/gone/lib'], context: { shareOfWindow: 0.6 }, advisor: { mode: 'claude', claudeModel: 'sonnet' } };
