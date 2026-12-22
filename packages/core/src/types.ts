@@ -114,6 +114,11 @@ export interface ProviderSpec {
   /** Extra fields merged into this provider's MCP server entry (e.g. {"trust": true}). */
   mcpServerExtra?: Record<string, unknown>;
   /**
+   * Seconds the CLI lets one MCP tool call run, as the settings above start it (0 or missing: not known; many give up
+   * after 60). A waiting tool may then hold a call longer, so the agent does not have to call again every 50 s.
+   */
+  toolTimeoutSec?: number;
+  /**
    * API-key mode (instead of the subscription login). The key is kept in the OS secret
    * store and handed to the CLI only through the environment of each run.
    */
@@ -200,6 +205,13 @@ export interface ApprovalRequest {
   summary: string;
   input?: string;
   ts: number;
+  /** An external action (confirm_external_action): what it would do, whole. */
+  external?: { kind: string; target: string; details: string };
+  /**
+   * Nobody waits for the answer any more: the CLI gave up on the call, the agent was stopped or ended, or Aivenue was
+   * restarted. Allowing it then lets the next request for the same through once; it records nothing as done.
+   */
+  abandoned?: boolean;
 }
 
 export interface ProviderProfile {
@@ -925,7 +937,7 @@ export interface AdvisorConfig {
   factRounds?: number;
 }
 
-/** An external action (push, PR, release…) the user denied. */
+/** An external action (push, PR, release…) that was not done: the user denied it, or did not answer in time (`missed`). */
 export interface DeniedAction {
   id: string;
   agentId: string;
@@ -935,6 +947,8 @@ export interface DeniedAction {
   /** What the user wrote when denying. */
   note?: string;
   ts: number;
+  /** Not denied: the user never answered before the workflow ended, or allowed it when no agent waited or asked again. */
+  missed?: 'unanswered' | 'late';
   /** The follow-up run started by "allow and continue". */
   continuedIn?: string;
 }
@@ -1005,8 +1019,11 @@ export interface WorkflowConfig {
   userTextNote?: string;
   /** The conversation this message belongs to (the id of its first workflow); one entry in the sidebar. */
   threadId?: string;
-  /** External actions the user approved in advance ("allow and continue" after a denial); each is used once. */
-  preApproved?: { kind: string; target: string; details: string }[];
+  /**
+   * External actions the user approved in advance ("allow and continue" after a denial); each is used once. `late`: allowed
+   * in this workflow when the agent (who) no longer waited; only for the same target.
+   */
+  preApproved?: { kind: string; target: string; details: string; late?: { agentId: string; ts: number; note?: string } }[];
   /** Goal verification after the code review (off unless enabled). */
   verify?: VerifyConfig;
   /** The project's long-term memory: read and write (default), read only, or not at all. */
@@ -1565,8 +1582,11 @@ export interface WorkflowRun {
   gpuLocks?: { gpus: number[]; agentId: string; since: number }[];
   /** Condition waits in progress (persisted, so a restart resumes them). */
   waits?: ConditionWait[];
-  /** Side-effect actions already done (approved external actions), so a resumed run does not repeat them. */
-  sideEffects?: { kind: string; target: string; details: string; agentId: string; ts: number }[];
+  /**
+   * Side-effect actions already done (approved external actions), so a resumed run does not repeat them. `unsure`: allowed
+   * when the agent's CLI may have given up on the call already, so it is not known whether it was done.
+   */
+  sideEffects?: { kind: string; target: string; details: string; agentId: string; ts: number; unsure?: boolean }[];
   /** The CI diagnosis Aivenue gathered with gh, when the request asked about failing GitHub PR checks (ciDiagnose.ts). */
   ci?: import('./ciDiagnose').CiDiagnosis;
   /** The unresolved PR review comments Aivenue read with gh, when the request asked to address them (prReviews.ts). */
@@ -1633,7 +1653,7 @@ export interface WorkflowRun {
   contextMuted?: string[];
   /** A compaction in progress (shared context or an agent), for the conversation view. */
   compacting?: { target: 'shared' | string; by?: string; startedAt: number };
-  /** External actions the user denied in this run (shown with "allow and continue"). */
+  /** External actions not done in this run: denied, or not answered in time (shown with "allow and continue"). */
   deniedActions?: DeniedAction[];
   /** Files agents changed outside the working folder and the extra folders (absolute paths, from their file tools). */
   outsideChanges?: string[];
@@ -1643,7 +1663,7 @@ export interface WorkflowRun {
   carriedSessions?: string[];
   /** Screenshots agents took with `capture_screenshot` (PNG files under <cwd>/.aivenue/screenshots). */
   screenshots?: { path: string; url: string; agentId: string; width: number; height: number; ts: number }[];
-  /** Actions waiting for the user's approval ("ask" permission level). */
+  /** Actions waiting for the user's approval, also those no agent waits for any more (`abandoned`). */
   approvals?: ApprovalRequest[];
   /** Worktree isolation: where the agents work and what happened to the result. */
   worktree?: { path: string; branch: string; baseCommit: string; repo: string; origCwd: string; cwd: string; state: 'active' | 'applied' | 'discarded' | 'kept'; note?: string };

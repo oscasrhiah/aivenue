@@ -72,7 +72,9 @@ function verificationBlock(v: Verification): string {
 }
 
 /** Actions already done in this workflow (or the one it resumes): never done twice. */
-export function doneEffectsBlock(effects: WorkflowRun['sideEffects']): string {
+export function doneEffectsBlock(all: WorkflowRun['sideEffects']): string {
+  // (One it is not sure about: confirm_external_action says so when it is asked for.)
+  const effects = all?.filter((e) => !e.unsure);
   if (!effects?.length) return '';
   return ['', 'ALREADY DONE IN THIS WORKFLOW (do not do these again; they changed something outside this computer):', ...effects.map((e) => `- ${e.kind} ${e.target}: ${e.details.slice(0, 200)}`)].join('\n');
 }
@@ -110,7 +112,7 @@ export function subagentBlock(sub: SubagentConfig, depth: number, available: { i
     '',
     'SUB-AGENTS: You may delegate self-contained sub-tasks to other AI agents with the Aivenue tools:',
     `- \`spawn_subagent\` {provider, title, task, mode?: "write"|"readonly", model?, effort?, retry_of?} starts one (title: a few words naming the task for the user) and returns a subagent_id immediately. Available providers: ${available.map(describe).join(', ')}. Leave model/effort out unless the task clearly needs a different one. When you start the same work again after a sub-agent failed or stopped, pass its subagent_id as retry_of (the user then sees it as another attempt of that work); never for new work.`,
-    '- `wait_subagent` {subagent_id} waits up to ~50 seconds and returns its status/result; call it again while it is still running. Its `result` is the sub-agent\'s own account and status "completed" only means it ended: before you rely on it, look at `checks_seen` (the checks Aivenue saw it run, and how they ended) and the files it changed. A long result comes in pages: `result_truncated` says how to read the next one.',
+    '- `wait_subagent` {subagent_id} waits and returns its status/result; call it again while it is still running. Its `result` is the sub-agent\'s own account and status "completed" only means it ended: before you rely on it, look at `checks_seen` (the checks Aivenue saw it run, and how they ended) and the files it changed. A long result comes in pages: `result_truncated` says how to read the next one.',
     '- `send_message` {to: subagent_id, message, kind?} reaches one while it runs: a correction, an answer, more to do. What it asks you comes with your next tool result (`wait_subagent` returns early for it): answer soon, it waits.',
     `- At most ${sub.maxConcurrent} sub-agents run at once. Give each a complete, specific task (it cannot see this conversation). Sub-agents share this working directory, so give parallel sub-agents disjoint files.`,
   ].join('\n');

@@ -9,7 +9,7 @@ import { Clamp } from './Clamp';
 import { SwitchProvider } from './RunTools';
 import { LiveFeed, Transcript, visible } from './Transcript';
 import { Approvals, permissionLabel } from './Safety';
-import { activityCounts, activityLabel, batchCounts, batchesOf, doingNow, isInternal, liveLine, noCheckRun, readableError, reworkLine, roundOf, talkOf, turnSummary, verdictWords, type Batch, type BatchState } from '../timeline';
+import { activityCounts, activityLabel, batchCounts, batchesOf, doingNow, isInternal, isLive, liveLine, noCheckRun, readableError, reworkLine, roundOf, talkOf, turnSummary, verdictWords, type Batch, type BatchState } from '../timeline';
 import { Talk } from './Talk';
 import { Markdown } from './Markdown';
 import { CopyButton } from './CopyButton';
@@ -729,9 +729,10 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
   const [showClosed, setShowClosed] = useState(false);
   const [taskOpen, setTaskOpen] = useState(false);
   const rework = reworkLine(t, run, agent);
-  const mine = (run.approvals ?? []).filter((a) => a.agentId === agent.id);
+  // While it is at work: a card still open after that is at the end of the chat (Chat.tsx).
+  const mine = isLive(agent) ? (run.approvals ?? []).filter((a) => a.agentId === agent.id) : [];
   const talk = talkOf(run, agent);
-  const now = liveLine(agent, events, mine.length, run.status === 'paused');
+  const now = liveLine(agent, events, mine.filter((a) => !a.abandoned).length, run.status === 'paused');
   const noteCount = (run.notes ?? []).filter((n) => n.agentId === agent.id).length;
   const internalCount = new Set(events.filter(isInternal).map((e) => e.seq)).size;
   const live = run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human';
@@ -1130,7 +1131,7 @@ function BatchRow({ run, b, providers, open, onToggle, parentLive }: { run: Work
       {/* What to do about it, while something still can be done here; once the work has ended, it is history. */}
       {b.state === 'blocked' && parentLive && a.failure?.action && <div className="batch-next muted small"><Ico i={CornerDownRight} size={14} /> {a.failure.action}</div>}
       {/* What waits for the user's OK is never behind the folded row: its own, and that of the agents it started. */}
-      {!open && <Approvals run={run} providers={providers} from={within} />}
+      {!open && <Approvals run={run} providers={providers} from={(id) => within(id) && isLive(run.agents[id])} />}
       {open && (
         <div className="batch-attempts">
           {b.attempts.map((x) => (

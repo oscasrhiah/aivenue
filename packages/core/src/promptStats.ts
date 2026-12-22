@@ -145,9 +145,9 @@ export function addObserved(t: ObservedTotals | undefined, u: TokenUsage): Obser
 /** When a workflow started, for how long it took: later by the time it lay interrupted or stopped before it was resumed. */
 export const startedAt = (run: Pick<WorkflowRun, 'createdAt' | 'timing'>) => run.createdAt + (run.timing?.idleMs ?? 0);
 
-/** Waiting on the user (a decision, an approval, a pause): counted apart from working time (A2). */
+/** Waiting on the user (a decision, an approval an agent waits for, a pause): counted apart from working time (A2). */
 export function trackWaiting(run: WorkflowRun, at: number) {
-  const waiting = !run.endedAt && (run.status === 'paused' || run.status === 'waiting_human' || !!run.approvals?.length);
+  const waiting = !run.endedAt && (run.status === 'paused' || run.status === 'waiting_human' || !!run.approvals?.some((a) => !a.abandoned));
   const t = (run.timing ??= { waitingMs: 0 });
   if (waiting && t.waitingSince === undefined) t.waitingSince = at;
   else if (!waiting && t.waitingSince !== undefined) {

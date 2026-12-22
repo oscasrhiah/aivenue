@@ -48,6 +48,8 @@ export const BUILTIN_PROVIDERS: ProviderSpec[] = [
       edit: [['--permission-mode', 'acceptEdits']],
     },
     approvals: { type: 'prompt-tool' },
+    // As MCP_TOOL_TIMEOUT above sets it.
+    toolTimeoutSec: 600,
     output: 'claude-stream',
     accounts: { env: 'CLAUDE_CONFIG_DIR', home: '~/.claude' },
     // The 5-hour and weekly plan limits, read with Claude Code's own sign-in.
@@ -92,6 +94,8 @@ export const BUILTIN_PROVIDERS: ProviderSpec[] = [
       // approval_policy="never" rejects MCP calls unless the server's tools are pre-approved
       ['-c', 'mcp_servers.{mcpName}.default_tools_approval_mode="approve"'],
     ],
+    // As tool_timeout_sec above sets it.
+    toolTimeoutSec: 600,
     // Codex keeps its OS sandbox even in full auto: writes are confined to the working folder.
     modes: {
       write: [['-c', 'sandbox_mode="workspace-write"'], ['-c', 'approval_policy="never"']],
@@ -266,6 +270,8 @@ export const BUILTIN_PROVIDERS: ProviderSpec[] = [
     approvals: { type: 'fallback', zh: 'Qwen Code 的 headless 模式無法逐項詢問：自動核准編輯，需要核准的指令會失敗', en: "Qwen Code headless can't ask per action: edits auto-approved, commands needing approval fail" },
     output: 'claude-stream',
     mcpServerExtra: { trust: true, timeout: 600000 },
+    // As the timeout above sets it.
+    toolTimeoutSec: 600,
     mcpHttpStyle: 'gemini',
     apiKey: {
       env: 'OPENAI_API_KEY',

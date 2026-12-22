@@ -34,8 +34,9 @@ function DeniedDetails({ details }: { details: string }) {
 }
 
 /**
- * External actions the user denied in this run. Once it has finished, each can be allowed after all: a follow-up
- * in the same folder does it (that one action goes through without asking again) and whatever was skipped.
+ * External actions not done in this run: the user denied them, or did not answer in time (each says which). Once it has
+ * finished, each can be allowed after all: a follow-up in the same folder does it (that one action goes through without
+ * asking again) and whatever was skipped.
  */
 export function DeniedActions({ run, providers }: { run: WorkflowRun; providers: ProviderInfo[] }) {
   const t = useT();
@@ -44,6 +45,14 @@ export function DeniedActions({ run, providers }: { run: WorkflowRun; providers:
   const list = run.deniedActions ?? [];
   if (!list.length) return null;
   const ended = !['running', 'paused', 'waiting_human'].includes(run.status);
+  // All of them denied: the title says it. Otherwise each one says why it was not done.
+  const mixed = list.some((d) => d.missed);
+  const why = (d: DeniedAction) =>
+    d.missed === 'unanswered'
+      ? t('工作流結束前沒有等到你的回覆', 'You had not answered before the workflow ended')
+      : d.missed === 'late'
+        ? t('你允許時 agent 已經沒有在等，之後也沒有再要求', 'No agent waited any more when you allowed it, and none asked again')
+        : t('你拒絕了', 'You denied it');
   const go = (d: DeniedAction) => {
     setBusy(d.id);
     setError(undefined);
@@ -57,7 +66,7 @@ export function DeniedActions({ run, providers }: { run: WorkflowRun; providers:
     <div className="denied-card">
       <div className="denied-head">
         <span className="denied-title">
-          <Ico i={Ban} /> {t(`被你拒絕的對外動作 · ${list.length}`, `External actions you denied · ${list.length}`)}
+          <Ico i={Ban} /> {mixed ? t(`沒有執行的對外動作 · ${list.length}`, `External actions not done · ${list.length}`) : t(`被你拒絕的對外動作 · ${list.length}`, `External actions you denied · ${list.length}`)}
         </span>
         <span className="muted small">{t('agent 沒有執行這些動作，也沒有改用其他方式繞過。', 'The agents did not do these, nor work around them.')}</span>
       </div>
@@ -74,6 +83,7 @@ export function DeniedActions({ run, providers }: { run: WorkflowRun; providers:
                 {agent ? providerName(providers, agent.provider) : ''}
                 {d.note ? ` · ${t('你的說明', 'Your note')}：${d.note}` : ''}
               </div>
+              {mixed && <div className="small">{why(d)}</div>}
               <DeniedDetails details={d.details} />
             </div>
             {d.continuedIn ? (

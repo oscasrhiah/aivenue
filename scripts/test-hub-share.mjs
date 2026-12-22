@@ -7,6 +7,8 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { test } from './lib/test-shard.mjs';
 import { build } from 'esbuild';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 
 /*
  * Every VS Code window shares one hub (packages/vscode/src/daemon.ts): one record of the chats, live in every window,
@@ -95,9 +97,9 @@ const uiDir = tmp('ui');
 fs.writeFileSync(path.join(uiDir, 'index.html'), '<html><head></head><body></body></html>');
 
 /** The shared VS Code hub, in this process (what daemon.ts starts in its own). */
-async function sharedHub(dir) {
+async function sharedHub(dir, over = {}) {
   const windows = new WindowRegistry();
-  const hub = await startHub({ uiDir, bridgePath: path.join(root, 'bridge.cjs'), dataDir: dir, version: 'test', secrets: windows.secretStore({}), hooks: windows.hooks(), windows });
+  const hub = await startHub({ uiDir, bridgePath: path.join(root, 'bridge.cjs'), dataDir: dir, version: 'test', secrets: windows.secretStore({}), hooks: windows.hooks(), windows, ...over });
   return { hub, windows, ep: { port: hub.port, token: hub.token, pid: process.pid, build: 'test', version: 'test', startedAt: Date.now() } };
 }
 
@@ -549,6 +551,97 @@ test('hub 關閉時，還沒存的用量一起寫進去（平常每秒存一次�
   await hub.close();
   const { days } = JSON.parse(fs.readFileSync(path.join(dir, 'usage.json'), 'utf8'));
   assert.deepEqual(Object.values(days.fake ?? {}).map((d) => d.runs), [1], id);
+});
+
+// ---------- the connection an agent's tool call waits on (/bridge/call, packages/bridge) ----------
+
+const PUSH = { kind: 'push', target: 'origin main', details: 'git push origin main' };
+/** The MCP bridge in its own process, as a CLI starts it, with the MCP SDK's client in the CLI's place. */
+async function bridgeOf(dir, env) {
+  const file = path.join(dir, 'bridge-under-test.cjs');
+  if (!fs.existsSync(file)) await build({ entryPoints: [path.join(root, 'packages/bridge/src/index.ts')], bundle: true, platform: 'node', format: 'cjs', outfile: file, logLevel: 'silent' });
+  const cli = new Client({ name: 'a-cli', version: '1' });
+  await cli.connect(new StdioClientTransport({ command: process.execPath, args: [file], env: { ...process.env, ...env } }));
+  return cli;
+}
+/** A workflow whose one agent runs `turn`; resolves with it once it completed. */
+async function runOne(hub, dir, turn) {
+  const done = { lastSeq: 1, exitCode: 0, resumed: false, finalText: 'done' };
+  let failed;
+  agents(hub, { turn: async (_n, opts, secret) => {
+    await turn(opts, [...hub.orchestrator.runs.values()].at(-1)).catch((e) => (failed = e));
+    await hub.orchestrator.callTool(secret, 'submit_work', { summary: 'done' });
+    return done;
+  } });
+  const cwd = path.join(dir, 'proj');
+  fs.mkdirSync(cwd, { recursive: true });
+  const run = hub.orchestrator.start(cfg(cwd));
+  await until(() => run.status !== 'running', 'the workflow to end');
+  if (failed) throw failed;
+  assert.equal(run.status, 'completed', run.error);
+  return run;
+}
+
+test('等你核准的工具呼叫：狀態與標頭馬上送出，之後定時送空白，連線不會因為等太久而斷；答案和錯誤照樣讀得到', async () => {
+  const dir = tmp('beat');
+  const { hub } = await sharedHub(dir, { callBeatMs: 40 });
+  try {
+    const got = {};
+    await runOne(hub, dir, async (opts, run) => {
+      const { AIVENUE_URL, AIVENUE_SESSION } = opts.bridge.env;
+      const post = (body) => fetch(`${AIVENUE_URL}/bridge/call`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-aivenue-session': AIVENUE_SESSION }, body });
+      setTimeout(() => hub.orchestrator.approve(run.id, run.approvals[0].id, 'allow'), 600);
+      const res = await post(JSON.stringify({ name: 'confirm_external_action', arguments: PUSH }));
+      got.early = [res.status, res.headers.get('content-type'), run.approvals.length];
+      got.body = await res.text();
+      got.unknown = await (await post(JSON.stringify({ name: 'no_such_tool' }))).json();
+      got.broken = await (await post('{')).json();
+      got.empty = await (await post('null')).json();
+    });
+    assert.deepEqual(got.early, [200, 'application/json', 1], 'the answer had begun while the user had not decided');
+    assert.match(got.body, /^ {3,}\{/);
+    assert.match(JSON.parse(got.body).text, /^approved/);
+    assert.match(got.unknown.error, /no_such_tool is not available/);
+    for (const k of ['broken', 'empty']) assert.ok(got[k].error, k);
+  } finally {
+    await hub.close();
+  }
+});
+
+test('CLI 取消等核准的呼叫（自己的時限到了），或它的 bridge 結束：hub 馬上知道沒有人在等，之後按的「允許」不記成已完成，再要求時直接通過', { timeout: 60_000 }, async () => {
+  const dir = tmp('cancel');
+  const { hub } = await sharedHub(dir);
+  try {
+    const got = {};
+    const run = await runOne(hub, dir, async (opts, run) => {
+      const cli = await bridgeOf(dir, opts.bridge.env);
+      const call = (args, options) => cli.callTool({ name: 'confirm_external_action', arguments: args }, undefined, options).then((r) => r.content[0].text, (e) => `failed: ${e.message}`);
+      try {
+        // As the MCP SDK does it when a CLI's time limit passes: it tells the server and goes on.
+        got.timedOut = await call(PUSH, { timeout: 500 });
+        await until(() => run.approvals[0]?.abandoned, 'the hub to notice', 5000);
+        hub.orchestrator.approve(run.id, run.approvals[0].id, 'allow');
+        got.recorded = run.sideEffects?.length ?? 0;
+        got.again = await call({ ...PUSH, details: 'Push now' });
+        // The CLI ends while another one waits.
+        void call({ kind: 'comment', target: 'o/r#1', details: 'Hi' });
+        await until(() => run.approvals.length, 'the second card');
+        got.waited = !!run.approvals[0].abandoned;
+      } finally {
+        await cli.close();
+      }
+      await until(() => run.approvals[0]?.abandoned, 'the hub to notice that the bridge ended', 5000);
+    });
+    assert.match(got.timedOut, /^failed: .*timed out/i);
+    assert.equal(got.recorded, 0);
+    assert.match(got.again, /^approved/);
+    assert.equal(got.waited, false);
+    // Recorded once it could be done, as the user had read it.
+    assert.deepEqual(run.sideEffects.map((e) => e.details), [PUSH.details]);
+    assert.deepEqual(run.deniedActions.map((d) => [d.kind, d.missed]), [['comment', 'unanswered']]);
+  } finally {
+    await hub.close();
+  }
 });
 
 test('操作只執行一次，hub 重新啟動之後也一樣（操作紀錄存在資料資料夾）', async () => {

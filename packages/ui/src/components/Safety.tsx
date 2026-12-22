@@ -326,7 +326,10 @@ export function SafetySection({ permission, isolation, providers, roleProviders,
   );
 }
 
-/** Actions waiting for the user's approval ("ask" level), those of the agents `from` accepts. */
+/**
+ * Actions waiting for the user's approval, those of the agents `from` accepts. One no agent waits for any more (its CLI
+ * gave up on the call, it was stopped, Aivenue was restarted) says so, with what "allow" does then.
+ */
 export function Approvals({ run, providers, from }: { run: WorkflowRun; providers: ProviderInfo[]; from: (agentId: string) => boolean }) {
   const t = useT();
   const [open, setOpen] = useState<string>();
@@ -347,6 +350,7 @@ export function Approvals({ run, providers, from }: { run: WorkflowRun; provider
             </button>
           )}
           {open === a.id && <pre className="approval-input">{a.input}</pre>}
+          {a.abandoned && <div className="small">{t('agent 已經沒有在等這個回覆。允許之後，下次要求同一個動作時會直接通過。', 'The agent no longer waits for this answer. If you allow it, the next request for the same action goes through without asking.')}</div>}
           <div className="row gap wrap">
             <button className="btn primary" onClick={() => decide(a.id, 'allow')}>
               {t('允許', 'Allow')}

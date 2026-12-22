@@ -5032,6 +5032,515 @@ test('核准的結果是 CLI 要讀的 JSON：等著交給 agent 的訊息不接
   assert.match(got.next.mail, /Port 3001 is taken/);
 });
 
+// ---------- 核准來得太晚：agent 已經沒有在等 ----------
+
+const PUSH = { kind: 'push', target: 'origin main', details: 'git push origin main' };
+const orSoon = (p, ms = 3000) => {
+  let timer;
+  return Promise.race([p, new Promise((r) => (timer = setTimeout(r, ms, 'still waiting')))]).finally(() => clearTimeout(timer));
+};
+/** A call whose CLI gives up on it while the user has not decided: what the call said, and its card. */
+const giveUp = async (o, secret, tool, args) => {
+  const run = [...o.runs.values()].at(-1);
+  const had = new Set((run.approvals ?? []).map((a) => a.id));
+  const cli = new AbortController();
+  const call = o.callTool(secret, tool, args, cli.signal).catch((e) => `refused: ${e.message}`);
+  const card = await until(() => run.approvals?.find((a) => !had.has(a.id)));
+  cli.abort();
+  return { said: await orSoon(call), card, run };
+};
+
+test('對外動作等你核准時 agent 不等了：呼叫立刻結束，不算拒絕；之後按「允許」不記成已完成，agent 會被告知，下一次同樣的要求直接通過，只有一次', async () => {
+  const { orch, cwd } = setup();
+  const got = {};
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret) => {
+        const { said, card, run } = await giveUp(o, secret, 'confirm_external_action', PUSH);
+        got.said = said;
+        got.card = run.approvals.map((a) => [a.abandoned, a.external]);
+        // The agent works on: that is not time spent waiting for the user.
+        got.counted = run.timing.waitingSince;
+        o.approve(run.id, card.id, 'allow');
+        got.allowed = [run.approvals.length, run.sideEffects?.length ?? 0, run.deniedActions?.length ?? 0];
+        got.next = await o.callTool(secret, 'list_agents', {});
+        // Worded anew, the same kind of action on the same target.
+        got.again = await orSoon(o.callTool(secret, 'confirm_external_action', { ...PUSH, details: 'Push 2 commits' }));
+        got.done = (run.sideEffects ?? []).map((e) => e.details);
+        const third = o.callTool(secret, 'confirm_external_action', { ...PUSH, details: 'Push 1 more commit' });
+        await until(() => run.approvals.length);
+        o.approve(run.id, run.approvals[0].id, 'deny', 'not now');
+        got.third = await third;
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const r = await settle(orch, orch.start(withSubs(cwd)).id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.match(got.said, /^No answer from the user yet[\s\S]*do not do it now/);
+  assert.deepEqual(got.card, [[true, PUSH]]);
+  assert.equal(got.counted, undefined);
+  assert.deepEqual(got.allowed, [0, 0, 0]);
+  assert.match(got.next, /AIVENUE NOTICE:\nThe user has now allowed[^\n]*push origin main/);
+  // It may do what the user read, not whatever it asks for now; that is what is recorded.
+  assert.match(got.again, /^approved\. The user allowed this: push origin main: "git push origin main"\. Do exactly that/);
+  assert.deepEqual(got.done, ['git push origin main']);
+  assert.match(got.third, /^denied: not now/);
+  assert.deepEqual(r.deniedActions.map((d) => [d.details, d.note, d.missed]), [['Push 1 more commit', 'not now', undefined]]);
+  assert.equal(r.log.filter((l) => l.text.startsWith('你拒絕了')).length, 1);
+});
+
+test('手動核准的指令、派出子 agent、向其他角色提問，agent 不等了：什麼都不做，也不算拒絕；之後的「允許」讓同一個要求直接通過一次，「拒絕」只收掉卡片', async () => {
+  const { orch, cwd } = setup({ ids: roleIds });
+  const got = {};
+  const asks = {
+    approval_prompt: { tool_name: 'Bash', input: { command: 'npm run build' } },
+    spawn_subagent: { provider: 'fake2', task: 'Check the ports' },
+    send_message: { to: 'planner', message: 'Which port?' },
+  };
+  fakeAgents(orch, {
+    answer: [async () => ended('3001')],
+    executor: [
+      async (o, secret) => {
+        for (const [tool, args] of Object.entries(asks)) {
+          const { said, card, run } = await giveUp(o, secret, tool, args);
+          const helpers = Object.values(run.agents).filter((a) => a.parentId).length;
+          const row = (got[tool] = { said, helpers, open: run.approvals.map((a) => a.abandoned) });
+          o.approve(run.id, card.id, 'allow');
+          row.next = await orSoon(o.callTool(secret, tool, args).then((s) => s.split('\n\n')[0]));
+          row.cards = run.approvals.length;
+          // (Only once: the same is asked about again. "Deny" closes the card, and that is all.)
+          const last = await giveUp(o, secret, tool, args);
+          o.approve(run.id, last.card.id, 'deny');
+          row.closed = [run.approvals.length, run.deniedActions?.length ?? 0];
+        }
+        await o.callTool(secret, 'submit_work', { summary: 'done' }).catch(() => undefined);
+      },
+    ],
+  });
+  const r = await settle(orch, orch.start(withRoles(cwd, { permission: 'ask', subagents: { enabled: true, allowed: ['fake2'], maxDepth: 1, maxConcurrent: 4 } })).id);
+  const no = /No answer from the user yet/;
+  const prompt = JSON.parse(got.approval_prompt.said);
+  assert.equal(prompt.behavior, 'deny');
+  assert.match(prompt.message, no);
+  for (const tool of ['spawn_subagent', 'send_message']) assert.match(got[tool].said, no, tool);
+  assert.deepEqual([got.approval_prompt.helpers, got.spawn_subagent.helpers, got.send_message.helpers], [0, 0, 1], 'nothing was started for them');
+  assert.deepEqual(JSON.parse(got.approval_prompt.next), { behavior: 'allow', updatedInput: { command: 'npm run build' } });
+  assert.equal(JSON.parse(got.spawn_subagent.next).status, 'running');
+  assert.equal(JSON.parse(got.send_message.next).status, 'answered');
+  for (const row of Object.values(got)) assert.deepEqual([row.open, row.cards, row.closed], [[true], 0, [0, 0]]);
+  // Three denials of the user's, none for the calls that ended by themselves.
+  assert.equal(r.log.filter((l) => l.text.startsWith('你拒絕了')).length, 3);
+});
+
+test('同一個 agent 再要求同一個動作：接回原本那張核准卡，「允許」送得到它；說法變了就換成新的一張，按到舊的不會算數；同一時間要求內容不同的，各有各的卡片', async () => {
+  const { orch, cwd } = setup();
+  const got = {};
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret) => {
+        const first = await giveUp(o, secret, 'confirm_external_action', PUSH);
+        const { run } = first;
+        const ask = (details, signal) => o.callTool(secret, 'confirm_external_action', { ...PUSH, details }, signal);
+        // The very same: the same card, heard again. Given up on again, it waits for nobody again.
+        const cli = new AbortController();
+        const same = ask(PUSH.details, cli.signal);
+        got.same = run.approvals.map((a) => [a.id === first.card.id, !!a.abandoned]);
+        cli.abort();
+        await orSoon(same);
+        const again = ask('Push 2 commits');
+        got.cards = run.approvals.map((a) => [a.id === first.card.id, !!a.abandoned, a.external?.details]);
+        assert.throws(() => o.approve(run.id, first.card.id, 'allow'), /失效/);
+        const twice = ask('Push 2 commits');
+        const other = ask('Push the tags');
+        got.open = run.approvals.map((a) => a.external?.details);
+        o.approve(run.id, run.approvals[0].id, 'allow');
+        got.both = await Promise.all([orSoon(again), orSoon(twice)]);
+        o.approve(run.id, run.approvals.at(-1).id, 'deny');
+        got.other = await orSoon(other);
+        got.done = (run.sideEffects ?? []).map((e) => e.details);
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const r = await settle(orch, orch.start(withSubs(cwd)).id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual(got.same, [[true, false]]);
+  assert.deepEqual(got.cards, [[false, false, 'Push 2 commits']]);
+  assert.deepEqual(got.open, ['Push 2 commits', 'Push the tags']);
+  for (const s of got.both) assert.match(s, /^approved/);
+  assert.match(got.other, /^denied/);
+  assert.deepEqual(got.done, ['Push 2 commits']);
+});
+
+test('同一個 PR 上的兩則留言是兩件事：沒等到回覆的各留一張卡片，允許其中一則只讓那一則通過；你收掉的那一則再要求時照樣要問', async () => {
+  const { orch, cwd } = setup();
+  const got = {};
+  const say = (details) => ({ kind: 'comment', target: 'o/r#12', details });
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret) => {
+        const a = await giveUp(o, secret, 'confirm_external_action', say('Fixed the typo'));
+        const { run } = a;
+        const b = await giveUp(o, secret, 'confirm_external_action', say('Will not change the API'));
+        got.cards = run.approvals.map((x) => x.external.details);
+        o.approve(run.id, a.card.id, 'allow');
+        o.approve(run.id, b.card.id, 'deny');
+        const second = o.callTool(secret, 'confirm_external_action', say('Will not change the API'));
+        got.asked = run.approvals.map((x) => x.external.details);
+        o.approve(run.id, run.approvals[0].id, 'deny');
+        got.b = await orSoon(second);
+        got.a = await orSoon(o.callTool(secret, 'confirm_external_action', say('Fixed the typo')));
+        // Asked again before it was told: its "approved" does not come with a call to ask once more.
+        const c = await giveUp(o, secret, 'confirm_external_action', say('Thanks'));
+        o.approve(run.id, c.card.id, 'allow');
+        got.c = await orSoon(o.callTool(secret, 'confirm_external_action', say('Thanks')));
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const r = await settle(orch, orch.start(withSubs(cwd)).id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual(got.cards, ['Fixed the typo', 'Will not change the API']);
+  assert.deepEqual(got.asked, ['Will not change the API']);
+  assert.match(got.b, /^denied/);
+  assert.match(got.a, /^approved/);
+  assert.equal(got.c, 'approved. Go ahead with exactly what you described.');
+  assert.deepEqual(r.sideEffects.map((e) => e.details), ['Fixed the typo', 'Thanks']);
+});
+
+test('agent 結束後，它沒等到回覆的對外動作卡片留著，下一輪的 agent 再要求時接手同一張；指令的核准卡跟著 agent 收掉；停下 agent（你插話）也算不再等', async () => {
+  const { orch, cwd } = setup({ resumable: true });
+  const got = {};
+  let id;
+  const cards = () => orch.runs.get(id).approvals?.map((a) => `${a.external?.details ?? a.summary}${a.abandoned ? ' (no one waits)' : ''}`);
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => {
+        // Both are being asked when the user writes: the turn is stopped.
+        o.callTool(secret, 'confirm_external_action', PUSH).then((s) => (got.push = s));
+        o.callTool(secret, 'approval_prompt', { tool_name: 'Bash', input: { command: 'npm test' } }).then((s) => (got.bash = s));
+        await until(() => cards()?.length === 2);
+        setTimeout(() => o.interject(id, 'Use dark mode'), 20);
+        const cut = await cutOff(a, 's1');
+        got.stopped = cards();
+        return cut;
+      },
+      async (o, secret) => {
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+        return ended('done', { sessionId: 's1' });
+      },
+      async (o, secret) => {
+        const again = o.callTool(secret, 'confirm_external_action', { ...PUSH, details: 'Push now' });
+        got.second = cards();
+        got.owner = orch.runs.get(id).approvals.map((x) => orch.runs.get(id).agents[x.agentId].round);
+        o.approve(id, orch.runs.get(id).approvals[0].id, 'allow');
+        got.again = await orSoon(again);
+        await o.callTool(secret, 'submit_work', { summary: 'pushed' });
+      },
+    ],
+    code_reviewer: [
+      async (o, secret) => {
+        got.review = cards();
+        await o.callTool(secret, 'submit_review', { verdict: 'revise', summary: 'no', issues: [{ id: 'R1', severity: 'major', title: 'x' }] });
+      },
+      defaults.code_reviewer,
+    ],
+  });
+  id = orch.start(config(cwd, { verify: undefined, permission: 'ask', plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id;
+  const r = await settle(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual(got.stopped, ['git push origin main (no one waits)', 'npm test (no one waits)']);
+  assert.match(got.push, /No answer from the user yet/);
+  assert.match(JSON.parse(got.bash).message, /No answer from the user yet/);
+  assert.deepEqual(got.review, ['git push origin main (no one waits)']);
+  assert.deepEqual([got.second, got.owner], [['Push now'], [2]]);
+  assert.match(got.again, /^approved/);
+  assert.deepEqual(r.deniedActions ?? [], []);
+});
+
+test('工作流結束時沒等到回覆、或太晚才允許的對外動作：都列在沒有執行的對外動作並註明原因，你收掉的不列；「改成允許並繼續」開的對話直接通過並記成已完成', async () => {
+  const { orch, cwd } = setup();
+  const got = {};
+  const comment = { kind: 'comment', target: 'o/r#1', details: 'Fixed in v2' };
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret) => {
+        await giveUp(o, secret, 'confirm_external_action', PUSH);
+        const late = await giveUp(o, secret, 'confirm_external_action', comment);
+        o.approve(late.run.id, late.card.id, 'allow');
+        const closed = await giveUp(o, secret, 'confirm_external_action', { kind: 'issue', target: 'o/r', details: 'Open an issue' });
+        o.approve(closed.run.id, closed.card.id, 'deny');
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+      async (o, secret, a) => {
+        got.prompt = a.prompt;
+        got.push = await orSoon(o.callTool(secret, 'confirm_external_action', PUSH));
+        await o.callTool(secret, 'submit_work', { summary: 'pushed' });
+      },
+      async (o, secret) => {
+        got.elsewhere = await orSoon(o.callTool(secret, 'confirm_external_action', { kind: 'comment', target: 'o/r#2', details: 'Done' }));
+        await o.callTool(secret, 'submit_work', { summary: 'said' });
+      },
+    ],
+  });
+  const r = await settle(orch, orch.start(withSubs(cwd)).id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual([r.approvals, r.sideEffects ?? [], r.config.preApproved ?? []], [[], [], []]);
+  const [a, b] = [...r.deniedActions].sort((x, y) => (x.kind < y.kind ? 1 : -1));
+  const { id: _a, ts: _t, agentId, ...push } = a;
+  assert.deepEqual(push, { ...PUSH, missed: 'unanswered' });
+  assert.ok(r.agents[agentId]);
+  assert.deepEqual([b.kind, b.target, b.details, b.missed, b.note], ['comment', 'o/r#1', 'Fixed in v2', 'late', undefined]);
+  assert.equal(r.deniedActions.length, 2);
+
+  const next = await settle(orch, orch.continueDenied(r.id, a.id));
+  assert.equal(next.status, 'completed', next.error);
+  assert.equal(got.push, 'approved. Go ahead with exactly what you described.');
+  assert.deepEqual(next.sideEffects.map((e) => [e.kind, e.target]), [['push', 'origin main']]);
+  assert.equal(r.deniedActions.find((d) => d.id === a.id).continuedIn, next.id);
+  // The user denied nothing: the follow-up does not say so in their name.
+  assert.match(next.config.goal, /推送：origin main/);
+  assert.doesNotMatch(`${next.config.goal} ${next.config.userText} ${next.config.userTextNote}`, /拒絕|denied/);
+  // One that then asks for something else of the kind: it may do what the user allowed, and only that is recorded.
+  const other = await settle(orch, orch.continueDenied(r.id, b.id));
+  assert.match(got.elsewhere, /^approved\. The user allowed this: comment o\/r#1: "Fixed in v2"\. Do exactly that; for anything else ask again\.$/);
+  assert.deepEqual(other.sideEffects.map((e) => [e.kind, e.target, e.details]), [['comment', 'o/r#1', 'Fixed in v2']]);
+});
+
+test('停止時還沒回覆或太晚才允許的對外動作也列出；接續後回到卡片與「允許一次」，agent 再要求就接上，不再留在清單', async () => {
+  const { orch, cwd } = setup();
+  const got = {};
+  const comment = { kind: 'comment', target: 'o/r#1', details: 'Fixed in v2' };
+  let id;
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => {
+        const late = await giveUp(o, secret, 'confirm_external_action', comment);
+        o.approve(id, late.card.id, 'allow');
+        o.callTool(secret, 'confirm_external_action', PUSH).catch(() => undefined);
+        await until(() => o.runs.get(id).approvals.length);
+        got.asked = true;
+        return cutOff(a, 's1');
+      },
+      async (o, secret) => {
+        const run = o.runs.get(id);
+        got.resumed = [run.approvals.map((x) => [x.external.kind, x.abandoned]), run.deniedActions.length];
+        got.comment = await orSoon(o.callTool(secret, 'confirm_external_action', comment));
+        const push = o.callTool(secret, 'confirm_external_action', PUSH);
+        got.cards = run.approvals.length;
+        o.approve(id, run.approvals[0].id, 'allow');
+        got.push = await orSoon(push);
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  id = orch.start(withSubs(cwd)).id;
+  await until(() => got.asked);
+  orch.cancel(id);
+  const stopped = await finished(orch, id);
+  assert.equal(stopped.status, 'cancelled');
+  assert.deepEqual(stopped.deniedActions.map((d) => [d.kind, d.missed]).sort(), [['comment', 'late'], ['push', 'unanswered']]);
+  assert.ok(!stopped.log.some((l) => l.text.startsWith('你拒絕了')));
+  orch.resumeInterrupted(id);
+  const r = await finished(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual(got.resumed, [[['push', true]], 0]);
+  assert.match(got.comment, /^approved/);
+  assert.equal(got.cards, 1);
+  assert.match(got.push, /^approved/);
+  assert.deepEqual(r.deniedActions, []);
+  assert.deepEqual(r.sideEffects.map((e) => e.kind), ['comment', 'push']);
+});
+
+test('等你核准時 Aivenue 重新啟動：對外動作的卡片還在也按得動，允許後接續的 agent 直接通過，沒按就接回同一張；指令的核准卡和舊版存的卡片收掉；改送新訊息時移到清單', async () => {
+  for (const then of ['allow', 'allowed before', 'wait', 'old', 'message', 'edited']) {
+    const first = setup();
+    const got = {};
+    const cli = new AbortController();
+    let ready;
+    const asked = new Promise((res) => (ready = res));
+    fakeAgents(first.orch, {
+      executor: [
+        async (o, secret) => {
+          o.callTool(secret, 'approval_prompt', { tool_name: 'Bash', input: { command: 'npm test' } });
+          o.callTool(secret, 'confirm_external_action', PUSH, cli.signal);
+          ready();
+          await new Promise(() => {});
+        },
+      ],
+    });
+    const id = first.orch.start(withSubs(first.cwd, { permission: 'ask' })).id;
+    await asked;
+    if (then === 'allowed before') {
+      cli.abort();
+      first.orch.approve(id, first.orch.runs.get(id).approvals.find((a) => a.abandoned).id, 'allow');
+    }
+    const saved = structuredClone(first.orch.runs.get(id));
+    assert.equal(saved.approvals.length, then === 'allowed before' ? 1 : 2);
+    // A standing permission is said in the conversation.
+    assert.equal(saved.log.filter((l) => l.chat && /^你允許了：.*推送：origin main，下次要求時會直接通過$/.test(l.text)).length, then === 'allowed before' ? 1 : 0);
+    if (then === 'old') for (const a of saved.approvals) delete a.external;
+    first.orch.d.store.saveNow(saved);
+    first.orch.d.store.freeze([]);
+    const { orch } = setup({ dir: first.dir });
+    fakeAgents(orch, {
+      executor: [
+        async (o, secret) => {
+          const run = [...o.runs.values()].at(-1);
+          const call = o.callTool(secret, 'confirm_external_action', PUSH);
+          await new Promise((res) => setTimeout(res, 50));
+          got.cards = run.approvals.map((a) => [a.id, !!a.abandoned]);
+          for (const a of run.approvals) o.approve(run.id, a.id, 'allow');
+          got.said = await orSoon(call);
+          await o.callTool(secret, 'submit_work', { summary: 'done' });
+        },
+      ],
+    });
+    const run = orch.runs.get(id);
+    const push = saved.approvals.find((a) => a.external)?.id;
+    assert.deepEqual(run.approvals.map((a) => [a.id, a.abandoned]), push ? [[push, true]] : [], then);
+    if (then === 'message' || then === 'edited') {
+      const next = await settle(orch, then === 'message' ? orch.start(withSubs(first.cwd, { continueFrom: id })).id : await orch.editAndResend(id, 'another goal'));
+      assert.equal(next.status, 'completed', next.error);
+      assert.deepEqual([run.approvals, run.deniedActions.map((d) => [d.kind, d.missed])], [[], [['push', 'unanswered']]]);
+      continue;
+    }
+    if (then === 'allow') orch.approve(id, push, 'allow');
+    assert.deepEqual(orch.autoResume(), [id]);
+    const r = await settle(orch, id);
+    assert.equal(r.status, 'completed', r.error);
+    if (then.startsWith('allow')) assert.deepEqual(got.cards, [], 'it went through without another card');
+    else assert.deepEqual(got.cards.map((c) => [c[0] === push, c[1]]), [[then === 'wait', false]]);
+    assert.match(got.said, /^approved/, then);
+    assert.deepEqual([r.sideEffects.length, r.deniedActions ?? []], [1, []], then);
+  }
+});
+
+test('CLI 放棄等待卻沒有通知：寫明時限的，時限到之前就結束呼叫並告訴 agent 還沒有回覆；沒寫的，過了一分鐘又繼續說話才算不等了；允許晚到、不確定 agent 有沒有收到的，再問時請它先確認有沒有做過，其餘照舊不重做', async () => {
+  const ask = async (timeout, body) => {
+    const { orch, cwd } = setup({ registry: { get: (id) => ({ ...spec(id), toolTimeoutSec: timeout }) } });
+    fakeAgents(orch, {
+      executor: [
+        async (o, secret, a) => {
+          await body(o, secret, a, [...o.runs.values()].at(-1));
+          await o.callTool(secret, 'submit_work', { summary: 'done' });
+        },
+      ],
+    });
+    const r = await settle(orch, orch.start(withSubs(cwd)).id);
+    assert.equal(r.status, 'completed', r.error);
+  };
+  const real = Date.now;
+  /** The agent speaks, `later` ms from now. */
+  const speaks = (a, later) => {
+    Date.now = () => real() + later;
+    try {
+      a.onEvent({ seq: 1, ts: real(), kind: 'message', text: 'Going on.' }, false);
+    } finally {
+      Date.now = real;
+    }
+  };
+  await ask(3, async (o, secret, _a, run) => {
+    assert.match(await orSoon(o.callTool(secret, 'confirm_external_action', PUSH)), /^No answer from the user yet/);
+    assert.deepEqual(run.approvals.map((x) => x.abandoned), [true]);
+  });
+  await ask(undefined, async (o, secret, a, run) => {
+    const call = o.callTool(secret, 'confirm_external_action', PUSH);
+    speaks(a, 30_000);
+    assert.deepEqual(run.approvals.map((x) => !!x.abandoned), [false]);
+    // A patient CLI: over a minute, and nothing says it went on.
+    assert.equal(await orSoon(call, 100), 'still waiting');
+    speaks(a, 61_000);
+    assert.match(await orSoon(call), /^No answer from the user yet/);
+    assert.deepEqual(run.approvals.map((x) => x.abandoned), [true]);
+    // Allowed while the call was surely read: done, also for the same agent (it may have been moved to another provider since).
+    const push = () => o.callTool(secret, 'confirm_external_action', PUSH);
+    const again = push();
+    o.approve(run.id, run.approvals[0].id, 'allow');
+    assert.match(await again, /^approved/);
+    assert.match(await push(), /^already done earlier[\s\S]*do not do it again/);
+    // Allowed after more than a minute, the connection still open: nobody can tell whether the CLI still read it.
+    const say = (details) => o.callTool(secret, 'confirm_external_action', { kind: 'comment', target: 'o/r#1', details });
+    const patient = say('Hi');
+    Date.now = () => real() + 61_000;
+    o.approve(run.id, run.approvals[0].id, 'allow');
+    assert.match(await patient.finally(() => (Date.now = real)), /^approved/);
+    assert.match(await say('Hi'), /^The user allowed this at [\s\S]*not known whether it was done[\s\S]*Check first/);
+    assert.match(await say('Hi'), /^already done earlier/, 'that answer was read');
+  });
+});
+
+test('等待的工具一次等多久照 CLI 的時限：10 分鐘的等 4 分鐘，沒寫的照舊 50 到 55 秒；agent 不等了就立刻結束，通知留給下一個結果', async () => {
+  const at = (toolTimeoutSec) => setup({ registry: { get: (id) => ({ ...spec(id), toolTimeoutSec }) } });
+  const ms = (t, margin) => at(t).orch.waitMs({ provider: 'fake' }, margin) / 1000;
+  assert.deepEqual([ms(600), ms(600, 5), ms(undefined), ms(undefined, 5), ms(90), ms('x'), ms(-1), ms(3)], [240, 240, 50, 55, 80, 50, 50, 1]);
+
+  const got = {};
+  const { orch, cwd } = at(12);
+  const never = `"${process.execPath}" -e "process.exit(1)"`;
+  const timed = async (p) => {
+    const t = Date.now();
+    const said = await orSoon(p, 8000);
+    return { said, ms: Date.now() - t };
+  };
+  fakeAgents(orch, {
+    subagent: [async (o, secret, a) => cutOff(a, 'sub')],
+    executor: [
+      async (o, secret) => {
+        const { subagent_id } = JSON.parse(await o.callTool(secret, 'spawn_subagent', { provider: 'fake2', task: 'Wait' }));
+        got.sub = await timed(o.callTool(secret, 'wait_subagent', { subagent_id }));
+        got.wait = await timed(o.callTool(secret, 'wait_for', { check: never, interval_sec: 60 }));
+        // Waiting does not count as "no progress", as calling again every 50 s did not.
+        got.quiet = Date.now() - [...o.runs.values()][0].lastProgressAt;
+        // The CLI gives up on a wait: it ends, and what was to come with its result comes with the next one.
+        o.notify(Object.values([...o.runs.values()][0].agents).find((x) => x.role === 'executor').id, 'KEPT');
+        const cli = new AbortController();
+        setTimeout(() => cli.abort(), 200);
+        got.cut = await timed(o.callTool(secret, 'wait_subagent', { subagent_id }, cli.signal));
+        got.next = await o.callTool(secret, 'list_agents', {});
+        await o.callTool(secret, 'stop_subagent', { subagent_id });
+        await o.callTool(secret, 'submit_work', { summary: 'done' }).catch(() => undefined);
+      },
+    ],
+  });
+  await settle(orch, orch.start(withSubs(cwd)).id);
+  for (const k of ['sub', 'wait']) assert.ok(got[k].ms >= 1500 && got[k].ms < 6000, `${k}: ${got[k].ms} ms`);
+  assert.equal(JSON.parse(got.sub.said).status, 'running');
+  assert.equal(JSON.parse(got.wait.said).status, 'waiting');
+  assert.ok(got.quiet < 1000, `${got.quiet} ms without progress`);
+  assert.ok(got.cut.ms < 1500 && !got.cut.said.includes('KEPT'), `${got.cut.ms} ms: ${got.cut.said}`);
+  assert.match(got.next, /KEPT/);
+});
+
+test('過了一分鐘才有的結果：CLI 讓工具跑 10 分鐘的，照樣帶上給 agent 的通知；沒寫時限的，留給下一個結果', async () => {
+  for (const [toolTimeoutSec, carried] of [[600, true], [undefined, false]]) {
+    const { orch, cwd } = setup({ registry: { get: (id) => ({ ...spec(id), toolTimeoutSec }) } });
+    const got = {};
+    const real = Date.now;
+    fakeAgents(orch, {
+      executor: [
+        async (o, secret) => {
+          o.notify(Object.values([...o.runs.values()][0].agents)[0].id, 'KEPT');
+          // Held up a moment, which the clock takes for a minute.
+          o.runTool = async function (...a) {
+            delete this.runTool;
+            const text = await this.runTool(...a);
+            Date.now = () => real() + 61_000;
+            return text;
+          };
+          got.late = await o.callTool(secret, 'list_agents', {}).finally(() => (Date.now = real));
+          got.next = await o.callTool(secret, 'list_agents', {});
+          await o.callTool(secret, 'submit_work', { summary: 'done' });
+        },
+      ],
+    });
+    const r = await settle(orch, orch.start(withSubs(cwd)).id);
+    assert.equal(r.status, 'completed', r.error);
+    assert.deepEqual([got.late.includes('KEPT'), got.next.includes('KEPT')], [carried, !carried], String(toolTimeoutSec));
+  }
+});
+
 test('重新啟動後接續：檔案清單仍包含中斷前改的檔案；已不在的檔案，預覽說明原因', async () => {
   const first = setup();
   fs.writeFileSync(path.join(first.cwd, 'old.txt'), 'there before');
