@@ -14,9 +14,24 @@ const NO_HOOKS = path.join(os.tmpdir(), `aivenue-no-hooks-${randomBytes(8).toStr
  * these overrides keep git from running programs named there (fsmonitor, hooks, external diff, textconv).
  * Filter drivers can't be switched off this way, so callers also check gitStamp() is unchanged.
  */
-export function safeGit(cwd: string, args: string[], opts: { timeoutMs?: number; input?: string } = {}): Promise<CaptureResult> {
+export function safeGit(cwd: string, args: string[], opts: { timeoutMs?: number; input?: string; env?: Record<string, string>; encoding?: BufferEncoding } = {}): Promise<CaptureResult> {
   const harden = ['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'diff.external=', '-c', 'core.pager=cat', '--no-pager'];
-  return capture('git', [...harden, ...args], { cwd, timeoutMs: opts.timeoutMs ?? 120000, input: opts.input, env: { GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' } });
+  return capture('git', [...harden, ...args], { cwd, timeoutMs: opts.timeoutMs ?? 120000, input: opts.input, encoding: opts.encoding, env: { GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', ...opts.env } });
+}
+
+/**
+ * The switches that turn off every filter program the configuration names (Git LFS and others), for looking only: git
+ * then takes a file as it is, runs nothing, and writes nothing beside the repository's own files. Git runs them in more
+ * places than `git add` (comparing a file changed in the same moment as the index, too), so they go on each such call.
+ */
+export async function noFilters(cwd: string): Promise<string[]> {
+  const r = await safeGit(cwd, ['config', '--name-only', '-z', '--get-regexp', '^filter\\.']);
+  // (1: there are none.) Not read, they could not be turned off either.
+  if (r.code !== 0 && r.code !== 1) throw new Error(r.error ?? (r.stderr.trim() || L('git 沒有完成', 'git did not finish')));
+  const names = new Set(r.stdout.split('\0').filter(Boolean).map((k) => k.slice(0, k.lastIndexOf('.'))));
+  // Git reads `-c name=value` up to the first "=": such a name could not be turned off.
+  if ([...names].some((n) => n.includes('='))) throw new Error(L('git 設定裡有名稱特殊的篩選程式，為了安全不執行 git', 'The git configuration names a filter program that cannot be turned off, so Aivenue does not run git'));
+  return [...names].flatMap((n) => ['clean=', 'smudge=', 'process=', 'required=false'].flatMap((v) => ['-c', `${n}.${v}`]));
 }
 
 /**
@@ -120,7 +135,7 @@ export async function createWorktree(cwd: string, dataDir: string, runId: string
  * The worktree's `.git` link must still point into the user's repository; an agent could otherwise
  * redirect it to a planted git folder whose config runs programs when Aivenue calls git there.
  */
-function assertIntact(wt: Pick<Worktree, 'path' | 'repo'>): void {
+export function assertIntact(wt: Pick<Worktree, 'path' | 'repo'>): void {
   let link = '';
   try {
     if (fs.lstatSync(path.join(wt.path, '.git')).isFile()) link = fs.readFileSync(path.join(wt.path, '.git'), 'utf8');

@@ -1196,6 +1196,58 @@ export interface OutputFile {
   emptied?: boolean;
   /** When it was last written, as compared: a picture drawn again is loaded again. */
   mtime?: number;
+  /** What was there when the workflow started is kept, so 還原 can bring it back; or it was brought back (changes.ts). */
+  restore?: 'can' | 'done';
+}
+
+/** A file of a comparison between two states of a folder (changes.ts). `from`: its name before, when it was renamed. */
+export interface ChangedFile {
+  path: string;
+  from?: string;
+  status: 'added' | 'modified' | 'deleted' | 'renamed';
+  /** Lines added and removed; none for a picture or another binary file. */
+  add?: number;
+  del?: number;
+}
+
+/** What is shown of one file's changes (changes.ts). */
+export interface FileChange {
+  /** The changed lines with a few around them: hunks of a unified diff, each line starting with a space, + or -. */
+  diff?: string;
+  /** Lines added and removed, also those not shown. */
+  add?: number;
+  del?: number;
+  /** Why there are no lines to show, or that not all of them are here. */
+  note?: string;
+  /** There is no comparison for this file (`note` says why): its content is shown as before. */
+  none?: boolean;
+  /** The file was changed again after the workflow ended: what is shown is how the workflow left it. */
+  later?: boolean;
+}
+
+/** A row of the list of files, as 還原 is asked for it (no row: the whole list). */
+export type RestoreRow = Pick<OutputFile, 'path' | 'status' | 'count'>;
+
+/** What 還原 would do. */
+export interface RestorePlan {
+  /** Files that would change. */
+  files: number;
+  /** Of these, the ones changed again since the workflow ended (by the user, or by a later message): asked about by name. */
+  later: string[];
+  /** Files that cannot be brought back exactly; they are left alone. */
+  cannot: { path: string; why: string }[];
+  /** The workflow was cut off, so it is not known whether they were changed since. */
+  unsure?: boolean;
+  /** Another workflow that worked in the same folder at the same time: what it changed goes back too. */
+  other?: string;
+}
+
+/** What 還原 or 取消還原 did. With `later`, files not asked about yet, it did nothing. `undo`: how many files 取消還原 can now put back, where that changed. */
+export interface RestoreResult {
+  files: number;
+  undo?: number;
+  later?: string[];
+  cannot: { path: string; why: string }[];
 }
 
 export type AttachmentKind = 'text' | 'image' | 'image-other' | 'pdf' | 'office' | 'legacy-office' | 'notebook' | 'archive' | 'audio' | 'video' | 'binary';
@@ -1635,6 +1687,11 @@ export interface WorkflowRun {
   outputsTruncated?: boolean;
   /** Some of the folder was not compared (it could not be read, or lies behind a link that leads out of it). */
   outputsPartial?: boolean;
+  /**
+   * What it changed is kept line by line (changes.ts), or `why` not. None for a workflow from before this was kept.
+   * `undo`: how many files the last 還原 changed, while 取消還原 can still put them back.
+   */
+  changes?: { why?: string; undo?: number };
   /** Shared notes board (`post_note`), visible to every later agent and in the conversation. */
   notes?: SharedNote[];
   /** The compacted shared memory: what notes and agent results up to `upto` were condensed into. */

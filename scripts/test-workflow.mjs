@@ -5721,6 +5721,18 @@ test('工作面板的檔案：整個資料夾一列的不會互相抵消或蓋�
   assert.deepEqual(two.map((f) => [f.abs, f.folder]).sort(), [['/other/README.md', '/other'], ['/p/README.md', undefined]]);
 });
 
+test('工作面板的檔案：看差異時和最後改它的那則訊息比；那則訊息沒有留下開始時的內容時，刪除的檔案不能點開', () => {
+  const file = (path, status) => ({ path, abs: `/p/${path}`, status, size: 1 });
+  const run = (id, outputs, o = {}) => ({ id, status: 'completed', config: { cwd: '/p' }, agents: {}, outputs, ...o });
+  const working = { a: { id: 'a', role: 'executor', status: 'running', stats: { filesChanged: ['d.ts'] } } };
+  const files = W.workItems([run('m1', [file('a.ts', 'added'), file('b.ts', 'modified')], { changes: { why: 'not a git project' } }), run('m2', [file('a.ts', 'modified'), file('c.ts', 'deleted')], { changes: {}, agents: working })]).files;
+  assert.deepEqual(files.map((f) => [f.path, f.run, f.compared]), [['d.ts', 'm2', true], ['a.ts', 'm2', true], ['b.ts', 'm1', false], ['c.ts', 'm2', true]]);
+  assert.equal(W.workItems([run('old', [file('a.ts', 'deleted')])]).files[0].compared, false);
+  // Taken back with 還原: as it was before that message, so only what an earlier one did to it is listed.
+  const back = (path, status) => ({ ...file(path, status), restore: 'done' });
+  assert.deepEqual(W.workItems([run('m1', [file('a.ts', 'modified'), back('b.ts', 'added')]), run('m2', [back('a.ts', 'modified'), back('c.ts', 'deleted')])]).files.map((f) => [f.path, f.run]), [['a.ts', 'm1']]);
+});
+
 test('工作面板的 agent：卡在你這邊時說明在等什麼，不寫正在處理', () => {
   const tr = (zh) => zh;
   const a = { id: 'a', status: 'running', activity: '讀取 src/a.ts' };

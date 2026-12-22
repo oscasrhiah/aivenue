@@ -5768,6 +5768,393 @@ test('重新啟動後接續：檔案清單仍包含中斷前改的檔案；已�
   assert.throws(() => orch.readOutput(path.join(first.cwd, 'one.txt')), /現在不在/);
 });
 
+// ---------- 這則訊息改了哪幾行（changes.ts） ----------
+
+/** The working folder made a git project with these files committed. */
+function gitFolder(cwd, files) {
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  git('init', '-q');
+  git('config', 'core.autocrlf', 'false');
+  for (const [f, text] of Object.entries(files)) fs.writeFileSync(path.join(cwd, f), text);
+  git('add', '-A');
+  git('commit', '-q', '-m', 'first');
+  return git;
+}
+const linesOf = (c) => (c.diff ?? '').split('\n').filter((l) => /^[+-]/.test(l));
+const work = (fn) => async (o, secret) => {
+  await fn(o);
+  await o.callTool(secret, 'submit_work', { summary: 'done' });
+};
+
+test('這則訊息改了哪幾行：只算這次工作流開始之後的，執行中看到目前為止的；下一則訊息和它自己開始時比；不是 git 專案時說明原因', async () => {
+  const { orch, cwd } = setup();
+  gitFolder(cwd, { 'a.txt': '1\n2\n3\n' });
+  fs.appendFileSync(path.join(cwd, 'a.txt'), 'mine\n');
+  const got = {};
+  fakeAgents(orch, {
+    executor: [
+      work(async (o) => {
+        const id = [...o.runs.keys()][0];
+        fs.writeFileSync(path.join(cwd, 'a.txt'), '1\nB\n3\nmine\n');
+        fs.writeFileSync(path.join(cwd, 'secret.txt'), 'x');
+        // Still working: its file is listed from the edit it made.
+        Object.values(o.runs.get(id).agents).at(-1).stats.filesChanged.push('a.txt');
+        got.live = await o.fileChange(id, 'a.txt');
+        got.other = await o.fileChange(id, '../a.txt').catch((e) => e.message);
+        got.unlisted = await o.fileChange(id, 'secret.txt').catch((e) => e.message);
+        fs.appendFileSync(path.join(cwd, 'a.txt'), 'end\n');
+      }),
+      work(() => fs.writeFileSync(path.join(cwd, 'a.txt'), '1\nB\n3\nmine\nby hand\nsecond\n')),
+    ],
+  });
+  const first = await finished(orch, orch.start(config(cwd)).id);
+  assert.equal(first.status, 'completed', first.error);
+  assert.deepEqual(linesOf(got.live), ['-2', '+B']);
+  assert.deepEqual([got.other, got.unlisted], ['not an output of any run', 'not an output of any run']);
+  assert.deepEqual(first.changes, {});
+  assert.deepEqual(linesOf(await orch.fileChange(first.id, 'a.txt')), ['-2', '+B', '+end']);
+  fs.writeFileSync(path.join(cwd, 'a.txt'), '1\nB\n3\nmine\nby hand\n');
+  const next = await finished(orch, orch.start(config(cwd, { continueFrom: first.id })).id);
+  assert.deepEqual(linesOf(await orch.fileChange(next.id, 'a.txt')), ['+second']);
+  assert.deepEqual(linesOf(await orch.fileChange(first.id, 'a.txt')), ['-2', '+B', '+end']);
+
+  const plain = setup();
+  fakeAgents(plain.orch, { executor: [work(() => fs.writeFileSync(path.join(plain.cwd, 'b.txt'), 'b'))] });
+  const r = await finished(plain.orch, plain.orch.start(config(plain.cwd)).id);
+  assert.match(r.changes.why, /不是 git 專案/);
+  assert.deepEqual(await plain.orch.fileChange(r.id, 'b.txt'), { none: true, note: r.changes.why });
+  // One from before this was kept.
+  plain.orch.runs.set('old', { ...r, id: 'old', changes: undefined });
+  assert.match((await plain.orch.fileChange('old', 'b.txt')).note, /沒有留下開始時的內容/);
+});
+
+test('中斷、停止後接續：仍和這則訊息第一次開始時比；停止的工作流也看得到改了哪幾行；接在後面的訊息開始後，不再需要的內容會清掉', async () => {
+  const first = setup();
+  gitFolder(first.cwd, { 'a.txt': '1\n2\n3\n' });
+  fs.writeFileSync(path.join(first.cwd, 'idle.txt'), 'not in git, never changed\n');
+  const at = path.join(first.cwd, 'a.txt');
+  let wrote;
+  const cut = new Promise((res) => (wrote = res));
+  fakeAgents(first.orch, {
+    executor: [
+      async () => {
+        fs.writeFileSync(at, 'one\n2\n3\n');
+        wrote();
+        await new Promise(() => {});
+      },
+    ],
+  });
+  const id = first.orch.start(withSubs(first.cwd)).id;
+  await cut;
+  first.orch.d.store.saveNow(first.orch.runs.get(id));
+  // Aivenue opens again: cut off, its changes can be seen before it goes on.
+  const { orch } = setup({ dir: first.dir });
+  orch.runs.get(id).outputs = [{ path: 'a.txt', abs: at, status: 'modified', size: 8 }];
+  assert.deepEqual(linesOf(await orch.fileChange(id, 'a.txt')), ['-1', '+one']);
+  let second;
+  const stopHere = new Promise((res) => (second = res));
+  fakeAgents(orch, {
+    executor: [
+      async (_o, _s, a) => {
+        fs.writeFileSync(at, 'one\ntwo\n3\n');
+        second();
+        return cutOff(a, 's1');
+      },
+      work(() => fs.writeFileSync(at, 'one\ntwo\nthree\n')),
+    ],
+  });
+  assert.deepEqual(orch.autoResume(), [id]);
+  await stopHere;
+  orch.cancel(id);
+  const stopped = await finished(orch, id);
+  assert.equal(stopped.status, 'cancelled');
+  assert.deepEqual(linesOf(await orch.fileChange(id, 'a.txt')), ['-1', '-2', '+one', '+two']);
+  const kept = path.join(orch.d.store.dirOf(id), 'changes');
+  assert.ok(fs.existsSync(path.join(kept, 'start.json')), 'it may go on');
+  orch.resumeInterrupted(id);
+  const r = await finished(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual(linesOf(await orch.fileChange(id, 'a.txt')), ['-1', '-2', '-3', '+one', '+two', '+three']);
+  assert.ok(!fs.existsSync(path.join(kept, 'start.json')));
+
+  // Stopped, and a later message follows: it cannot go on any more.
+  fakeAgents(orch, { executor: [async (_o, _s, a) => cutOff(a, 's2'), work(() => {})] });
+  const next = orch.start(withSubs(first.cwd, { continueFrom: id })).id;
+  const nextKept = path.join(orch.d.store.dirOf(next), 'changes');
+  await until(() => Object.values(orch.runs.get(next).agents).some((a) => a.status === 'running'));
+  orch.cancel(next);
+  await finished(orch, next);
+  assert.ok(fs.existsSync(path.join(nextKept, 'start.json')));
+  assert.deepEqual(fs.readdirSync(path.join(nextKept, 'bytes')), [], 'nothing changed: no content waits for it to go on');
+  await finished(orch, orch.start(withSubs(first.cwd, { continueFrom: next })).id);
+  assert.deepEqual(fs.readdirSync(nextKept).sort(), ['bytes', 'end.json']);
+  assert.deepEqual(fs.readdirSync(path.join(nextKept, 'bytes')), []);
+});
+
+test('開始時有檔案一直讀不完（例如斷線的網路磁碟）：工作流照樣開始和結束，並說明沒有比較；接下來十分鐘在這個資料夾開始的不再等一次', async () => {
+  const { orch, cwd } = setup();
+  gitFolder(cwd, { 'a.txt': '1\n' });
+  fs.writeFileSync(path.join(cwd, 'hangs.txt'), 'h');
+  let calls = 0;
+  fakeAgents(orch, { executor: [1, 2, 3].map(() => work(() => calls++)) });
+  const real = { copyFile: fs.promises.copyFile, setTimeout: globalThis.setTimeout, now: Date.now };
+  let [asked, clock, limit] = [0, 0];
+  // The limit of 12 seconds is over as soon as that file is asked for.
+  globalThis.setTimeout = (fn, ms, ...rest) => (ms === 12000 ? void (limit = () => fn((clock += ms))) : real.setTimeout(fn, ms, ...rest));
+  fs.promises.copyFile = (from, ...rest) => (String(from).endsWith('hangs.txt') ? new Promise(() => limit(asked++)) : real.copyFile(from, ...rest));
+  Date.now = () => real.now() + clock;
+  try {
+    const next = async () => {
+      const r = await finished(orch, orch.start(withSubs(cwd)).id);
+      assert.deepEqual([r.status, /來不及讀完這個資料夾/.test(r.changes.why)], ['completed', true]);
+      return [calls, asked];
+    };
+    assert.deepEqual(await next(), [1, 1]);
+    assert.deepEqual(await next(), [2, 1], 'the second does not try the folder again');
+    clock += 600000;
+    assert.deepEqual(await next(), [3, 2], 'ten minutes later it does');
+  } finally {
+    fs.promises.copyFile = real.copyFile;
+    globalThis.setTimeout = real.setTimeout;
+    Date.now = real.now;
+  }
+});
+
+test('停止後馬上刪除對話：收尾的步驟不會把它的紀錄寫回來', async () => {
+  const { orch, cwd } = setup();
+  gitFolder(cwd, { 'a.txt': '1\n' });
+  let wrote;
+  const ready = new Promise((res) => (wrote = res));
+  fakeAgents(orch, {
+    executor: [
+      async (_o, _s, a) => {
+        fs.writeFileSync(path.join(cwd, 'a.txt'), '2\n');
+        wrote();
+        return cutOff(a, 's1');
+      },
+    ],
+  });
+  const id = orch.start(withSubs(cwd)).id;
+  await ready;
+  orch.cancel(id);
+  await settle(orch, id);
+  const ending = orch.executions.get(id);
+  assert.ok(ending, 'it still finishes up');
+  orch.delete(id);
+  assert.ok(!orch.runs.has(id));
+  await ending;
+  await new Promise((res) => setTimeout(res, 600));
+  assert.ok(!fs.existsSync(orch.d.store.dirOf(id)));
+
+  // Failed and deleted in its very first moments, while its start is still being kept.
+  orch.preflight = () => Promise.reject(new Error('no folder'));
+  const early = orch.start(withSubs(cwd)).id;
+  assert.equal((await settle(orch, early)).status, 'failed');
+  const last = orch.executions.get(early);
+  orch.delete(early);
+  await last;
+  await new Promise((res) => setTimeout(res, 600));
+  assert.ok(!fs.existsSync(orch.d.store.dirOf(early)));
+});
+
+test('還原這則訊息的檔案：清單標出已還原，對話記一行；有工作流在這個資料夾工作時不能還原；還原到一半開始的工作流會等它做完；Aivenue 重新開啟後仍可取消還原', async () => {
+  const { orch, cwd, dir } = setup();
+  gitFolder(cwd, { 'a.txt': 'a\n', 'gone.txt': 'g\n' });
+  const read = (f) => (fs.existsSync(path.join(cwd, f)) ? fs.readFileSync(path.join(cwd, f), 'utf8') : undefined);
+  let go;
+  let seen;
+  fakeAgents(orch, {
+    executor: [
+      work(() => {
+        fs.writeFileSync(path.join(cwd, 'a.txt'), 'A\n');
+        fs.writeFileSync(path.join(cwd, 'n.txt'), 'n\n');
+        fs.rmSync(path.join(cwd, 'gone.txt'));
+      }),
+      // Another conversation in a folder around this one.
+      work(() => new Promise((res) => (go = res))),
+      work(() => (seen = read('a.txt'))),
+    ],
+  });
+  const r = await finished(orch, orch.start(config(cwd)).id);
+  assert.deepEqual(r.outputs.map((f) => [f.path, f.restore]), [['n.txt', 'can'], ['a.txt', 'can'], ['gone.txt', 'can']]);
+  const busy = orch.start(config(dir, { title: 'Upstairs' })).id;
+  await until(() => go);
+  await assert.rejects(orch.restorePlan(r.id), /「Upstairs」正在這個資料夾工作/);
+  await assert.rejects(orch.restoreFiles(r.id), /「Upstairs」正在這個資料夾工作/);
+  await assert.rejects(orch.restorePlan(busy), /這個工作流還沒結束/);
+  go();
+  await finished(orch, busy);
+  assert.deepEqual(await orch.restoreFiles(r.id, { path: 'gone.txt', status: 'deleted' }), { files: 1, undo: 1, cannot: [] });
+  assert.equal(orch.readOutput(path.join(cwd, 'gone.txt')).text, 'g\n');
+  assert.throws(() => orch.readOutput(path.join(cwd, 'other.txt')), /not an output/);
+  // A message sent while the rest goes back: its agents find the folder as it is afterwards. That it can be undone is on
+  // disk before the first file goes.
+  const unlink = fs.promises.unlink;
+  let onDisk;
+  fs.promises.unlink = (f) => ((onDisk ??= JSON.parse(fs.readFileSync(path.join(orch.d.store.dirOf(r.id), 'run.json'), 'utf8')).changes), unlink(f));
+  const back = orch.restoreFiles(r.id).finally(() => (fs.promises.unlink = unlink));
+  await assert.rejects(orch.restoreFiles(r.id), /正在還原檔案/);
+  const next = orch.start(config(cwd, { continueFrom: r.id })).id;
+  assert.deepEqual(await back, { files: 2, undo: 2, cannot: [] });
+  assert.deepEqual(onDisk, { undo: 2 });
+  assert.deepEqual([read('a.txt'), read('n.txt'), read('gone.txt')], ['a\n', undefined, 'g\n']);
+  const after = await finished(orch, next);
+  assert.deepEqual([seen, after.outputs], ['a\n', []]);
+  assert.deepEqual([r.outputs.map((f) => f.restore), r.changes], [['done', 'done', 'done'], { undo: 2 }]);
+  assert.match(r.log.filter((l) => l.chat).at(-1).text, /你把 2 個檔案還原成這則訊息的工作流開始時的樣子/);
+  assert.deepEqual(linesOf(await orch.fileChange(r.id, 'a.txt')), ['-a', '+A']);
+  // Aivenue opens again.
+  orch.suspendAll();
+  const { orch: again } = setup({ dir });
+  assert.deepEqual(await again.undoRestore(r.id), { files: 2, undo: 0, cannot: [] });
+  assert.deepEqual([read('a.txt'), read('n.txt'), read('gone.txt')], ['A\n', 'n\n', 'g\n']);
+  assert.deepEqual([again.runs.get(r.id).outputs.map((f) => f.restore), again.runs.get(r.id).changes], [['can', 'can', 'done'], {}]);
+});
+
+test('隔離副本：處理之前沒有還原（有捨棄）；套用後看得到專案裡改了哪幾行，還原會回到套用之前，你在這段時間自己改的都在，換行字元也一樣', async () => {
+  const { orch, cwd } = setup();
+  const git = gitFolder(cwd, { 'a.txt': 'a\r\nb\r\nc\r\n', 'mine.txt': 'm\n', 'old.txt': 'o\n' });
+  const isolated = { isolation: 'worktree', plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } };
+  const change = async (_o, secret, a) => {
+    fs.writeFileSync(path.join(a.cwd, 'a.txt'), 'a\r\nB\r\nc\r\n');
+    fs.mkdirSync(path.join(a.cwd, 'new'), { recursive: true });
+    fs.writeFileSync(path.join(a.cwd, 'new', 'n.txt'), 'n\n');
+    fs.renameSync(path.join(a.cwd, 'old.txt'), path.join(a.cwd, 'moved.txt'));
+    await _o.callTool(secret, 'submit_work', { summary: 'done' });
+  };
+  fakeAgents(orch, { executor: [change] });
+  const all = () => Object.fromEntries(fs.readdirSync(cwd, { recursive: true }).map(String).filter((f) => !f.startsWith('.git') && fs.statSync(path.join(cwd, f)).isFile()).map((f) => [f.replace(/\\/g, '/'), fs.readFileSync(path.join(cwd, f), 'utf8')]));
+  const r = await finished(orch, orch.start(config(cwd, isolated)).id);
+  assert.deepEqual((await orch.copyChanges(r.id)).map((f) => [f.status, f.path, f.from]), [['modified', 'a.txt', undefined], ['renamed', 'moved.txt', 'old.txt'], ['added', 'new/n.txt', undefined]]);
+  assert.deepEqual(linesOf(await orch.copyFileChange(r.id, 'a.txt')), ['-b', '+B']);
+  assert.deepEqual(linesOf(await orch.fileChange(r.id, 'a.txt')), ['-b', '+B']);
+  await assert.rejects(orch.restoreFiles(r.id), /不在你的專案裡/);
+  // The user goes on in the project meanwhile.
+  fs.writeFileSync(path.join(cwd, 'mine.txt'), 'mine\n');
+  fs.writeFileSync(path.join(cwd, 'later.txt'), 'later\n');
+  const before = all();
+  await orch.worktreeAction(r.id, 'apply');
+  const applied = all();
+  assert.notDeepEqual(applied, before);
+  assert.deepEqual(r.outputs.map((f) => [f.path.replace(/\\/g, '/'), f.restore]), [['moved.txt', 'can'], ['new/n.txt', 'can'], ['a.txt', 'can'], ['old.txt', 'can']]);
+  assert.deepEqual(linesOf(await orch.fileChange(r.id, 'a.txt')), ['-b', '+B']);
+  await assert.rejects(orch.copyChanges(r.id), /已經處理過了/);
+  assert.equal((await orch.restoreFiles(r.id)).files, 4);
+  assert.deepEqual(all(), before);
+  assert.ok(!fs.existsSync(path.join(cwd, 'new')));
+  assert.equal((await orch.undoRestore(r.id)).files, 4);
+  assert.deepEqual(all(), applied);
+  git('add', '-A');
+  git('commit', '-q', '-m', 'applied');
+  // Discarded, or kept as a branch: its changes can still be seen, there is nothing to bring back.
+  for (const action of ['discard', 'keep']) {
+    fs.writeFileSync(path.join(cwd, 'a.txt'), 'a\r\nb\r\nc\r\n');
+    fs.writeFileSync(path.join(cwd, 'old.txt'), 'o\n');
+    fakeAgents(orch, { executor: [change] });
+    const x = await finished(orch, orch.start(config(cwd, isolated)).id);
+    await orch.worktreeAction(x.id, action);
+    const c = await orch.fileChange(x.id, 'a.txt');
+    assert.deepEqual([linesOf(c), c.later], [['-b', '+B'], undefined]);
+    await assert.rejects(orch.restorePlan(x.id), /不在你的專案裡/);
+  }
+});
+
+test('工作資料夾是專案裡的子資料夾，套用隔離副本後還原：只動工作資料夾裡的檔案，外面的留著套用後的樣子', async () => {
+  const { orch, cwd: root } = setup();
+  const cwd = path.join(root, 'packages', 'app');
+  for (const d of ['app', 'lib']) fs.mkdirSync(path.join(root, 'packages', d), { recursive: true });
+  gitFolder(root, { 'packages/lib/a.txt': 'l\n', 'packages/app/a.txt': 'a\n' });
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => {
+        fs.writeFileSync(path.join(a.cwd, 'a.txt'), 'A\n');
+        fs.writeFileSync(path.join(a.cwd, '..', 'lib', 'a.txt'), 'L\n');
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const r = await finished(orch, orch.start(config(cwd, { isolation: 'worktree', plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id);
+  assert.deepEqual((await orch.copyChanges(r.id)).map((f) => f.path), ['packages/app/a.txt', 'packages/lib/a.txt']);
+  await orch.worktreeAction(r.id, 'apply');
+  assert.deepEqual(linesOf(await orch.fileChange(r.id, 'a.txt')), ['-a', '+A']);
+  assert.equal((await orch.restoreFiles(r.id)).files, 1);
+  assert.deepEqual([fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), fs.readFileSync(path.join(root, 'packages/lib/a.txt'), 'utf8')], ['a\n', 'L\n']);
+});
+
+test('隔離副本停止後先套用、再接續：之後看差異和還原都以套用之前的專案為準，套用進來的和接續後改的都算這則訊息', async () => {
+  const { orch, cwd } = setup();
+  gitFolder(cwd, { 'a.txt': 'a\n', 'b.txt': 'b\n' });
+  let wrote;
+  const ready = new Promise((res) => (wrote = res));
+  fakeAgents(orch, {
+    executor: [
+      async (_o, _s, a) => {
+        fs.writeFileSync(path.join(a.cwd, 'a.txt'), 'A\n');
+        fs.writeFileSync(path.join(a.cwd, 'n.txt'), 'n\n');
+        wrote();
+        return cutOff(a, 's1');
+      },
+      work(() => {
+        fs.writeFileSync(path.join(cwd, 'a.txt'), 'A\nmore\n');
+        fs.writeFileSync(path.join(cwd, 'b.txt'), 'B\n');
+      }),
+    ],
+  });
+  const id = orch.start(config(cwd, { isolation: 'worktree', plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id;
+  await ready;
+  orch.cancel(id);
+  await finished(orch, id);
+  await orch.worktreeAction(id, 'apply');
+  orch.resumeInterrupted(id);
+  const r = await finished(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual(r.outputs.map((f) => [f.path, f.restore]), [['n.txt', 'can'], ['a.txt', 'can'], ['b.txt', 'can']]);
+  assert.deepEqual(await Promise.all(['a.txt', 'b.txt', 'n.txt'].map(async (f) => linesOf(await orch.fileChange(id, f)))), [['-a', '+A', '+more'], ['-b', '+B'], ['+n']]);
+  assert.equal((await orch.restoreFiles(id)).files, 3);
+  assert.deepEqual(['a.txt', 'b.txt', 'n.txt'].map((f) => fs.existsSync(path.join(cwd, f)) && fs.readFileSync(path.join(cwd, f), 'utf8')), ['a\n', 'b\n', false]);
+});
+
+test('Aivenue 關閉時中斷的工作流也能還原，並說明不確定之後有沒有再改過；還原後接續，檔案清單照算；同一段時間在同一個資料夾工作的另一個對話會說出來', async () => {
+  const first = setup();
+  gitFolder(first.cwd, { 'a.txt': 'a\n' });
+  let wrote;
+  const cut = new Promise((res) => (wrote = res));
+  fakeAgents(first.orch, {
+    executor: [
+      async () => {
+        fs.writeFileSync(path.join(first.cwd, 'a.txt'), 'A\n');
+        fs.writeFileSync(path.join(first.cwd, 'n.txt'), 'n\n');
+        wrote();
+        await new Promise(() => {});
+      },
+    ],
+  });
+  const id = first.orch.start(withSubs(first.cwd)).id;
+  await cut;
+  first.orch.d.store.saveNow(first.orch.runs.get(id));
+  const { orch, cwd } = setup({ dir: first.dir });
+  assert.deepEqual([orch.runs.get(id).status, orch.runs.get(id).outputs], ['interrupted', undefined]);
+  // Cut off in its first turn, before its files were compared: they are listed once it is clear that it does not go on.
+  const saved = orch.runs.get(id).updatedAt;
+  await orch.endCutOff();
+  assert.deepEqual(orch.runs.get(id).outputs.map((f) => [f.path, f.restore]), [['n.txt', 'can'], ['a.txt', 'can']]);
+  assert.equal(orch.runs.get(id).updatedAt, saved, 'an old conversation does not become a recent one');
+  assert.deepEqual(await orch.restorePlan(id), { files: 2, later: [], cannot: [], unsure: true });
+  assert.equal((await orch.restoreFiles(id)).files, 2);
+  assert.deepEqual([fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), fs.existsSync(path.join(cwd, 'n.txt'))], ['a\n', false]);
+  fakeAgents(orch, { executor: [work(() => fs.writeFileSync(path.join(cwd, 'two.txt'), '2'))] });
+  orch.resumeInterrupted(id);
+  const r = await finished(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual([r.outputs.filter((f) => f.status === 'added').map((f) => [f.path, f.restore]), r.changes], [[['two.txt', 'can']], {}]);
+  assert.deepEqual(await orch.restorePlan(id), { files: 1, later: [], cannot: [] });
+
+  orch.runs.set('other', { ...r, id: 'other', config: { ...r.config, threadId: undefined, title: 'Beside it' }, createdAt: r.createdAt + 1 });
+  assert.equal((await orch.restorePlan(id)).other, 'Beside it');
+  orch.runs.get('other').createdAt = r.endedAt;
+  assert.equal((await orch.restorePlan(id)).other, undefined);
+});
+
 // ---------- 訊息：等待、失敗、改計畫、額度上限時也不會漏掉或誤導 ----------
 
 /** A turn of this conversation that a pause, a stop or a cap cut off. */

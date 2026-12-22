@@ -6,6 +6,7 @@ import { hub } from '../api';
 import { useT, type T } from '../i18n';
 import { cx, providerName } from '../util';
 import { ask } from './Ask';
+import { CopyChanges } from './Diff';
 import { useMenuKeys } from './RunTools';
 import { byFolder } from '../timeline';
 import { FoldSect, RadioList, useDialogKeys } from './Kit';
@@ -365,11 +366,12 @@ export function Approvals({ run, providers, from }: { run: WorkflowRun; provider
   );
 }
 
-/** Result of an isolated run: apply / keep / discard. */
+/** Result of an isolated run: look at its changes, then apply / keep / discard. */
 export function WorktreeCard({ run }: { run: WorkflowRun }) {
   const t = useT();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  const [look, setLook] = useState(false);
   const wt = run.worktree;
   if (!wt) return null;
   const finished = run.status !== 'running' && run.status !== 'waiting_human';
@@ -395,6 +397,9 @@ export function WorktreeCard({ run }: { run: WorkflowRun }) {
         <button className="btn primary" disabled={busy} onClick={() => act('apply')}>
           {t('套用到我的專案', 'Apply to my project')}
         </button>
+        <button className="btn" disabled={busy} onClick={() => setLook(true)}>
+          {t('看差異', 'View changes')}
+        </button>
         <button className="btn" disabled={busy} onClick={() => act('keep')}>
           {t('保留為 git 分支', 'Keep as a git branch')}
         </button>
@@ -403,6 +408,7 @@ export function WorktreeCard({ run }: { run: WorkflowRun }) {
         </button>
       </div>
       {error && <div className="note err">{error}</div>}
+      {look && <CopyChanges run={run} onClose={() => setLook(false)} />}
     </div>
   );
 }

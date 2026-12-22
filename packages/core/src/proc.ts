@@ -332,8 +332,8 @@ export interface CaptureResult {
   error?: string;
 }
 
-/** Run a command to completion and capture output (used for status checks, git). */
-export function capture(command: string, args: string[], opts: { cwd?: string; timeoutMs?: number; input?: string; env?: Record<string, string> } = {}): Promise<CaptureResult> {
+/** Run a command to completion and capture output (used for status checks, git). `encoding`: 'latin1' keeps stdout's bytes as they are, one character each. */
+export function capture(command: string, args: string[], opts: { cwd?: string; timeoutMs?: number; input?: string; env?: Record<string, string>; encoding?: BufferEncoding } = {}): Promise<CaptureResult> {
   return new Promise((resolve) => {
     const resolved = resolveCommand(command);
     if (!resolved) {
@@ -345,7 +345,7 @@ export function capture(command: string, args: string[], opts: { cwd?: string; t
     let stderr = '';
     const timer = setTimeout(() => killTree(child), opts.timeoutMs ?? 20000);
     // Decoded as a stream: a character split between two chunks stays whole (same encoding as before, UTF-8).
-    child.stdout?.setEncoding('utf8');
+    child.stdout?.setEncoding(opts.encoding ?? 'utf8');
     child.stderr?.setEncoding('utf8');
     child.stdout?.on('data', (d: string) => (stdout += d));
     child.stderr?.on('data', (d: string) => (stderr += d));

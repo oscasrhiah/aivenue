@@ -45,6 +45,12 @@ import type {
   MemoryView,
   RunMemoryView,
   ProjectMemory,
+  ChangedFile,
+  FileChange,
+  OutputFile,
+  RestorePlan,
+  RestoreResult,
+  RestoreRow,
   SharedNote,
   GraphifyStatus,
 } from './types';
@@ -102,6 +108,8 @@ import { deleteNulFile, isNulFile } from './nulFiles';
 import * as P from './prompts';
 import { advisorPairing } from './advisorPairing';
 import { taskTitle } from './taskTitle';
+import { aroundApply, copyChanges, copyFileChange, forgetStart, liveChange, planRestore, recordEnd, recordStart, restore, savedChange, START_MS, undoRestore } from './changes';
+import type { Worktree } from './worktree';
 import type { GraphifyService } from './graphify';
 import { CODEGRAPH_TOOLS, type CodeGraphService, type CodeGraphStatus, type CodeGraphTool } from './codegraph';
 
@@ -273,8 +281,20 @@ const roundLimitOf = (n: number | undefined) => (n === 0 ? 0 : Math.max(1, n ?? 
 const advisorCallsOf = (a: { maxCalls?: number }) => (a.maxCalls === 0 ? 0 : Math.max(1, a.maxCalls ?? 5));
 const repeatLimitOf = (v: { repeatLimit?: number } | undefined) => (v?.repeatLimit === 0 ? 0 : Math.max(2, v?.repeatLimit ?? 3));
 
+/** A workflow an agent may still work for. */
+const LIVE: ReadonlySet<WorkflowRun['status']> = new Set(['running', 'paused', 'waiting_human']);
+/** A folder's path to compare (Windows does not tell upper case from lower case). */
+const folderKey = (p: string) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
+/** Two folders that share files: the same one, or one inside the other. */
+const foldersMeet = (a: string, b: string) => isInside(a, b) || isInside(b, a);
+
 const now = () => Date.now();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** What a promise gives, or `otherwise` when it has not come within `ms` (reading a file on a network drive can hang for good). */
+const within = <T>(ms: number, p: Promise<T>, otherwise: () => T): Promise<T> => {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([p, new Promise<T>((r) => (timer = setTimeout(() => r(otherwise()), ms)))]).finally(() => clearTimeout(timer));
+};
 
 /**
  * What "always allow" covers: a shell command's program (allowing `npm test` does not allow `curl`),
@@ -511,6 +531,8 @@ export class Orchestrator {
     }, 60000);
     this.capTimer.unref?.();
     this.checkLeftProcesses(true);
+    // After those that go on by themselves have (hub.ts): the others stay cut off, and list what they had changed.
+    setTimeout(() => void this.endCutOff().catch(() => undefined), 6000).unref?.();
   }
 
   // ---------- public API ----------
@@ -1697,6 +1719,9 @@ export class Orchestrator {
       }
     }
     if (run) this.keptRunning.push(...unended(run));
+    // Stopped just now, it still finishes up (what it changed is being kept): its records go after that.
+    const ending = this.executions.get(id);
+    if (ending) await ending.catch(() => undefined);
     this.d.store.delete(id);
     // Every window: the list, and a page open on this workflow (it shows it was deleted).
     this.d.push({ topic: 'deleted', data: { id } });
@@ -2845,16 +2870,72 @@ export class Orchestrator {
     return files;
   }
 
-  /** Recompute what changed in the working folder since the run started. */
-  private updateOutputs(run: WorkflowRun) {
+  /** Recompute what changed in the working folder since the run started; returns its files as they are now. */
+  private updateOutputs(run: WorkflowRun): Snapshot | undefined {
     const base = this.baselines.get(run.id);
-    if (!base) return;
+    if (!base) return undefined;
     const now = snapshot(run.config.cwd);
     this.dropNulFiles(run, base, now);
     run.outputs = diffSnapshots(run.config.cwd, base, now);
     run.outputsTruncated = base.truncated || now.truncated;
     run.outputsPartial = !!(base.unreadable || now.unreadable || now.leadsOut) || undefined;
     this.touch(run);
+    return now;
+  }
+
+  /** Folders whose start took too long to keep, why and when: workflows that start there in the next ten minutes do not wait for it again. */
+  private tooBig = new Map<string, { why: string; at: number }>();
+
+  /** Before any agent works in the folder: keep what it holds, to show line by line what changes (changes.ts). */
+  private async recordStart(run: WorkflowRun, goesOn: boolean): Promise<void> {
+    const began = goesOn && Object.keys(run.agents).length > 0;
+    // One that began without it (in an earlier version): how its files were then is not known any more.
+    if (began && (!run.changes || run.changes.why)) return;
+    // A stopped message this one follows cannot go on any more: what was kept of its start for that is dropped.
+    const thread = run.config.threadId ?? run.id;
+    for (const r of this.runs.values()) if (r !== run && r.status === 'cancelled' && (r.config.threadId ?? r.id) === thread) void forgetStart(this.changesDir(r)).catch(() => undefined);
+    const key = folderKey(run.config.cwd);
+    const at = now();
+    // (It never stops a workflow: without it there is only no comparison.)
+    const slow = this.tooBig.get(key);
+    const { why, left }: { why?: string; left?: number } = slow && at - slow.at < 600_000
+      ? { why: slow.why }
+      : await within(
+          START_MS + 2000,
+          recordStart(this.changesDir(run), run.config.cwd, { goesOn: began }).catch((e: Error) => ({ why: e.message })),
+          () => ({ why: L('開始前來不及讀完這個資料夾，沒有留下開始時的內容，所以沒有比較。', 'The folder could not be read in time before the start: its content was not kept, so there is no comparison.') }),
+        );
+    if (why && now() - at >= START_MS) this.tooBig.set(key, { why, at });
+    run.changes = why ? { why } : {};
+    if (left) this.log(run, L(`有 ${left.toLocaleString()} 個檔案太大、太多或讀不到，沒有留下開始時的內容：之後看不到它們改了哪幾行`, `${left.toLocaleString()} file(s) were too big, too many or not readable: their content at the start was not kept, so their changed lines cannot be shown`));
+    this.touch(run);
+  }
+
+  /** It is over: keep the files that changed, as they were and as they are now. */
+  private async recordEnd(run: WorkflowRun, now?: Snapshot): Promise<void> {
+    const base = this.baselines.get(run.id);
+    if (!base || !now || !run.changes || run.changes.why) return;
+    const failed = (e: string) => L(`沒有留下改動的內容，所以沒有比較：${e}`, `What changed could not be kept, so there is no comparison: ${e}`);
+    const why = await within(
+      120_000,
+      recordEnd(this.changesDir(run), run.config.cwd, base, now, run.outputs ?? [], { goesOn: run.status === 'cancelled' }).catch((e: Error) => failed(e.message)),
+      () => failed(L('讀取太久', 'reading took too long')),
+    );
+    run.changes = why ? { why } : {};
+  }
+
+  /**
+   * What still works on the files of a folder a workflow starts in: one that is over and compares them, or 還原. What the
+   * new one changes is not theirs, and it finds the files as they leave them.
+   */
+  private othersFinish(run: WorkflowRun): Promise<unknown> | undefined {
+    const ends: Promise<unknown>[] = [];
+    for (const [id, done] of this.executions) {
+      const r = id === run.id ? undefined : this.runs.get(id);
+      if (r && !LIVE.has(r.status) && foldersMeet(r.config.cwd, run.config.cwd)) ends.push(done);
+    }
+    for (const [cwd, done] of this.restoring) if (foldersMeet(cwd, run.config.cwd)) ends.push(done);
+    return ends.length ? within<unknown>(15000, Promise.all(ends), () => undefined) : undefined;
   }
 
   /**
@@ -2875,7 +2956,7 @@ export class Orchestrator {
   isOutputFile(abs: string): boolean {
     const p = path.resolve(abs);
     for (const r of this.runs.values()) {
-      if (r.outputs?.some((o) => o.status !== 'deleted' && (path.resolve(o.abs) === p || (!!o.count && isInside(path.resolve(o.abs), p))))) return true;
+      if (r.outputs?.some((o) => (o.status !== 'deleted' || o.restore === 'done') && (path.resolve(o.abs) === p || (!!o.count && isInside(path.resolve(o.abs), p))))) return true;
       if (isInside(path.resolve(r.config.cwd), p) && Object.values(r.agents).some((a) => a.stats.filesChanged.some((f) => path.resolve(r.config.cwd, f) === p))) return true;
       if (r.screenshots?.some((s) => path.resolve(s.path) === p)) return true;
     }
@@ -2979,7 +3060,7 @@ export class Orchestrator {
     let note: string;
     try {
       await this.closeClis(run);
-      note = action === 'apply' ? await applyWorktree(w) : action === 'keep' ? await keepWorktree(w) : (await removeWorktree(w), L('已捨棄隔離副本', 'Isolated copy discarded'));
+      note = action === 'apply' ? await this.applyCopy(run, w) : action === 'keep' ? await keepWorktree(w) : (await removeWorktree(w), L('已捨棄隔離副本', 'Isolated copy discarded'));
     } finally {
       this.copyBusy.delete(id);
     }
@@ -2992,7 +3073,164 @@ export class Orchestrator {
     return note;
   }
 
+  /** One file's changed lines since this message's workflow started; while it runs (or was cut off), up to now. */
+  async fileChange(id: string, file: string): Promise<FileChange> {
+    const run = this.runs.get(id);
+    if (!run) throw new Error(L('找不到工作流', 'Workflow not found'));
+    if (!run.changes || run.changes.why) return { none: true, note: run.changes?.why ?? L('這則訊息的工作流沒有留下開始時的內容，所以沒有比較。', "This message's workflow kept no content from its start, so there is no comparison.") };
+    const cwd = run.config.cwd;
+    // (One that was cut off is looked at as it is now until its end is recorded, see endCutOff.)
+    const cut = run.status === 'interrupted' && !run.outputs?.some((o) => o.restore);
+    const base = this.baselines.get(id) ?? (cut ? this.startFiles(run, true) : undefined);
+    const abs = path.resolve(cwd, file);
+    if (!base) return (await savedChange(this.changesDir(run), cwd, file)) ?? { none: true, note: L('這個檔案在這則訊息裡沒有改動。', 'This message did not change this file.') };
+    if (!isInside(cwd, abs) || !(this.isOutputFile(abs) || run.outputs?.some((o) => path.resolve(o.abs) === abs))) throw new Error('not an output of any run');
+    return liveChange(this.changesDir(run), cwd, base, path.relative(cwd, abs));
+  }
+
+  /** Folders whose files are being brought back right now. */
+  private restoring = new Map<string, Promise<unknown>>();
+
+  /** The run, when its files can be brought back now: they are in the folder (not in an isolated copy) and nobody works there. */
+  private restorable(id: string): WorkflowRun {
+    const run = this.runs.get(id);
+    if (!run) throw new Error(L('找不到工作流', 'Workflow not found'));
+    const cwd = run.config.cwd;
+    const works = (r: WorkflowRun) => (LIVE.has(r.status) || this.executions.has(r.id)) && [r.config.cwd, ...(r.config.extraDirs ?? [])].some((d) => foldersMeet(d, cwd));
+    if (works(run)) throw new Error(L('這個工作流還沒結束，請等它結束再還原', 'This workflow has not ended yet: wait for it'));
+    if (!run.changes || run.changes.why) throw new Error(L('沒有留下可以還原的內容', 'Nothing was kept that could be brought back'));
+    if (run.worktree && run.worktree.state !== 'applied') throw new Error(L('這次的變更不在你的專案裡，沒有東西要還原', 'These changes are not in your project: there is nothing to bring back'));
+    const other = [...this.runs.values()].find(works);
+    if (other) throw new Error(L(`「${other.config.title}」正在這個資料夾工作，請等它結束再還原`, `"${other.config.title}" is working in this folder: wait until it has ended`));
+    if ([...this.restoring.keys()].some((d) => foldersMeet(d, cwd))) throw new Error(L('正在還原檔案，請等它完成', 'Files are being brought back: wait until that is done'));
+    return run;
+  }
+
+  /**
+   * A workflow Aivenue's closing cut off lists only what earlier turns changed, and has no recorded end: its files as
+   * they are now stand for it (whoever changed them last is not known). Without `only`: every such workflow that does
+   * not go on.
+   */
+  private async endCutOff(only?: WorkflowRun): Promise<void> {
+    for (const run of only ? [only] : [...this.runs.values()]) {
+      const dir = this.changesDir(run);
+      if (run.status !== 'interrupted' || !run.changes || run.changes.why || run.outputs?.some((o) => o.restore) || !fs.existsSync(run.config.cwd)) continue;
+      const base = this.startFiles(run, true);
+      const files = snapshot(run.config.cwd);
+      const outputs = diffSnapshots(run.config.cwd, base, files);
+      const why = await recordEnd(dir, run.config.cwd, base, files, outputs, { goesOn: true }).catch((e) => (e as Error).message);
+      // (It may have been resumed, or deleted, meanwhile.)
+      if (run.status !== 'interrupted' || this.runs.get(run.id) !== run) continue;
+      run.outputs = outputs;
+      if (why) run.changes = { why };
+      this.touch(run, run.updatedAt);
+    }
+  }
+
+  /** What 「還原」 would do: for one row of the list of files, or for all of them. */
+  async restorePlan(id: string, row?: RestoreRow): Promise<RestorePlan> {
+    const run = this.restorable(id);
+    const dir = this.changesDir(run);
+    const cut = run.status === 'interrupted';
+    await this.endCutOff(run);
+    const plan = await planRestore(dir, run.config.cwd, row);
+    // A workflow of another conversation that changed files in this folder in the same span: they cannot be told apart.
+    const until = run.endedAt ?? run.updatedAt;
+    const thread = (r: WorkflowRun) => r.config.threadId ?? r.id;
+    const other = run.worktree ? undefined : [...this.runs.values()].find((r) => thread(r) !== thread(run) && !r.worktree && r.outputs?.length && r.createdAt < until && (r.endedAt ?? r.updatedAt) > run.createdAt && foldersMeet(r.config.cwd, run.config.cwd));
+    return { ...plan, ...(cut ? { unsure: true } : {}), ...(other ? { other: other.config.title } : {}) };
+  }
+
+  /** Brings the files of a message back (one row, or all): to how they were when its workflow started. */
+  async restoreFiles(id: string, row?: RestoreRow, anyway: string[] = []): Promise<RestoreResult> {
+    const run = this.restorable(id);
+    return this.bringBack(run, async () => {
+      const r = await restore(this.changesDir(run), run.config.cwd, run.outputs ?? [], {
+        row,
+        anyway,
+        // On disk before the first file is touched: 「取消還原」 is there even if Aivenue stops in the middle.
+        ready: (files) => {
+          run.changes = { undo: files };
+          this.d.store.saveNow(run);
+        },
+      });
+      if (r.undo !== undefined) run.changes = r.undo ? { undo: r.undo } : {};
+      const [zh, en] = run.worktree ? ['套用到你的專案之前', 'before the copy was applied to your project'] : ['這則訊息的工作流開始時', "when this message's workflow started"];
+      if (r.files) this.log(run, L(`你把 ${r.files.toLocaleString()} 個檔案還原成${zh}的樣子`, `You brought ${r.files.toLocaleString()} file(s) back to how they were ${en}`), 'info', true);
+      return r;
+    });
+  }
+
+  /** Puts back what the last 「還原」 of this message changed. */
+  async undoRestore(id: string): Promise<RestoreResult> {
+    const run = this.restorable(id);
+    return this.bringBack(run, async () => {
+      const r = await undoRestore(this.changesDir(run), run.config.cwd, run.outputs ?? []);
+      run.changes = r.undo ? { undo: r.undo } : {};
+      if (r.files) this.log(run, L(`你取消了還原，${r.files.toLocaleString()} 個檔案回到還原前的樣子`, `You undid that: ${r.files.toLocaleString()} file(s) are as they were before`), 'info', true);
+      return r;
+    });
+  }
+
+  /** While files are brought back, no workflow starts in that folder and nothing else is brought back there. */
+  private async bringBack<T>(run: WorkflowRun, fn: () => Promise<T>): Promise<T> {
+    const key = folderKey(run.config.cwd);
+    const work = fn();
+    this.restoring.set(key, work.catch(() => undefined));
+    try {
+      return await work;
+    } finally {
+      this.restoring.delete(key);
+      this.touch(run);
+    }
+  }
+
+  /** The run's folder for what it changed (changes.ts). */
+  private changesDir = (run: WorkflowRun) => path.join(this.d.store.dirOf(run.id), 'changes');
+
+  /** The run whose isolated copy still waits for the user's choice. */
+  private copyWaiting(id: string): WorkflowRun & { worktree: NonNullable<WorkflowRun['worktree']> } {
+    const run = this.runs.get(id);
+    if (!run?.worktree) throw new Error(L('這個工作流沒有使用隔離模式', 'This workflow does not use isolation'));
+    if (run.worktree.state !== 'active') throw new Error(L('這個隔離副本已經處理過了', 'This isolated copy was already handled'));
+    return run as WorkflowRun & { worktree: NonNullable<WorkflowRun['worktree']> };
+  }
+
+  /** What 「套用」 would bring into the project, file by file; and the changed lines of one of those files. */
+  async copyChanges(id: string): Promise<ChangedFile[]> {
+    const run = this.copyWaiting(id);
+    return copyChanges(run.worktree, this.changesDir(run));
+  }
+  async copyFileChange(id: string, file: string, from?: string): Promise<FileChange> {
+    const run = this.copyWaiting(id);
+    return copyFileChange(run.worktree, this.changesDir(run), { path: file, from });
+  }
+
+  /**
+   * Brings the copy's changes into the project, keeping the files it changes there as they were before and as they are
+   * after: from then on these are what the message changed, and 還原 takes them out of the project again.
+   */
+  private async applyCopy(run: WorkflowRun, wt: Worktree): Promise<string> {
+    const dir = this.changesDir(run);
+    const cwd = run.worktree!.origCwd;
+    let after: ((rows: OutputFile[]) => Promise<void>) | undefined;
+    try {
+      // Their paths in the working folder (it may be one below the repository's own; those outside it are not its files).
+      const below = path.relative(wt.path, wt.cwd).split(path.sep).filter(Boolean).map((d) => `${d}/`).join('');
+      const files = (await copyChanges(wt, dir)).flatMap((f) => (f.from ? [f.from, f.path] : [f.path])).filter((p) => p.startsWith(below));
+      after = await aroundApply(dir, cwd, [...new Set(files)].map((p) => p.slice(below.length)));
+    } catch {
+      // Not kept: it is applied all the same, only without 還原.
+    }
+    const note = await applyWorktree(wt);
+    for (const o of run.outputs ?? []) delete o.restore;
+    if (after) await after(run.outputs ?? []).then(() => (run.changes = {}), () => undefined);
+    return note;
+  }
+
   private async execute(run: WorkflowRun, from?: ResumeFrom) {
+    const others = this.othersFinish(run);
+    if (others) await others;
     // Git config as it was before any agent ran; describeChanges only runs git while it is unchanged.
     this.gitStamps.set(run.id, gitStamp(run.config.cwd));
     if (run.config.isolation === 'worktree' && !run.worktree) {
@@ -3014,6 +3252,8 @@ export class Orchestrator {
       }
     }
     this.baselines.set(run.id, this.startFiles(run, !!from));
+    // Beside the rest of the start; done before an agent can change anything.
+    const recorded = run.config.dryRun && !from ? undefined : this.recordStart(run, !!from);
     try {
       if (run.config.attachments?.length && !from) {
         const { attachments, warnings } = await this.d.attachments.prepare(run.config.attachments);
@@ -3040,6 +3280,7 @@ export class Orchestrator {
       }
       await this.graphifyStart(run);
       await this.memoryStart(run, !from);
+      if (recorded && !this.aborted(run)) await Promise.race([recorded, new Promise((r) => this.aborts.get(run.id)?.signal.addEventListener('abort', r, { once: true }))]);
       this.startWatchdog(run);
       await this.cycle(run, from);
       run.status = 'completed';
@@ -3079,7 +3320,9 @@ export class Orchestrator {
       this.endRunResources(run);
       // The idle countdown of the CLIs it kept starts now.
       this.pool.ownerEnded(run.id);
-      this.updateOutputs(run);
+      // (Stopped in its first moments, it is still being recorded.)
+      await recorded;
+      await this.recordEnd(run, this.updateOutputs(run));
       this.graphifyEnd(run);
       this.baselines.delete(run.id);
       this.closeApprovals(run);

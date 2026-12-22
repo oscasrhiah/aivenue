@@ -4,7 +4,7 @@ import type { OutputFile } from './types';
 
 // graphify-out and .codegraph: the Graphify graph and the CodeGraph index Aivenue rebuilds around agent turns
 // (graphify.ts, codegraph.ts), not something an agent produced.
-const SKIP = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', '.gradle', '.idea', '.next', '.nuxt', '.turbo', '.cache', '.aivenue', '.playwright-mcp', 'graphify-out', '.codegraph']);
+export const SKIP = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', '.gradle', '.idea', '.next', '.nuxt', '.turbo', '.cache', '.aivenue', '.playwright-mcp', 'graphify-out', '.codegraph']);
 const MAX_FILES = 50000;
 
 export interface Snapshot {
@@ -14,6 +14,8 @@ export interface Snapshot {
   unreadable: number;
   /** Links that lead out of the folder: they are not followed, so the listing misses what is behind them. */
   leadsOut: number;
+  /** Folders with nothing in them (a listing kept by an earlier version has none). */
+  empty?: string[];
 }
 
 function leadsOut(root: string, link: string): boolean {
@@ -34,6 +36,7 @@ export function snapshot(root: string, maxFiles = MAX_FILES): Snapshot {
   let truncated = false;
   let unreadable = 0;
   let out = 0;
+  const empty: string[] = [];
   const walk = (dir: string) => {
     let entries: fs.Dirent[];
     try {
@@ -42,6 +45,7 @@ export function snapshot(root: string, maxFiles = MAX_FILES): Snapshot {
       if (!vanished(e)) unreadable++;
       return;
     }
+    if (!entries.length && dir !== root) empty.push(path.relative(root, dir));
     for (const e of entries) {
       if (files.size >= maxFiles) {
         truncated = true;
@@ -61,7 +65,7 @@ export function snapshot(root: string, maxFiles = MAX_FILES): Snapshot {
     }
   };
   walk(root);
-  return { files, truncated, unreadable, leadsOut: out };
+  return { files, truncated, unreadable, leadsOut: out, empty };
 }
 
 /** What changed between two snapshots of the same folder. */

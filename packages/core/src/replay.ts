@@ -73,6 +73,9 @@ export const RECORDED_WITH_RUN = new Set([
   'workflows.decide',
   'workflows.approve',
   'workflows.worktree',
+  // (Also done twice they leave the same: a file already back is skipped, and what it held stays kept.)
+  'workflows.restore',
+  'workflows.undoRestore',
   'workflows.delete',
   'workflows.rename',
   'workflows.setMemoryMode',
@@ -89,6 +92,8 @@ export const RECORDED_WITH_RUN = new Set([
  */
 export const SAME_TWICE = new Set([
   'settings.set',
+  // Looks only; for a workflow that was cut off it first records how its files are now, once.
+  'changes.plan',
   // Sets the desktop window's icon to the light or the dark one.
   'host.appearance',
   'quota.antigravity.disconnect',

@@ -1,12 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Ico } from '../icons';
-import type { OutputFile, WorkflowRun } from '../../../core/src/types';
+import type { FileChange, OutputFile, WorkflowRun } from '../../../core/src/types';
 import { fileUrl, hub } from '../api';
 import { useT } from '../i18n';
-import { cx } from '../util';
-import { Window } from './DetailWindows';
+import { cx, msgTime } from '../util';
+import { DiffLines, LineCount } from './Diff';
+import { Dialog, Seg } from './Kit';
 import { Markdown } from './Markdown';
+import { canRestore, RestoreNote, useRestore } from './Restore';
 
 /** A picture the page shows itself (an SVG is shown as its text: it can hold scripts). */
 export const isImage = (path: string) => /\.(png|jpe?g|gif|webp|bmp)$/i.test(path);
@@ -26,36 +28,115 @@ function Content({ path, data }: { path: string; data: FileText }) {
   );
 }
 
-/** One file in a window of its own (the work panel's rows): its content, to open it, to find it in its folder. */
-export function FileWindow({ path, abs, onClose }: { path: string; abs: string; onClose: () => void }) {
+/**
+ * One file in a window of its own: which lines the message's workflow changed (first, when that is known), its content,
+ * to take the change back, to open it, to find it in its folder.
+ */
+export function FileWindow({ run, path, abs, onClose }: { run: WorkflowRun; path: string; abs: string; onClose: () => void }) {
   const t = useT();
+  const [change, setChange] = useState<FileChange>();
   const [data, setData] = useState<FileText>();
-  useEffect(() => void readFile(abs).then(setData), [abs]);
+  const [view, setView] = useState<'change' | 'content'>('change');
+  useEffect(() => {
+    let live = true;
+    hub.call<FileChange>('changes.file', { id: run.id, path }).then(
+      (c) => live && setChange(c),
+      (e: Error) => live && setChange({ none: true, note: e.message }),
+    );
+    void readFile(abs).then((d) => live && setData(d));
+    return () => {
+      live = false;
+    };
+  }, [run.id, path, abs]);
+  const name = path.replace(/\\/g, '/');
+  const compared = !!change && !change.none;
+  const r = useRestore(run);
+  const row = run.outputs?.find((o) => !o.count && o.path.replace(/\\/g, '/') === name);
+  const [error, setError] = useState<string>();
+  const restored = t('這個檔案已還原，下面是當時的改動。', 'This file was restored; below is what had been changed.');
+  const open = (reveal: boolean) => void hub.call('files.open', { path: abs, reveal }).then(() => setError(undefined), (e: Error) => setError(e.message));
   return (
-    <Window
-      title={path.replace(/\\/g, '/')}
+    <Dialog
+      title={name}
+      size="xl"
+      back="detail-back"
       onClose={onClose}
       foot={
         <>
-          <button type="button" className="btn" onClick={() => void hub.call('files.open', { path: abs, reveal: true }).catch((e) => setData({ error: (e as Error).message }))}>
-            {t('所在資料夾', 'Folder')}
-          </button>
-          <button type="button" className="btn" onClick={() => void hub.call('files.open', { path: abs }).catch((e) => setData({ error: (e as Error).message }))}>
-            {t('開啟', 'Open')}
-          </button>
+          {row?.restore === 'can' && canRestore(run) && (
+            <button type="button" className="btn danger" onClick={() => void r.takeBack(row)}>
+              {t('還原', 'Restore')}
+            </button>
+          )}
+          {!(row && isGone(row)) && (
+            <>
+              <button type="button" className="btn" onClick={() => open(true)}>
+                {t('所在資料夾', 'Folder')}
+              </button>
+              <button type="button" className="btn" onClick={() => open(false)}>
+                {t('開啟', 'Open')}
+              </button>
+            </>
+          )}
         </>
       }
     >
-      {data ? <Content path={path} data={data} /> : <span className="muted small">{t('讀取中…', 'Reading…')}</span>}
-    </Window>
+      {/* 「取消還原」 is for all that went back together: offered here when that was this one file. */}
+      {row?.restore === 'done' && run.changes?.undo === 1 ? (
+        <RestoreNote run={run} r={r} what={restored} />
+      ) : (
+        (row?.restore === 'done' || r.said) && (
+          <div className="restore-note small" role="status">
+            {row?.restore === 'done' && <span>{restored}</span>}
+            {r.said && <span>{r.said}</span>}
+          </div>
+        )
+      )}
+      {error && <div className="note err">{error}</div>}
+      {compared && (
+        <div className="diff-head">
+          <Seg
+            label={t('顯示', 'Show')}
+            value={view}
+            onChange={setView}
+            choices={[
+              { value: 'change', label: t('變更', 'Changes') },
+              { value: 'content', label: t('內容', 'Content') },
+            ]}
+          />
+          {view === 'change' && <LineCount add={change.add} del={change.del} />}
+        </div>
+      )}
+      {!change ? (
+        <span className="muted small">{t('讀取中…', 'Reading…')}</span>
+      ) : compared && view === 'change' ? (
+        <>
+          <p className="diff-note muted small">
+            {run.worktree?.state === 'applied' ? t('和套用到你的專案之前比較。', 'Compared with your project before the copy was applied.') : t(`和這則訊息的工作流開始時比較，也就是 ${msgTime(run.createdAt)}。`, `Compared with when this message's workflow started, ${msgTime(run.createdAt)}.`)}
+            {['running', 'paused', 'waiting_human'].includes(run.status) && t('工作流還在進行，這是到目前為止的改動。', ' The workflow is still running: these are the changes so far.')}
+            {change.later && t('之後這個檔案又改過，這裡是當時的改動。', ' The file was changed again since: these are the changes of then.')}
+          </p>
+          <DiffLines change={change} name={name} />
+        </>
+      ) : (
+        <>
+          {change.none && <p className="diff-note muted small">{change.note}</p>}
+          {data ? <Content path={path} data={data} /> : <span className="muted small">{t('讀取中…', 'Reading…')}</span>}
+        </>
+      )}
+    </Dialog>
   );
 }
 
-function Row({ f, onImage }: { f: OutputFile; onImage: (src: string) => void }) {
+/** The file is not there now: deleted, or a new one that was taken back with 還原. */
+const isGone = (f: OutputFile) => f.status === (f.restore === 'done' ? 'added' : 'deleted');
+
+/** `onDiff`: opens which lines changed (none when that is not known, or for a picture or a whole folder); `onRestore`: takes the change back. */
+function Row({ f, onImage, onDiff, onRestore }: { f: OutputFile; onImage: (src: string) => void; onDiff?: () => void; onRestore?: () => void }) {
   const t = useT();
   const [preview, setPreview] = useState<FileText | null>(null);
   const isImg = !f.count && isImage(f.path);
-  const gone = f.status === 'deleted';
+  const gone = isGone(f);
   const toggle = async () => {
     setPreview(preview ? null : await readFile(f.abs));
   };
@@ -74,19 +155,34 @@ function Row({ f, onImage }: { f: OutputFile; onImage: (src: string) => void }) 
           {f.count ? <span className="muted"> {t(` · ${f.count.toLocaleString()} 個檔案`, ` · ${f.count.toLocaleString()} files`)}</span> : null}
         </span>
         <span className="muted tiny">{fileSize(f.size)}</span>
-        {!gone && (
+        {f.restore === 'done' && <span className="tiny">{t('已還原', 'Restored')}</span>}
+        {(!gone || onDiff || onRestore) && (
           <span className="out-actions">
-            {!isImg && !f.count && (
+            {onDiff && (
+              <button className="link" onClick={onDiff}>
+                {t('看差異', 'View changes')}
+              </button>
+            )}
+            {!gone && !isImg && !f.count && (
               <button className="link" onClick={toggle} aria-expanded={!!preview}>
                 {preview ? t('收起', 'Hide') : t('預覽', 'Preview')}
               </button>
             )}
-            <button className="link" onClick={() => hub.call('files.open', { path: f.abs })}>
-              {t('開啟', 'Open')}
-            </button>
-            <button className="link" onClick={() => hub.call('files.open', { path: f.abs, reveal: true })}>
-              {t('所在資料夾', 'Folder')}
-            </button>
+            {!gone && (
+              <>
+                <button className="link" onClick={() => hub.call('files.open', { path: f.abs })}>
+                  {t('開啟', 'Open')}
+                </button>
+                <button className="link" onClick={() => hub.call('files.open', { path: f.abs, reveal: true })}>
+                  {t('所在資料夾', 'Folder')}
+                </button>
+              </>
+            )}
+            {onRestore && (
+              <button className="link" onClick={onRestore}>
+                {t('還原', 'Restore')}
+              </button>
+            )}
           </span>
         )}
       </div>
@@ -103,14 +199,20 @@ export function Outputs({ run, onImage }: { run: WorkflowRun; onImage: (src: str
   const t = useT();
   const [all, setAll] = useState(false);
   const [open, setOpen] = useState(false);
+  const [file, setFile] = useState<OutputFile>();
+  const head = useRef<HTMLButtonElement>(null);
+  const compared = !!run.changes && !run.changes.why;
+  const r = useRestore(run);
   const list = run.outputs ?? [];
   if (!list.length) return null;
   const shown = all ? list : list.slice(0, 12);
   const n = (status: OutputFile['status']) => list.filter((f) => f.status === status).reduce((sum, f) => sum + (f.count ?? 1), 0);
   const counts = { added: n('added'), modified: n('modified'), deleted: n('deleted') };
+  // One cut off by Aivenue's closing has no marks yet: they come when 「全部還原」 is asked for.
+  const back = canRestore(run) && (run.status === 'interrupted' || list.some((f) => f.restore === 'can'));
   return (
     <div className={cx('outputs', open && 'open')}>
-      <button type="button" className="outputs-head" aria-expanded={open} onClick={() => setOpen(!open)} title={t('這次產生或修改的檔案', 'Files created or changed in this run')}>
+      <button ref={head} type="button" className="outputs-head" aria-expanded={open} onClick={() => setOpen(!open)} title={t('這次產生或修改的檔案', 'Files created or changed in this run')}>
         <Ico i={open ? ChevronDown : ChevronRight} size={14} className="chev" />
         <span className="outputs-title">{t('檔案', 'Files')}</span>{' '}
         <span className="outputs-counts">
@@ -119,9 +221,17 @@ export function Outputs({ run, onImage }: { run: WorkflowRun; onImage: (src: str
       </button>
       {open && (
         <div className="outputs-list">
-          <div className="outputs-caption muted small">{t('這次產生或修改的檔案', 'Files created or changed in this run')}</div>
+          <div className="outputs-caption muted small">
+            <span>{t('這次產生或修改的檔案', 'Files created or changed in this run')}</span>
+            {back && (
+              <button type="button" className="link" onClick={() => void r.takeBack()}>
+                {t('全部還原', 'Restore all')}
+              </button>
+            )}
+            {run.changes?.why && <div>{run.changes.why}</div>}
+          </div>
           {shown.map((f) => (
-            <Row key={f.path} f={f} onImage={onImage} />
+            <Row key={`${f.status} ${f.path}`} f={f} onImage={onImage} onDiff={compared && !f.count && !isImage(f.path) ? () => setFile(f) : undefined} onRestore={back && f.restore === 'can' ? () => void r.takeBack(f) : undefined} />
           ))}
           {list.length > shown.length && (
             <button className="link" onClick={() => setAll(true)}>
@@ -130,6 +240,8 @@ export function Outputs({ run, onImage }: { run: WorkflowRun; onImage: (src: str
           )}
         </div>
       )}
+      <RestoreNote run={run} r={r} after={() => head.current?.focus()} />
+      {file && <FileWindow run={run} path={file.path} abs={file.abs} onClose={() => setFile(undefined)} />}
       {run.outputsTruncated && <div className="muted tiny">{t('資料夾檔案太多，只比對了前 5 萬個檔案。', 'Folder too large; only the first 50,000 files were compared.')}</div>}
     </div>
   );

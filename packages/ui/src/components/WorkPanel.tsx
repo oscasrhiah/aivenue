@@ -65,7 +65,7 @@ export type WorkDetail = { agent: string } | { proc: TrackedProcess } | { file: 
 export function WorkDetailWindow({ detail, runs, providers, onGo, onClose }: { detail: WorkDetail; runs: WorkflowRun[]; providers: ProviderInfo[]; onGo: (a: AgentRunInfo) => void; onClose: () => void }) {
   const run = runs[runs.length - 1];
   if ('agent' in detail) return <AgentWindow run={run} agentId={detail.agent} providers={providers} onClose={onClose} onGo={onGo} />;
-  if ('file' in detail) return <FileWindow path={detail.file.path} abs={detail.file.abs} onClose={onClose} />;
+  if ('file' in detail) return <FileWindow run={runs.find((r) => r.id === detail.file.run) ?? run} path={detail.file.path} abs={detail.file.abs} onClose={onClose} />;
   return <ProcessWindow run={runs.find((r) => r.id === detail.proc.workflowId) ?? run} pid={detail.proc.pid} providers={providers} onClose={onClose} />;
 }
 
@@ -88,7 +88,8 @@ export function WorkPanel({ run, items, providers, onImage, onOpen, onClose, ove
     // One in another working folder than the last message's: that folder's name goes before its path.
     const where = [f.folder && folderName(f.folder), slash > 0 && p.slice(0, slash)].filter(Boolean).join('/');
     const state = { added: t('新增', 'Added'), modified: t('修改', 'Modified'), deleted: t('刪除', 'Deleted'), edited: t('正在編輯', 'Being edited') }[f.status];
-    const view = f.status === 'deleted' ? undefined : f.count ? () => void hub.call('files.open', { path: f.abs }).catch(() => undefined) : isImage(f.path) ? () => onImage(fileUrl(f.abs, f.mtime)) : () => onOpen({ file: f });
+    // (Of a deleted file there is still what the message removed, if that is kept.)
+    const view = f.status === 'deleted' && !(f.compared && !f.count) ? undefined : f.count ? () => void hub.call('files.open', { path: f.abs }).catch(() => undefined) : isImage(f.path) && f.status !== 'deleted' ? () => onImage(fileUrl(f.abs, f.mtime)) : () => onOpen({ file: f });
     return (
       <Row
         key={f.count ? `${f.status} ${f.abs}` : f.abs}

@@ -8,7 +8,7 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { AttachmentStore } from './attachments';
 import type { ExtensionId, PackSkillId, PonytailLevel } from './types';
 import type { MemoryPatch } from './memoryStore';
-import type { AppSettings, Attachment, CapabilitiesConfig, HostInfo, InstructionRole, McpServerConfig, ProviderSpec, PushMessage, RpcRequest, RpcResponse, WorkflowConfig, WorkflowPreset } from './types';
+import type { AppSettings, Attachment, CapabilitiesConfig, HostInfo, InstructionRole, McpServerConfig, ProviderSpec, PushMessage, RestoreRow, RpcRequest, RpcResponse, WorkflowConfig, WorkflowPreset } from './types';
 import { CapabilityStore } from './capabilities';
 import { GithubService } from './github';
 import { AntigravityQuota } from './antigravityQuota';
@@ -119,7 +119,7 @@ const RUNNABLE = /\.(exe|com|bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|hta|msi|msp
 
 /** Calls that change nothing: a repeat simply runs again. Every other call runs once per client operation id. */
 const READ_ONLY = new Set([
-  'host.info', 'settings.get', 'usage.get', 'quota.antigravity.status', 'files.read', 'capabilities.get', 'capabilities.presets',
+  'host.info', 'settings.get', 'usage.get', 'quota.antigravity.status', 'files.read', 'changes.copy', 'changes.copyFile', 'changes.file', 'capabilities.get', 'capabilities.presets',
   'extensions.list', 'extensions.packSkills', 'github.status', 'skills.read', 'providers.list', 'providers.templates', 'providers.models',
   'catalog.list', 'presets.list', 'assign.preview', 'workflows.list', 'workflows.get', 'agents.events', 'workflows.search',
   'workflows.preflight', 'workflows.memory', 'workflows.cost', 'workflows.sharedContext', 'memory.projects', 'memory.list',
@@ -307,6 +307,15 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     },
     'attachments.discard': (p: { attachment: Attachment }) => attachments.discard(p.attachment),
     'files.read': (p: { path: string }) => orchestrator.readOutput(p.path),
+    // One file's changed lines since a message's workflow started.
+    'changes.file': (p: { id: string; path: string }) => orchestrator.fileChange(p.id, p.path),
+    // What 「還原」 would do for a row of a message's files (or all of them), 「還原」 itself, and 「取消還原」.
+    'changes.plan': (p: { id: string; row?: RestoreRow }) => orchestrator.restorePlan(p.id, p.row),
+    'workflows.restore': (p: { id: string; row?: RestoreRow; anyway?: string[] }) => orchestrator.restoreFiles(p.id, p.row, p.anyway),
+    'workflows.undoRestore': (p: { id: string }) => orchestrator.undoRestore(p.id),
+    // What an isolated copy would bring into the project, and one of its files' changed lines.
+    'changes.copy': (p: { id: string }) => orchestrator.copyChanges(p.id),
+    'changes.copyFile': (p: { id: string; path: string; from?: string }) => orchestrator.copyFileChange(p.id, p.path, p.from),
     'files.open': (p: { path: string; reveal?: boolean }) => {
       if (!orchestrator.isOutputFile(p.path)) throw new Error('not an output of any run');
       // Programs and scripts an agent wrote are shown in their folder, never run by a click.
