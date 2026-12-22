@@ -623,6 +623,24 @@ test('計畫寫到一半選了不寫計畫的流程：還在寫的那一列留�
   await p.until(`${rows} === 'pending 實作,pending 審查程式碼'`);
 });
 
+test('目標驗收途中選「標準」：驗收者工作時那一列留在進度面板，通過後是完成；沒通過又不再驗收的是略過；沒有開始過的不列', onPage, async () => {
+  const agent = (id, role, o) => ({ id, workflowId: 'a', role, provider: 'codex', stage: 'implement', round: 1, depth: 0, status: 'completed', task: '', startedAt: NOW, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] }, ...o });
+  const agents = { e1: agent('e1', 'executor'), v1: agent('v1', 'verifier', { stage: 'verify', status: 'running' }) };
+  const verify = (status, o) => ({ key: 'verify', roundLimit: 999, status, rounds: [{ n: 1, reviewerAgentId: 'v1', ...o }] });
+  const run = chat('a', 'a', { run: { ...LIVE, agents, stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'approved', rounds: [{ n: 1, authorAgentId: 'e1', submission: { summary: 'x' } }] }, verify: verify('running') } } });
+  Object.assign(run.config, { flow: 'standard', verify: { enabled: false, by: 'independent', verifier: role } });
+  const p = await open({ runs: [run], providers: PROVIDERS }, { hash: '#/run/a' });
+  const panel = "[...document.querySelectorAll('.pp-item')].map((e) => e.classList[1] + ' ' + e.innerText.replace(/\\s+/g, ' ').trim()).join() + '｜' + (/\\d+\\/\\d+.*/.exec(document.querySelector('.pp-head').textContent)?.[0] ?? '')";
+  assert.equal(await p.until(panel), 'done 實作 Codex,active 目標驗收 獨立驗收｜1/2');
+  const metrics = (met) => ({ verification: { outcome: met ? 'met' : 'not_met', summary: 'x', metrics: [{ id: 'M1', value: '1', met, evidence: 'x' }], issues: [] } });
+  await p.at(`window.show('a', { agents: { ...window.hub.runs[0].agents, v1: { ...window.hub.runs[0].agents.v1, status: 'completed' } }, stages: { ...window.hub.runs[0].stages, verify: ${JSON.stringify(verify('approved', metrics(true)))} } })`);
+  await p.until(`/^done 實作 Codex,done 目標驗收 獨立驗收.*｜2\\/2/.test(${panel})`);
+  await p.at(`window.show('a', { stages: { ...window.hub.runs[0].stages, verify: ${JSON.stringify(verify('running', metrics(false)))} } })`);
+  await p.until(`/^done 實作 Codex,skipped 目標驗收 獨立驗收.*｜1\\/2 · 略過 1/.test(${panel})`);
+  await p.at("window.show('a', { stages: { ...window.hub.runs[0].stages, verify: { key: 'verify', roundLimit: 999, status: 'pending', rounds: [] } } })");
+  await p.until(`${panel} === 'done 實作 Codex｜1/1'`);
+});
+
 test('工作流設定有八段先收成一行，寫出目前的值，和預設不同的有標示；用鍵盤展開；子 agent 的開關收著也能用；打開過的下次還開著；其他段照舊攤開', onPage, async () => {
   const p = await open({ runs: [], providers: PROVIDERS });
   const window_ = async () => {

@@ -92,20 +92,21 @@ function buildItems(run: WorkflowRun, providers: ProviderInfo[], t: ReturnType<t
         state: stateOf(running(reviewerRole), st.status === 'approved'),
       });
   }
-  // Goal verification: after the code review, until every metric is met.
+  // Goal verification: after the code review, until every metric is met. (Switched off while it ran: as above.)
   const vst = run.stages.verify;
-  if (run.config.verify?.enabled && vst) {
+  const verifies = !!run.config.verify?.enabled;
+  if (vst && (verifies || vst.rounds.length)) {
     const last = vst.rounds[vst.rounds.length - 1];
     const runningV = agents.some((a) => a.role === 'verifier' && (a.status === 'running' || a.status === 'paused' || a.status === 'queued'));
     const v = last?.verification;
     items.push({
       key: 'verify',
       label: t('目標驗收', 'Goal verification'),
-      meta: [run.config.verify.by === 'planner' ? t('由計畫者', 'by the planner') : t('獨立驗收', 'independent'), v && !runningV ? outcomeText(t, v) : vst.rounds.length > 1 ? t(`第 ${vst.rounds.length} 次`, `check ${vst.rounds.length}`) : undefined]
+      meta: [run.config.verify?.by === 'planner' ? t('由計畫者', 'by the planner') : t('獨立驗收', 'independent'), v && !runningV ? outcomeText(t, v) : vst.rounds.length > 1 ? t(`第 ${vst.rounds.length} 次`, `check ${vst.rounds.length}`) : undefined]
         .filter(Boolean)
         .join(' · '),
       title: v && !runningV && vst.rounds.length > 1 ? t(`第 ${vst.rounds.length} 次驗收`, `check ${vst.rounds.length}`) : undefined,
-      state: runningV ? 'active' : vst.status === 'approved' ? 'done' : ended ? 'failed' : 'pending',
+      state: runningV ? 'active' : vst.status === 'approved' ? 'done' : !verifies ? 'skipped' : ended ? 'failed' : 'pending',
     });
   }
   return items;

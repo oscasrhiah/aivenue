@@ -2774,6 +2774,11 @@ test('執行中換流程：原本沒有的設定也換回去，常用組合的�
   const preset = { ...run, permission: 'ask', advisor: { mode: 'cross', provider: 'qwen' }, limits: { enabled: true, maxMinutes: 5 }, context: { capacity: 64000 }, contextSharing: 'summary', extraDirs: ['C:/lib'], assignment: { ...run.assignment, mode: 'auto' } };
   const now = takes(bare, preset);
   assert.deepEqual([now.permission, now.advisor.mode, now.limits.enabled, now.context, now.contextSharing, now.extraDirs, now.assignment.mode, now.verify.enabled], ['auto', 'off', false, {}, 'on_demand', [], 'manual', false]);
+  // Goal verification switched off by a setup without one: who does it stays, the one at work now is not another's.
+  const verify = { enabled: true, by: 'independent', verifier: { provider: 'gemini' }, repeatLimit: 2 };
+  assert.deepEqual(W.runPatch(bare, { ...run, verify }).verify, { ...verify, enabled: false });
+  const off = { ...run, verify: { ...verify, enabled: false } };
+  assert.deepEqual(W.runChange(off, { ...off, verify: undefined }, off), {}, 'off already: nothing to send');
   // It builds, without a code reviewer. The review picked for the next message gives it none; coming back shows the review.
   const building = { ...run, implement: { ...run.implement, reviewer: null } };
   const review = { ...W.applyReview(building, { provider: 'gemini' }), permission: 'ask' };
