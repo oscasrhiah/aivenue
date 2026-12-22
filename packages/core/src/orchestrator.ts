@@ -3678,8 +3678,11 @@ export class Orchestrator {
       const r = id === run.id ? undefined : this.runs.get(id);
       if (r && !LIVE.has(r.status) && foldersMeet(r.config.cwd, run.config.cwd)) ends.push(done);
     }
-    for (const [cwd, done] of this.restoring) if (foldersMeet(cwd, run.config.cwd)) ends.push(done);
-    return ends.length ? within<unknown>(15000, Promise.all(ends), () => undefined) : undefined;
+    const files = this.changingIn(run.config.cwd);
+    if (files.length) this.log(run, L('這個資料夾正在還原或套用檔案，完成後就開始', 'Files of this folder are being brought back or applied: this starts when that is done'), 'info', true);
+    if (!ends.length && !files.length) return undefined;
+    const stopped = new Promise((res) => this.aborts.get(run.id)?.signal.addEventListener('abort', res, { once: true }));
+    return Promise.all([within<unknown>(15000, Promise.all(ends), () => undefined), Promise.race([Promise.all(files), stopped])]);
   }
 
   /**
@@ -3826,15 +3829,18 @@ export class Orchestrator {
       this.log(run, note, 'info', true);
       this.saveNow(run, true);
     };
-    try {
+    const act = async () => {
       await this.closeClis(run);
       await this.putBackHalf(run);
-      if (action === 'apply') return await this.changing(wt.origCwd, this.applyCopy(run, w, done('applied')));
+      if (action === 'apply') return await this.applyCopy(run, w, done('applied'));
       if (action === 'keep') return await keepWorktree(w, done('kept'), this.leftDir(run));
       const note = L('已捨棄隔離副本', 'Isolated copy discarded');
       done('discarded')(note);
       if (!(await removeWorktree(w))) this.log(run, L(`副本裡有檔案正被其他程式開著，剩下的會在之後啟動 Aivenue 時刪除：${wt.path}`, `Another program has files of the copy open; what is left of it is deleted at a later start of Aivenue: ${wt.path}`), 'info', true);
       return note;
+    };
+    try {
+      return await (action === 'apply' ? this.changing(wt.origCwd, act) : act());
     } finally {
       this.copyBusy.delete(id);
     }
@@ -3857,9 +3863,11 @@ export class Orchestrator {
 
   /** Folders whose files are being brought back, or changed by a copy that is applied, right now. */
   private restoring = new Map<string, Promise<unknown>>();
-  /** Meanwhile no workflow starts in that folder (othersFinish), and nothing is brought back there. */
-  private async changing<T>(cwd: string, work: Promise<T>): Promise<T> {
+  private changingIn = (cwd: string) => [...this.restoring].filter(([d]) => foldersMeet(d, cwd)).map(([, done]) => done);
+  /** Does that after what changes files there now. Meanwhile no workflow starts in that folder (othersFinish), and nothing is brought back there. */
+  private async changing<T>(cwd: string, fn: () => Promise<T>): Promise<T> {
     const key = folderKey(cwd);
+    const work = Promise.all(this.changingIn(cwd)).then(fn);
     const over = work.then(() => undefined, () => undefined);
     this.restoring.set(key, over);
     try {
@@ -3884,7 +3892,7 @@ export class Orchestrator {
     if (!run.changes || run.changes.why) throw new Error(L('沒有留下可以還原的內容', 'Nothing was kept that could be brought back'));
     if (run.worktree && run.worktree.state !== 'applied') throw new Error(L('這次的變更不在你的專案裡，沒有東西要還原', 'These changes are not in your project: there is nothing to bring back'));
     if (other) throw new Error(L(`「${other.config.title}」正在這個資料夾工作，請等它結束再還原`, `"${other.config.title}" is working in this folder: wait until it has ended`));
-    if ([...this.restoring.keys()].some((d) => foldersMeet(d, cwd))) throw new Error(L('這個資料夾正在還原或套用檔案，請等它完成', 'Files of this folder are being brought back or applied: wait until that is done'));
+    if (this.changingIn(cwd).length) throw new Error(L('這個資料夾正在還原或套用檔案，請等它完成', 'Files of this folder are being brought back or applied: wait until that is done'));
     return run;
   }
 
@@ -3964,11 +3972,12 @@ export class Orchestrator {
   /** Brings files back (`changing`), and looks at what other messages say of theirs. */
   private async bringBack<T>(run: WorkflowRun, fn: () => Promise<T>): Promise<T> {
     const key = folderKey(run.config.cwd);
-    const work = fn().then(async (r) => {
+    const work = async () => {
+      const r = await fn();
       // Files other messages had brought back may hold something else now: their rows offer 還原 again.
       for (const o of this.runs.values()) if (o !== run && folderKey(o.config.cwd) === key && o.outputs?.some((f) => f.restore === 'done') && (await recheck(this.changesDir(o), o.config.cwd, o.outputs).catch(() => false))) this.touch(o, o.updatedAt);
       return r;
-    });
+    };
     return this.changing(run.config.cwd, work).finally(() => this.touch(run));
   }
 

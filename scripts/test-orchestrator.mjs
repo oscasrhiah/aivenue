@@ -11054,26 +11054,23 @@ test('套用進行中時在同一個資料夾送出的訊息，等套用完才�
     ],
   });
   const one = await finished(orch, orch.start(config(cwd, { ...withoutPlan, isolation: 'worktree' })).id);
-  const nfs = createRequire(import.meta.url)('node:fs');
-  const real = nfs.promises.rename;
-  let half;
+  // (Its CLIs are being closed first.)
+  const close = orch.pool.closeSessions.bind(orch.pool);
   let goOn;
-  const reached = new Promise((res) => (half = res));
   const released = new Promise((res) => (goOn = res));
-  nfs.promises.rename = async (from, to) => (String(to).endsWith('one.txt') && (half(), await released), real(from, to));
-  try {
-    const applied = orch.worktreeAction(one.id, 'apply');
-    await reached;
-    const two = orch.start(config(cwd, withoutPlan)).id;
-    await new Promise((res) => setTimeout(res, 400));
-    assert.deepEqual(seen, [], 'it waits');
-    goOn();
-    await applied;
-    const r = await finished(orch, two);
-    assert.deepEqual([r.status, seen, r.outputs.map((o) => o.path)], ['completed', [['agent', '1']], ['two.txt']], r.error);
-  } finally {
-    nfs.promises.rename = real;
-  }
+  orch.pool.closeSessions = async (ids) => (await released, close(ids));
+  const applied = orch.worktreeAction(one.id, 'apply');
+  const two = orch.start(config(cwd, withoutPlan)).id;
+  const stopped = orch.start(config(cwd, withoutPlan)).id;
+  await new Promise((res) => setTimeout(res, 400));
+  assert.deepEqual(seen, [], 'it waits');
+  assert.ok(orch.runs.get(two).log.some((l) => /正在還原或套用檔案，完成後就開始/.test(l.text)));
+  orch.cancel(stopped);
+  assert.equal((await finished(orch, stopped)).status, 'cancelled', 'one that waits can be stopped');
+  goOn();
+  await applied;
+  const r = await finished(orch, two);
+  assert.deepEqual([r.status, seen, r.outputs.map((o) => o.path)], ['completed', [['agent', '1']], ['two.txt']], r.error);
 });
 
 test('被 .gitignore 排除的成果：保留之後接續，下一個 agent 拿得到；再保留一次，前一份還在。兩段對話同時套用，還原其中一段不會動到另一段的', async () => {
