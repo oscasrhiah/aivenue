@@ -7172,6 +7172,9 @@ label > input[type="radio"] {
 .cost-table th {
   font-weight: 400;
   color: var(--muted);
+  /* A long head wraps before the table has to scroll sideways. */
+  white-space: normal;
+  vertical-align: bottom;
 }
 
 .cost-table td {

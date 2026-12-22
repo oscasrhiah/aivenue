@@ -314,17 +314,18 @@ test('供應商頁：Claude Code 有「只用 Aivenue 分享的 MCP 與 Skill」
   await p.until(`!${input}.checked`);
 });
 
-test('成本分解：角色表有「模型呼叫」，不完整的寫「至少」、沒回報的寫「未知」；另外兩列寫出工具說明和 CLI 自帶的內容，都標明是估算；以前的紀錄看起來和原本一樣；窄視窗的文字不會被切掉', onPage, async () => {
-  const seen = { uncachedInput: 1000, cachedInput: 9000, output: 100, events: 1, costUnknown: true };
+test('成本分解：角色表有「模型呼叫」，不完整的寫「至少」、沒回報的寫「未知」；另外兩列寫出工具說明和 CLI 自帶的內容，都標明是估算；以前的紀錄看起來和原本一樣；窄視窗的文字不會被切掉，表也不用左右捲', onPage, async () => {
+  const seen = { uncachedInput: 100800, cachedInput: 519100, output: 12600, reasoning: 2700, events: 1, costUsd: 0 };
   const line = (role, calls) => ({ key: role, role, agents: 1, agentMs: 1000, observed: seen, promptTokens: 500, turns: 1, ...(calls ? { calls } : {}) });
   const blocks = [...Array(14)].map((_, i) => ({ key: `shared.x${i}`, chars: 400, tokens: 100, turns: 2 }));
   const cost = (rows, starts) => ({ wallMs: 1000, agentMs: 1000, waitingMs: 0, rows, models: [], total: seen, blocks, cut: [], turns: 3, ...(starts ? { starts } : {}) });
   const costs = {
-    now: cost([line('planner', { n: 14, unknown: 0 }), line('subagent', { n: 12, unknown: 1 }), line('verifier', { n: 0, unknown: 1 })], { turns: 3, tools: { tokens: 1500, turns: 3 }, cli: { tokens: 6900, turns: 2 } }),
+    now: cost([{ ...line('planner', { n: 14, unknown: 0 }), key: 'answer@planner' }, line('subagent', { n: 12, unknown: 1 }), line('verifier', { n: 0, unknown: 1 })], { turns: 3, tools: { tokens: 1500, turns: 3 }, cli: { tokens: 6900, turns: 2 } }),
     silent: cost([line('executor', { n: 0, unknown: 1 })], { turns: 1, tools: { tokens: 1500, turns: 1 }, cli: { tokens: 0, turns: 0 } }),
     before: cost([line('executor')]),
   };
-  const p = await open({ runs: Object.keys(costs).map((id) => chat(id, id)), costs }, { width: 1440, hash: '#/run/now' });
+  const data = { runs: Object.keys(costs).map((id) => chat(id, id)), costs };
+  let p = await open(data, { width: 1440, hash: '#/run/now' });
   const shown = async (id) => {
     await p.at(`location.hash = '#/run/${id}'`);
     await p.until(`document.querySelector('.title-text')?.textContent === '${id}'`);
@@ -350,6 +351,13 @@ test('成本分解：角色表有「模型呼叫」，不完整的寫「至少�
   const before = await shown('before');
   assert.deepEqual([before.head, before.calls, before.rows.length, before.rows[0]], [['角色', '次數', '耗時'], [], 12, 'shared.x0：100 tokens，佔 7%，2 次']);
   assert.equal(before.note, 'Aivenue 組裝的估算');
+  // The one column more fits a narrow window too, in the longer language. (A font of the same widths on every system.)
+  p = await open({ ...data, settings: { locale: 'en', theme: 'light', accent: '#3156c6' } }, { width: 1000, hash: '#/run/now' });
+  await p.at("document.head.insertAdjacentHTML('beforeend', '<style>* { font-family: Arial, Liberation Sans, sans-serif !important }</style>')");
+  await p.at("document.querySelector('.topbar [aria-haspopup=menu]').click()");
+  await p.until("[...document.querySelectorAll('[role=menuitem]')].some((b) => b.textContent.startsWith('Cost breakdown') && (b.click(), true))");
+  await p.until("!!document.querySelector('.cost-blocks li')");
+  assert.deepEqual(await p.at("[document.querySelectorAll('.cost-table th')[2].textContent, document.querySelector('.cost-table-wrap').scrollWidth - document.querySelector('.cost-table-wrap').clientWidth]"), ['Model calls', 0]);
 });
 
 // No page shows this view at the moment, so it is drawn without a browser.
