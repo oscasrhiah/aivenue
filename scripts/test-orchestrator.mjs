@@ -2702,10 +2702,10 @@ function readings(o = {}) {
     summary: async ([s], how) => {
       asked.push(`${s.id}${how?.refresh ? '' : ' (last)'}`);
       const w = await o.read?.(s.id, asked.length);
-      return [{ providerId: s.id, official: w && { windows: [w], updatedAt: o.at ?? Date.now(), source: 'codex-live' }, officialError: o.error }];
+      return [{ providerId: s.id, official: w && { windows: [w], updatedAt: o.at ?? Date.now(), source: 'codex-live' } }];
     },
   };
-  return { asked, window, usage, registry: { get: (id) => (['fake', 'fake2', 'free'].includes(id) ? { ...spec(id), ...(id === 'free' ? {} : { quota: { reader: o.reader ?? 'test' }, accountOf: o.accountOf }) } : undefined), ...o.registry } };
+  return { asked, window, usage, registry: { get: (id) => (['fake', 'fake2', 'free'].includes(id) ? { ...spec(id), ...(id === 'free' ? {} : { quota: { reader: 'test' } }) } : undefined), ...o.registry } };
 }
 
 test('工作流記下每個帳號開始時的官方額度（五分鐘內的讀數直接用，否則重新查，agent 不用等）和結束後的，結束不用等它；沒有額度的、用金鑰計費的不記', async () => {
@@ -2757,25 +2757,20 @@ test('額度讀不到就照實記；讀數裡的視窗已經重置過的不拿�
   assert.deepEqual(r.quota, { fake: { before: null, after: null }, fake2: { before: null, after: null } });
 
   // What an old log of Codex says is not how it started; and one with nothing newer does not say that nothing was used.
-  const readBy = async (x) => {
+  const readBy = async (x, reads) => {
     const { orch, cwd } = setup(x);
     fakeAgents(orch, {});
     const run = await settle(orch, orch.start(config(cwd, { ...noPlan, implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id);
-    await until(() => !run.quota || x.asked.length === (x.reads ?? 2));
+    await until(() => x.asked.length === reads);
     await new Promise((res) => setTimeout(res, 20));
-    return run.quota?.fake;
+    return run.quota.fake;
   };
   const old = readings({ read: async () => old.window(30), at: Date.now() - 6 * 60000 });
-  assert.equal((await readBy(old)).before, null);
+  assert.equal((await readBy(old, 2)).before, null);
   const at = Date.now() - 60000;
   const same = readings({ last: { fake: { windows: [failed.window(30)], updatedAt: at } }, read: async () => same.window(30), at });
-  const kept = await readBy({ ...same, reads: 1 });
+  const kept = await readBy(same, 1);
   assert.deepEqual([kept.before.at, kept.after], [at, null]);
-  // Accounts whose quota can never be read (an extra Copilot account, Antigravity not connected): nothing; one that fails: that.
-  const never = () => undefined;
-  assert.equal(await readBy(readings({ reader: 'copilot', accountOf: 'copilot', read: never })), undefined);
-  assert.deepEqual(await readBy(readings({ reader: 'antigravity', read: never })), { before: undefined, after: undefined });
-  assert.deepEqual(await readBy(readings({ reader: 'antigravity', read: never, error: 'HTTP 500' })), { before: null, after: null });
 
   const past = readings({ read: async () => past.window(1) });
   past.usage.cachedSummary = ([s]) => [{ providerId: s.id, official: { windows: [{ ...past.window(99), resetsAt: Date.now() - 1000 }], updatedAt: Date.now() - 60000 } }];

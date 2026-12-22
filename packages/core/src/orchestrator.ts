@@ -4565,12 +4565,11 @@ export class Orchestrator {
 
   /**
    * The account's quota as its first agent of this workflow starts, for what the workflow used of it: the last reading if it
-   * is fresh, else a new one, which the agent does not wait for. Nothing for an account without a quota, or paid by a key,
-   * or an extra Copilot account (usage.ts: those cannot be read).
+   * is fresh, else a new one, which the agent does not wait for. Nothing for an account without a quota, or paid by a key.
    */
   private quotaAtStart(run: WorkflowRun, provider: string) {
     const spec = this.d.registry.get(provider);
-    if (run.quota?.[provider] || !spec?.quota || (spec.quota.reader === 'copilot' && spec.accountOf) || this.d.registry.authMode?.(provider) === 'api') return;
+    if (run.quota?.[provider] || !spec?.quota || this.d.registry.authMode?.(provider) === 'api') return;
     const use: QuotaUse = ((run.quota ??= {})[provider] = {});
     const last = readingOf(this.d.usage.cachedSummary([spec])[0]);
     if (last && now() - last.at <= START_READING_MS && !last.windows.some((w) => w.resetsAt && w.resetsAt <= now())) {
@@ -4602,10 +4601,9 @@ export class Orchestrator {
     }
   }
 
-  /** null: it could not be read. undefined: there is nothing to read yet (Antigravity's quota is not connected in the settings). */
-  private async readQuota(spec: ProviderSpec): Promise<QuotaReading | null | undefined> {
+  private async readQuota(spec: ProviderSpec): Promise<QuotaReading | null> {
     const [u] = await this.d.usage.summary([spec], { refresh: true }).catch(() => []);
-    return spec.quota?.reader === 'antigravity' && u && !u.official && !u.officialError ? undefined : readingOf(u);
+    return readingOf(u);
   }
 
   /** The model an agent's usage is counted under: what was asked for, else the provider default (the same key every turn). */
