@@ -1346,7 +1346,7 @@ export interface AgentRunInfo {
   stalledAt?: number;
   /** The user closed it (a stopped or finished sub-agent hidden from the agent map). */
   closed?: boolean;
-  /** The user stopped this one (not the whole workflow). */
+  /** The user stopped this one (not the whole workflow), and the workflow was not resumed since. */
   stoppedByUser?: boolean;
   /** A sub-agent its parent handed off instead of waiting for it: who takes over its result. */
   handoff?: string;

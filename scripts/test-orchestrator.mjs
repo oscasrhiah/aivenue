@@ -2548,7 +2548,7 @@ test('你停止了 agent、還沒說接下來怎麼做就關閉 Aivenue：重新
     if (how === 'asked' || how === 'answered') assert.match((await waitPending(s.orch, id)).pending.message, /沒有產出結果/);
     if (how === 'answered') s.orch.decide(id, r.pending.id, 'retry');
     if (goesOn) await until(() => turns.at(-1) === 'executor' && turns.length > 1 + (amend ? 2 : 0));
-    const n = reopen({ ...s, id, r }, { resumable: true });
+    let n = reopen({ ...s, id, r }, { resumable: true });
     turns.length = 0;
     fakeAgents(n.orch, { executor: [hang('executor')], planner: [hang('planner')] });
     assert.deepEqual(n.orch.autoResume(), goesOn ? [id] : [], how);
@@ -2556,6 +2556,11 @@ test('你停止了 agent、還沒說接下來怎麼做就關閉 Aivenue：重新
       await new Promise((res) => setTimeout(res, 100));
       assert.deepEqual([n.r.status, turns], ['interrupted', []], how);
       n.orch.resumeInterrupted(id);
+      // 「接續」 says how to go on: closed again before an agent has begun, it resumes by itself.
+      n = reopen(n, { resumable: true });
+      assert.deepEqual(turns, [], how);
+      fakeAgents(n.orch, { executor: [hang('executor')] });
+      assert.deepEqual(n.orch.autoResume(), [id], how);
     }
     await until(() => turns.length);
     assert.equal(turns[0], 'executor', how);
@@ -3946,6 +3951,132 @@ test('按「繼續」時或在詢問裡寫的話，和送出的訊息一樣留�
       assert.equal((await finished(a.orch, next)).status, 'completed');
       if (!how.startsWith('message')) assert.deepEqual(later, [1], `${about}: the next message`);
     }
+  }
+});
+
+test('按「退回修改」或「再進行 2 輪」時寫的話：作者、審查者、重新啟動後接著做的和下一則訊息的 agent，每份提示都剛好一次；計畫者讀過之後才選「標準」的也一樣；裁定不會當成你說的話', async () => {
+  const WORDS = '不要動正式資料庫';
+  const times = (p) => p.split(WORDS).length - 1;
+  const f = { provider: 'fake' };
+  const g = { provider: 'fake2' };
+  const stage = (o) => ({ enabled: true, author: f, reviewer: g, maxRounds: 5, humanGate: false, ...o });
+  const review = (verdict, ...issues) => ({ tool: 'submit_review', args: { verdict, summary: 'x', issues } });
+  const issue = { id: 'R1', severity: 'major', title: 'missing test' };
+  // [stage, its settings, reviews, the answer, what the later agents are]
+  for (const [key, over, reviews, option] of [
+    ['implement', { humanGate: true }, [review('approve')], 'revise'],
+    ['implement', { maxRounds: 1 }, [review('revise', issue), review('approve')], 'more'],
+    ['plan', { humanGate: true }, [review('approve')], 'revise'],
+    ['plan', { maxRounds: 1 }, [review('revise', issue), review('approve')], 'more'],
+  ]) {
+    for (const how of ['goes on', 'kept between rounds', 'restart']) {
+      const about = `${key}, ${option}, ${how}`;
+      let s = setup({ resumable: true });
+      const got = [];
+      const [author, reviewer] = key === 'plan' ? ['planner', 'plan_reviewer'] : ['executor', 'code_reviewer'];
+      const agents = (orch, steps) => {
+        // (Who it is stands in the record: a prompt that goes on in a kept conversation may name the other role first.)
+        const any = async (o, secret, x) => {
+          const { role } = o.runs.get(id).agents[o.sessions.get(secret).agentId];
+          got.push([`${role}${x.resumeSessionId ? ' goes on' : ''}`, times(x.prompt)]);
+          const step = steps[role]?.shift() ?? defaults[role];
+          if (step === 'hangs') return stoppedTurn(x);
+          await o.callTool(secret, step.tool, step.args);
+          return ended('done', { sessionId: role });
+        };
+        fakeAgents(orch, Object.fromEntries(['planner', 'plan_reviewer', 'executor', 'code_reviewer'].map((role) => [role, [any]])));
+      };
+      agents(s.orch, { [reviewer]: [...reviews], ...(how === 'restart' ? { [author]: [defaults[author], 'hangs'] } : {}) });
+      const cfg = { verify: undefined, plan: { ...stage({}), enabled: false }, implement: stage({}), [key]: stage(over), ...(how === 'kept between rounds' ? { context: { keepSessions: true } } : {}) };
+      const id = s.orch.start(config(s.cwd, cfg)).id;
+      let r = await waitPending(s.orch, id);
+      got.length = 0;
+      s.orch.decide(id, r.pending.id, option, WORDS);
+      if (how === 'restart') {
+        await until(() => got.length);
+        s = reopen({ ...s, id, r });
+        r = s.r;
+        agents(s.orch, {});
+        assert.deepEqual(s.orch.autoResume(), [id], about);
+      }
+      // (The gate asks once more after the next round.)
+      await until(() => r.pending || r.status !== 'running');
+      if (r.pending) s.orch.decide(id, r.pending.id, 'continue');
+      assert.equal((await settle(s.orch, id)).status, 'completed', `${about}: ${r.error ?? r.pending?.message}`);
+      await s.orch.executions.get(id);
+      assert.ok(got.length > 1 && got[0][0].startsWith(author), `${about}: ${JSON.stringify(got)}`);
+      // Whoever goes on in a conversation that has them is not told again; the reviewer's of the round before does not.
+      const seen = new Set();
+      for (const [who, n] of got) {
+        const role = who.split(' ')[0];
+        assert.equal(n, seen.has(role) && who.endsWith('goes on') ? 0 : 1, `${about}: ${JSON.stringify(got)}`);
+        seen.add(role);
+      }
+
+      const later = [];
+      fakeAgents(s.orch, { executor: [async (o, secret, x) => (later.push(times(x.prompt)), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))] });
+      const next = s.orch.start(config(s.cwd, { verify: undefined, plan: { ...stage({}), enabled: false }, implement: stage({ reviewer: null }), continueFrom: id })).id;
+      assert.equal((await finished(s.orch, next)).status, 'completed');
+      assert.deepEqual(later, [1], `${about}: the next message`);
+    }
+  }
+
+  // Words that begin like others: both are told.
+  {
+    const { orch, cwd } = setup();
+    const prompts = [];
+    fakeAgents(orch, { executor: [{ error: 'boom' }, async (o, secret, x) => (prompts.push(x.prompt), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))] });
+    const id = orch.start(config(cwd, { verify: undefined, plan: { ...stage({}), enabled: false }, implement: stage({ reviewer: null, humanGate: true }) })).id;
+    const r = await waitPending(orch, id);
+    orch.decide(id, r.pending.id, 'retry', '用 SQLite');
+    await until(() => prompts.length && r.pending);
+    orch.decide(id, r.pending.id, 'revise', '用 SQLite 的 WAL 模式');
+    await until(() => prompts.length === 2 && r.pending);
+    orch.decide(id, r.pending.id, 'continue');
+    assert.equal((await settle(orch, id)).status, 'completed', r.error);
+    assert.match(prompts[1], /USER FEEDBACK:\n用 SQLite 的 WAL 模式\n/);
+    assert.equal(prompts[1].split('用 SQLite 的 WAL 模式').length, 2);
+    assert.match(prompts[1], /\] 用 SQLite\n/, 'the earlier ones');
+  }
+
+  // Planning switched off once the planner had begun with them: it hands in nothing, the implementer goes on.
+  for (const contextSharing of ['on_demand', 'summary']) {
+    const { orch, cwd } = setup();
+    const got = [];
+    const does = (role) => [async (o, secret, x) => (got.push([role, times(x.prompt)]), void (await o.callTool(secret, defaults[role].tool, defaults[role].args)))];
+    let release;
+    const free = new Promise((res) => (release = res));
+    fakeAgents(orch, { planner: [defaults.planner, async (_o, _s, x) => (got.push(['planner', times(x.prompt)]), await Promise.race([free, stoppedTurn(x)]), ended('', { exitCode: 1, error: 'boom' }))], executor: does('executor'), code_reviewer: does('code_reviewer') });
+    const id = orch.start(config(cwd, { contextSharing, verify: undefined, plan: stage({ reviewer: null, humanGate: true }), implement: stage({}) })).id;
+    const r = await waitPending(orch, id);
+    orch.decide(id, r.pending.id, 'revise', WORDS);
+    await until(() => got.length);
+    orch.updateConfig(id, { plan: { enabled: false } });
+    release();
+    assert.equal((await settle(orch, id)).status, 'completed', r.error);
+    assert.deepEqual(got, [['planner', 1], ['executor', 1], ['code_reviewer', contextSharing === 'summary' ? 0 : 1]], contextSharing);
+  }
+
+  // A ruling for the planner, and planning switched off at the next question: nobody is told that as the user's words.
+  {
+    const { orch, cwd } = setup();
+    const prompts = [];
+    const rebuts = { tool: 'submit_plan', args: { ...defaults.planner.args, responses: [{ issue_id: 'R1', action: 'rebutted', note: 'not needed' }] } };
+    fakeAgents(orch, {
+      planner: [defaults.planner, rebuts],
+      plan_reviewer: [review('revise', issue)],
+      adjudicator: [{ tool: 'submit_ruling', args: { rulings: [{ issue_id: 'R1', ruling: 'uphold', reason: 'a test is missing' }] } }],
+      executor: [async (o, secret, x) => (prompts.push(x.prompt), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))],
+    });
+    const id = orch.start(config(cwd, { verify: undefined, plan: stage({ maxRounds: 2 }), implement: stage({ reviewer: null }) })).id;
+    const r = await waitPending(orch, id);
+    assert.ok(r.rulings?.length, r.pending.message);
+    orch.updateConfig(id, { plan: { enabled: false } });
+    orch.decide(id, r.pending.id, 'more');
+    assert.equal((await settle(orch, id)).status, 'completed', r.error);
+    assert.equal(prompts.length, 1);
+    assert.doesNotMatch(prompts[0], /THE USER SENT YOU A MESSAGE/);
+    assert.ok(!r.notes?.some((n) => n.agentId === 'user'));
   }
 });
 

@@ -26,6 +26,7 @@ import type {
   Round,
   RouteDecision,
   StageKey,
+  StageRun,
   PhaseKey,
   Verification,
   VerifyConfig,
@@ -883,6 +884,8 @@ export class Orchestrator {
     run.lastProgressAt = now();
     run.stoppedAt = undefined;
     run.stopAsked = undefined;
+    // (An agent the user stopped: this says how to go on.)
+    for (const a of Object.values(run.agents)) delete a.stoppedByUser;
     if (stopped) this.reopenApprovals(run);
     // What a sub-agent waited for counts until then only: the agent that started it goes on now. (Nor is a ruling waited for.)
     if (!held) for (const r of Object.values(run.resets ?? {})) delete r.agentId;
@@ -2297,9 +2300,9 @@ export class Orchestrator {
     const option = run.pending.options.find((o) => o.id === optionId);
     if (!option) throw new Error(L('無效的選項', 'Invalid option'));
     if (run.pending.question && optionId === 'answer' && !text?.trim()) throw new Error(L('請先寫下你的回答', 'Write your answer first'));
-    // What was written with it, for the agents that start later. (An answer to an agent is kept as a decision, and what goes
-    // back to an author as its round's feedback; with the others the workflow ends.)
-    if ((!run.pending.question || optionId === 'pause') && !['revise', 'more', 'abort', 'stop', 'incomplete'].includes(optionId)) this.keepWords(run, option.input ? besides(text) : text?.trim());
+    // What was written with it, for the agents that start later. (An answer to an agent is kept as a decision; with the
+    // others the workflow ends.)
+    if ((!run.pending.question || optionId === 'pause') && !['abort', 'stop', 'incomplete'].includes(optionId)) this.keepWords(run, option.input ? besides(text) : text?.trim());
     const wait = [...this.waits.values()].find((w) => w.card === run.pending);
     if (wait && optionId === 'pause') return this.pause(id);
     if (wait) {
@@ -4830,11 +4833,8 @@ export class Orchestrator {
       prevIssueKey = issueKey;
       pendingReview = review;
     }
-    // What the user wrote for the planner who does not go on: for the implementer.
-    if (off() && userFeedback && userFeedback !== IMPROVE) {
-      this.keepWords(run, userFeedback);
-      this.tellNext(run, userFeedback);
-    }
+    // What the user wrote for a planner who does not go on: for the implementer. (Not a ruling, nor the words of Aivenue.)
+    if (off() && run.notes?.some((x) => x.agentId === 'user' && x.text === userFeedback)) this.tellNext(run, userFeedback);
     if (off()) this.log(run, L('計畫階段已關閉：不再審查或修改計畫，接著實作', 'Planning was switched off: no more plan review or revision, on to the implementation'), 'info', true);
     stage.status = off() && !run.plan ? 'skipped' : 'approved';
     this.touch(run);
@@ -5235,8 +5235,11 @@ export class Orchestrator {
       const sharedParts = { kept: [] as { key: string; text: string }[], cut: [] as { key: string; chars: number }[] };
       // The user's words do not come once more with the shared context: neither those, nor what an earlier turn's had.
       const before = seenKey && !recapIds ? this.sharedSeen.get(seenKey) : undefined;
-      const isNew = (x: { text: string; ts: number }) => !(before && x.ts <= before) && !prompt.includes(`USER NOTE: ${x.text}`) && !heard.some((h) => `\n${h}\n`.includes(`\n${x.text}\n`));
-      const others = { ...run, notes: run.notes?.filter((n) => n.agentId !== 'user' || isNew(n)), userMessages: run.userMessages?.filter(isNew) };
+      const here = (text: string) => ['USER NOTE: ', 'USER FEEDBACK:\n'].some((x) => `${prompt}\n`.includes(`${x}${text}\n`)) || heard.some((h) => `\n${h}\n`.includes(`\n${text}\n`));
+      const isNew = (x: { text: string; ts: number }) => !(before && x.ts <= before) && !here(x.text);
+      // (What they wrote as they sent a round back is among the notes, too.)
+      const once = (s: StageRun): StageRun => ({ ...s, rounds: s.rounds.map((x) => (x.userFeedback && (here(x.userFeedback) || run.notes?.some((n) => n.agentId === 'user' && n.text === x.userFeedback)) ? { ...x, userFeedback: undefined } : x)) });
+      const others = { ...run, stages: { ...run.stages, plan: once(run.stages.plan), implement: once(run.stages.implement) }, notes: run.notes?.filter((n) => n.agentId !== 'user' || isNew(n)), userMessages: run.userMessages?.filter(isNew) };
       const shared = newOnly
         ? ''
         : contextBlock(others, info, ev, {
@@ -7059,8 +7062,8 @@ export class Orchestrator {
       const dec = stopped() ? { optionId: 'stop' } : await this.askOnce(run, stage, message, all, allowText, question, info);
       if (dec.optionId !== 'pause') return dec;
       const retry = options.some((o) => o.id === 'retry');
-      // (Asked again, the question has nobody to give these words to: the next agent gets them, as resume() sees to for its own.)
-      // (A main agent's words, these and what 「繼續」 comes with, are kept with the run. A sub-agent that is tried again takes its own.)
+      // These words wait with the run for the next main agent, as those 「繼續」 comes with do (resume). A sub-agent that is
+      // tried again takes its own.
       const own = retry && info?.parentId;
       if (!own) this.tellNext(run, dec.text);
       this.pause(run.id);

@@ -9,8 +9,11 @@
  */
 import type { SharedNote, UserWords, WorkflowRun } from './types';
 
+/** The note a message was kept as: written with it, or up to a moment later by 0.4.3. */
+const noteOf = (m: { ts: number; text: string }, n: SharedNote) => m.ts === n.ts || (n.ts > m.ts && n.ts - m.ts < 1000 && n.text.startsWith(m.text));
+
 /** Whether a note keeps words of the user that are no message of their own: given with 「繼續」, or written at a question. */
-export const isUserNote = (run: WorkflowRun, n: SharedNote): boolean => n.agentId === 'user' && !n.carried && !run.userMessages?.some((m) => m.ts === n.ts || (m.text && n.text.startsWith(m.text)));
+export const isUserNote = (run: WorkflowRun, n: SharedNote): boolean => n.agentId === 'user' && !n.carried && !run.userMessages?.some((m) => noteOf(m, n));
 
 /** This message's own words: the request that started it, the messages sent while it ran, and what was said with 「繼續」 or at a question. */
 export function ownUserWords(run: WorkflowRun): UserWords[] {
