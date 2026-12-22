@@ -134,20 +134,35 @@ test('套用要全部成功才算數：有一個檔案換不了（正被別的�
   const wt = await copyOf(p);
   write(wt.path, { 'app.js': 'one\nagent\n', 'report.csv': 'r1\nagent\n', 'src/z.js': 'mine\nz1\nz2\nz3\nz4\nagent\n', 'todo.md': 'my list\nagent\n', 'new/deep/x.txt': 'x\n' });
   fs.rmSync(path.join(wt.path, 'old.txt'));
-  const before = looks(cwd);
-  const real = fs.promises.rename;
-  fs.promises.rename = (from, to) => (String(to).endsWith('report.csv') && !fs.readFileSync(from, 'utf8').startsWith('r1\n\0') && fs.readFileSync(from, 'utf8').includes('agent') ? Promise.reject(Object.assign(new Error('EBUSY'), { code: 'EBUSY' })) : real(from, to));
-  try {
-    await assert.rejects(C.applyWorktree(wt), /report\.csv 正被別的程式開著.*都和原來一樣/);
-  } finally {
-    fs.promises.rename = real;
-  }
-  assert.deepEqual(looks(cwd), before);
+  /** Applying is refused while a program has this file open: the project is as it was. */
+  const refused = async (cwd, wt, name) => {
+    const before = looks(cwd);
+    const real = fs.promises.rename;
+    fs.promises.rename = (from, to) => (String(to).endsWith(name) && fs.readFileSync(from, 'utf8').includes('agent') ? Promise.reject(Object.assign(new Error('EBUSY'), { code: 'EBUSY' })) : real(from, to));
+    try {
+      await assert.rejects(C.applyWorktree(wt), new RegExp(`${name.replace('.', '\\.')} 正被別的程式開著.*都和原來一樣`));
+    } finally {
+      fs.promises.rename = real;
+    }
+    assert.deepEqual(looks(cwd), before);
+  };
+  await refused(cwd, wt, 'report.csv');
+  // (An agent was stopped while its git was at work.)
+  fs.writeFileSync(path.join(cwd, '.git', 'worktrees', 'r1', 'index.lock'), '');
   assert.match(await C.applyWorktree(wt), /已套用到你的專案/);
   assert.deepEqual(filesIn(cwd), { 'app.js': 'one\nagent\n', 'new/deep/x.txt': 'x\n', 'report.csv': 'r1\nagent\n', 'src/z.js': 'mine\nz1\nz2\nz3\nz4\nagent\n', 'staged.txt': 'staged\n', 'todo.md': 'my list\nagent\n' });
   assert.equal(git(cwd, 'diff', '--cached', '--name-only'), 'staged.txt\n');
   assert.equal(fs.existsSync(wt.path), false);
   fs.rmSync(p.dir, { recursive: true, force: true });
+  // The working folder is one below the top: what the user has beside it is as safe.
+  const q = project({ 'sub/report.csv': 'r1\n', 'beside.txt': 'b\n' });
+  write(q.cwd, { 'beside.txt': 'mine\nb\n', 'todo.md': 'my list\n' });
+  const below = await C.createWorktree(path.join(q.cwd, 'sub'), path.join(q.dir, 'home'), 'r1');
+  write(below.path, { 'sub/report.csv': 'r1\nagent\n', 'beside.txt': 'mine\nb\nagent\n', 'todo.md': 'my list\nagent\n' });
+  await refused(q.cwd, below, 'report.csv');
+  assert.match(await C.applyWorktree(below), /已套用到你的專案/);
+  assert.deepEqual(filesIn(q.cwd), { 'beside.txt': 'mine\nb\nagent\n', 'sub/report.csv': 'r1\nagent\n', 'todo.md': 'my list\nagent\n' });
+  fs.rmSync(q.dir, { recursive: true, force: true });
 });
 
 test('副本等著的時候你也改了同一個檔案：不同地方就合在一起，暫存區不動；同一行就完全不套用，說出是哪些檔案', async () => {
@@ -204,11 +219,11 @@ test('git 沒有收進去的成果不會跟著副本消失：被 .gitignore 排�
 });
 
 test('agent 在副本裡建立的 git 專案：看差異、套用、保留都不執行它自己設定裡的程式；一個 commit 都沒有的也照樣帶過來；只抓下來、沒有改過的子模組不算有變更', async () => {
-  for (const [committed, added] of [[true, true], [true, false], [false, false]]) {
-    for (const action of ['applyWorktree', 'keepWorktree']) {
+  for (const [at, committed, added] of [['web', true, true], ['web', true, false], ['web', false, false], ['.venv/src/pkg', true, true], ['.venv/src/pkg', true, false]]) {
+    for (const action of at === 'web' ? ['applyWorktree', 'keepWorktree'] : ['applyWorktree']) {
       const p = project({ 'a.txt': 'one\n' });
       const wt = await copyOf(p);
-      const web = path.join(wt.path, 'web');
+      const web = path.join(wt.path, at);
       const ran = path.join(p.dir, 'ran').replace(/\\/g, '/');
       write(web, { 'a.js': 'one\n', '.gitattributes': '*.js filter=planted\n' });
       git(web, 'init', '-q');
@@ -219,12 +234,15 @@ test('agent 在副本裡建立的 git 專案：看差異、套用、保留都不
       if (added) git(wt.path, 'add', '-A');
       git(web, 'config', 'filter.planted.clean', `sh -c 'echo ran >> "${ran}"; cat'`);
       write(web, { 'a.js': 'two\n' });
-      assert.deepEqual((await C.copyChanges(wt, p.changes)).map((f) => f.path), ['web/.gitattributes', 'web/a.js']);
-      for (const f of ['web', 'web/a.js']) await C.copyFileChange(wt, p.changes, { path: f }).catch(() => undefined);
+      // (Git finds it under this name too, where upper and lower case are the same.)
+      if (process.platform !== 'linux' && action === 'applyWorktree') fs.renameSync(path.join(web, '.git'), path.join(web, '.GIT'));
+      const listed = (await C.copyChanges(wt, p.changes)).map((f) => f.path);
+      if (at === 'web') assert.deepEqual(listed.filter((f) => !/\/\.GIT\//.test(f)), ['web/.gitattributes', 'web/a.js']);
+      for (const f of [at, `${at}/a.js`]) await C.copyFileChange(wt, p.changes, { path: f }).catch(() => undefined);
       const note = await C[action](wt, undefined, path.join(p.dir, 'left'));
-      assert.match(note, /它自己的 \.git 沒有：web/);
-      assert.equal(action === 'applyWorktree' ? fs.readFileSync(path.join(p.cwd, 'web/a.js'), 'utf8') : git(p.cwd, 'show', 'aivenue/r1:web/a.js'), 'two\n');
-      assert.equal(fs.existsSync(ran), false, `${action}, committed ${committed}, added ${added}`);
+      assert.ok(note.includes(`它自己的 .git 沒有：${at}`), note);
+      assert.equal(action === 'applyWorktree' ? fs.readFileSync(path.join(p.cwd, at, 'a.js'), 'utf8') : git(p.cwd, 'show', `aivenue/r1:${at}/a.js`), 'two\n');
+      assert.equal(fs.existsSync(ran), false, `${at}, ${action}, committed ${committed}, added ${added}`);
       fs.rmSync(p.dir, { recursive: true, force: true });
     }
   }
@@ -278,6 +296,26 @@ test('保留成分支：agent 在副本裡換了分支或停在某個 commit，�
   assert.match(await C.keepWorktree(wt, (_note, b) => (branch = b)), /aivenue\/r1-result.*先前的 commit 在 aivenue\/r1/);
   assert.deepEqual([branch, git(p.cwd, 'show', 'aivenue/r1:first.txt'), git(p.cwd, 'show', 'aivenue/r1-result:second.txt')], ['aivenue/r1-result', '1\n', '2\n']);
   fs.rmSync(p.dir, { recursive: true, force: true });
+});
+
+test('隔離副本的 .git 連結被改到別的地方時，看差異、套用、保留都不在那裡執行 git；專案本身是 git worktree 時也一樣', async () => {
+  for (const linked of [false, true]) {
+    const p = project({ 'a.txt': 'one\n' });
+    const cwd = linked ? path.join(p.dir, 'narrow') : p.cwd;
+    if (linked) git(p.cwd, 'worktree', 'add', '-q', '-b', 'narrow', cwd);
+    const wt = await copyOf({ ...p, cwd });
+    write(wt.path, { 'a.txt': 'agent\n' });
+    const planted = path.join(p.dir, 'planted');
+    git(p.dir, 'init', '-q', planted);
+    for (const to of [path.join(planted, '.git'), path.join(planted, '.git', 'worktrees', 'r1'), path.join(p.cwd, '.git')]) {
+      // (Git hides it on Windows, where such a file cannot be written over.)
+      fs.rmSync(path.join(wt.path, '.git'), { force: true });
+      fs.writeFileSync(path.join(wt.path, '.git'), `gitdir: ${to.replace(/\\/g, '/')}\n`);
+      for (const act of [() => C.copyChanges(wt, p.changes), () => C.applyWorktree(wt), () => C.keepWorktree(wt)]) await assert.rejects(act(), /\.git 連結被改動了/, to);
+    }
+    assert.equal(fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), 'one\n');
+    fs.rmSync(p.dir, { recursive: true, force: true });
+  }
 });
 
 test('專案本身是 git worktree 或子模組時，隔離副本照樣看得到差異、套用得了、保留得了', async () => {

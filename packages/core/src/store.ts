@@ -6,7 +6,7 @@ import { resetsAt } from './quotaWait';
 import { readWhole, renameOver, setAside, writeAtomic } from './sharedFile';
 import type { AgentEvent, RunHost, WorkflowPreset, WorkflowRun, WorkflowSummary } from './types';
 import { requestContext } from './windows';
-import { copyPath } from './worktree';
+import { hasCopy } from './worktree';
 
 /** A workflow run (an answer that is one is kept as a reference, see endOp). */
 const isRun = (v: unknown): v is WorkflowRun => !!v && typeof v === 'object' && typeof (v as WorkflowRun).id === 'string' && !!(v as WorkflowRun).config && !!(v as WorkflowRun).stages;
@@ -22,7 +22,7 @@ const OP_RESULT_MAX = 16 * 1024;
 /** Run and agent ids are used as folder and file names. */
 const SAFE_ID = /^[A-Za-z0-9][\w-]{0,79}$/;
 
-/** A record's folder on its way out (delete): no valid id, so it is never opened as a workflow. */
+/** A record's folder on its way out (putAway): no valid id, so it is never opened as a workflow. */
 const GONE = '.deleted-';
 
 const isInside = (parent: string, child: string) => {
@@ -161,7 +161,7 @@ export class RunStore {
     const host = /"host":"(app|vscode)"/.exec(readText(path.join(dir, 'run.json')) + readText(path.join(dir, 'run.prev.json')))?.[1];
     if (host && host !== this.host) return;
     const at = startOf(id) ?? fs.statSync(dir).mtimeMs;
-    this.damaged.set(id, { id, threadId: id, title: `${held ? L('現在讀不出來', 'Cannot be read now') : L('紀錄損壞', 'Damaged record')} ${when(at)}`, status: 'interrupted', createdAt: at, updatedAt: at, cwd: '', damaged: dir, ...(held ? { held } : {}), ...(fs.existsSync(copyPath(path.dirname(this.runsDir), id)) ? { copyLeft: true } : {}) });
+    this.damaged.set(id, { id, threadId: id, title: `${held ? L('現在讀不出來', 'Cannot be read now') : L('紀錄損壞', 'Damaged record')} ${when(at)}`, status: 'interrupted', createdAt: at, updatedAt: at, cwd: '', damaged: dir, ...(held ? { held } : {}), ...(hasCopy(path.dirname(this.runsDir), id) ? { copyLeft: true } : {}) });
   }
 
   /** A run listed as damaged is looked at once more: undefined when it still is, or is the other hub's, or gone. */
@@ -171,10 +171,9 @@ export class RunStore {
 
   loadAll(ids = fs.readdirSync(this.runsDir)): WorkflowRun[] {
     const out: WorkflowRun[] = [];
+    for (const id of ids) if (id.startsWith(GONE)) this.bringBack(id.slice(GONE.length));
     for (const id of ids) {
       try {
-        // (What a deletion could not remove any more.)
-        if (id.startsWith(GONE)) fs.rmSync(path.join(this.runsDir, id), { recursive: true, force: true });
         if (!SAFE_ID.test(id)) continue;
         const run = this.load(id);
         if (run === 'damaged' || run === 'held') this.listDamaged(id, run === 'held');
@@ -454,13 +453,14 @@ export class RunStore {
   }
 
   /**
-   * Deletes the records of these runs: all of them, or none. Their folders are renamed first, which Windows refuses
-   * while another program has a file in one of them open (tried for a second, then it throws).
+   * Puts the records of these runs away: all of them, or none (it throws then). Their folders are renamed, which Windows
+   * refuses while another program has a file in one of them open (tried for a second). From then on they are deleted:
+   * what Aivenue does not come to remove (clear) goes at a later start (putAwayBefore).
    */
-  async delete(ids: string[]): Promise<void> {
+  async putAway(ids: string[]): Promise<void> {
     for (const until = Date.now() + 1000; ; await new Promise((r) => setTimeout(r, 100))) {
       try {
-        this.putAway(ids);
+        this.renameAll(ids);
         break;
       } catch (e) {
         if (Date.now() > until) throw e;
@@ -475,16 +475,38 @@ export class RunStore {
       this.unsaved.delete(id);
       this.lastStage.delete(id);
       this.damaged.delete(id);
-      try {
-        fs.rmSync(path.join(this.runsDir, GONE + id), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
-      } catch {
-        // no longer listed; the rest goes at the next start (loadAll)
-      }
+    }
+  }
+
+  /** Removes the records of a run put away. Not `whole`: something else of it is still there, and the empty folder stays to say so at a later start. */
+  clear(id: string, whole = true): void {
+    const dir = path.join(this.runsDir, GONE + id);
+    try {
+      for (const f of whole ? [''] : fs.readdirSync(dir)) fs.rmSync(path.join(dir, f), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    } catch {
+      // a program has one of them open: at a later start
+    }
+  }
+
+  /** Runs put away of which something is left. */
+  putAwayBefore(): string[] {
+    return fs.readdirSync(this.runsDir).flatMap((f) => (f.startsWith(GONE) && !fs.existsSync(path.join(this.runsDir, f.slice(GONE.length))) ? [f.slice(GONE.length)] : []));
+  }
+
+  /** A deletion was refused, but this folder could not get its name back then: the run went on in a new one, where what it held belongs. */
+  private bringBack(id: string): void {
+    const [from, to] = [path.join(this.runsDir, GONE + id), path.join(this.runsDir, id)];
+    if (!fs.existsSync(to)) return;
+    try {
+      for (const f of fs.readdirSync(from)) if (!fs.existsSync(path.join(to, f))) fs.renameSync(path.join(from, f), path.join(to, f));
+      fs.rmSync(from, { recursive: true, force: true });
+    } catch {
+      // at the next start
     }
   }
 
   /** Renames these runs' folders, or none of them. (A run may have none: it was never saved.) */
-  private putAway(ids: string[]) {
+  private renameAll(ids: string[]) {
     const moved: string[] = [];
     try {
       for (const id of ids) {
@@ -493,7 +515,8 @@ export class RunStore {
         moved.push(id);
       }
     } catch (e) {
-      for (const id of moved) fs.renameSync(path.join(this.runsDir, GONE + id), this.runDir(id));
+      // (A backup or a virus scanner may be reading them just now: waited for.)
+      for (const id of moved) renameOver(path.join(this.runsDir, GONE + id), this.runDir(id));
       throw e;
     }
   }

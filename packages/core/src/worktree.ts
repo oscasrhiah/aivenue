@@ -109,8 +109,18 @@ export interface Worktree {
 }
 
 /** Where a workflow's isolated copy is, and its branch. */
-export const copyPath = (dataDir: string, runId: string) => path.join(dataDir, 'worktrees', runId);
+const copyPath = (dataDir: string, runId: string) => path.join(dataDir, 'worktrees', runId);
 const branchOf = (runId: string) => `aivenue/${runId}`;
+/** The copies of a workflow that are on the disk: the first is called by its id, later ones <id>-2, <id>-3 (nextCopy). */
+function copiesOf(dataDir: string, runId: string): string[] {
+  const dir = path.join(dataDir, 'worktrees');
+  const names = fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+  return names.filter((n) => n === runId || (n.startsWith(`${runId}-`) && /^\d+$/.test(n.slice(runId.length + 1)))).map((n) => path.join(dir, n));
+}
+/** Whether a copy is still one: taking it away begins with its link to the repository (removeFolder). */
+export const isCopy = (wtPath: string) => fs.existsSync(path.join(wtPath, '.git'));
+/** Whether a workflow has a copy on the disk that nobody applied, kept or discarded. */
+export const hasCopy = (dataDir: string, runId: string) => copiesOf(dataDir, runId).some(isCopy);
 
 /** A commit of Aivenue's own: as itself, without the project's hooks and without a signature. */
 const commit = (cwd: string, message: string) => git(cwd, ['-c', 'user.name=Aivenue', '-c', 'user.email=aivenue@localhost', '-c', 'commit.gpgSign=false', 'commit', '--no-verify', '--allow-empty', '-q', '-m', message]);
@@ -179,13 +189,16 @@ export async function createWorktree(cwd: string, dataDir: string, runId: string
   }
 }
 
-/** A free name for one more copy of a workflow (the first has its id): a branch of an earlier one may hold a result that was kept. */
-export async function nextCopy(cwd: string, dataDir: string, runId: string): Promise<string> {
-  for (let n = 2; ; n++) {
-    const name = `${runId}-${n}`;
+/** A free name for one more copy of a workflow (the first, `n` = 1, has its id): a branch of an earlier one may hold a result that was kept. */
+export async function nextCopy(cwd: string, dataDir: string, runId: string, n = 2): Promise<string> {
+  for (; ; n++) {
+    const name = n === 1 ? runId : `${runId}-${n}`;
     if (!fs.existsSync(copyPath(dataDir, name)) && !(await git(cwd, ['branch', '--list', branchOf(name)]).catch(() => ''))) return name;
   }
 }
+
+/** Whether a kept result is still on its branch only: not when the branch was merged into the project, or is gone. */
+export const keptApart = async (wt: Pick<Worktree, 'repo' | 'branch'>) => (await safeGit(wt.repo, ['merge-base', '--is-ancestor', `refs/heads/${wt.branch}`, 'HEAD'])).code === 1;
 
 /** A copy that goes on from the result kept on a branch, under a name of its own: discarding it leaves that branch alone. */
 export async function fromKept(wt: Worktree, name: string): Promise<Worktree> {
@@ -197,9 +210,9 @@ export async function fromKept(wt: Worktree, name: string): Promise<Worktree> {
 
 /**
  * The worktree's `.git` link must still point into the user's repository; an agent could otherwise
- * redirect it to a planted git folder whose config runs programs when Aivenue calls git there.
+ * redirect it to a planted git folder whose config runs programs when Aivenue calls git there. Returns where it points.
  */
-export function assertIntact(wt: Pick<Worktree, 'path' | 'repo'>): void {
+export function assertIntact(wt: Pick<Worktree, 'path' | 'repo'>): string {
   let link = '';
   try {
     if (fs.lstatSync(path.join(wt.path, '.git')).isFile()) link = fs.readFileSync(path.join(wt.path, '.git'), 'utf8');
@@ -213,6 +226,7 @@ export function assertIntact(wt: Pick<Worktree, 'path' | 'repo'>): void {
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
     throw new Error(L('隔離副本的 .git 連結被改動了，為了安全不在裡面執行 git。請檢查資料夾內容後手動處理：', 'The isolated copy\'s .git link was changed, so Aivenue will not run git in it. Inspect the folder and handle it manually: ') + wt.path);
   }
+  return path.resolve(wt.path, gitdir!);
 }
 
 /**
@@ -220,9 +234,11 @@ export function assertIntact(wt: Pick<Worktree, 'path' | 'repo'>): void {
  * changed would run outside that agent's sandbox. Returns the switches for the line ends.
  */
 export async function readyToStore(wt: Pick<Worktree, 'path' | 'repo' | 'filters'>): Promise<string[]> {
-  assertIntact(wt);
+  const gitdir = assertIntact(wt);
   if (wt.filters !== undefined && (await filtersOf(wt.path)) !== wt.filters)
     throw new Error(L('git 設定裡的篩選程式在工作流進行中被改動，套用或保留會執行它，為了安全沒有繼續。請檢查專案的 .git/config，再到這個資料夾自己取用變更：', "A filter program in the git configuration was changed during the workflow. Applying or keeping would run it, so Aivenue stopped, for safety. Check the project's .git/config, then take the changes from this folder yourself: ") + wt.path);
+  // (Left by a git that was ended in the middle, as when its agent is stopped: nobody works in the copy any more.)
+  await fs.promises.rm(path.join(gitdir, 'index.lock'), { force: true });
   await deleteNulFiles(wt.path);
   return lineEnds(wt.repo);
 }
@@ -251,19 +267,25 @@ export async function extraFiles(wt: Pick<Worktree, 'path' | 'baseCommit'>, env?
  * there: its own .git goes to `left`, and its files are files of the copy like any other. Returns those folders.
  */
 export async function stageAll(wt: Worktree, eol: string[], left: string): Promise<string[]> {
-  const { made, fetched } = await ownRepos(wt);
-  await moveAway(wt, made.map((p) => `${p}/.git`), left);
-  // (One the agent also committed is a link in the index: its files take that place.)
-  const links = new Set((await git(wt.path, ['ls-files', '-s', '-z'])).split('\0').filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1)));
-  const linked = made.filter((p) => links.has(p));
-  if (linked.length) await git(wt.path, ['rm', '-r', '-q', '-f', '--cached', '--', ...linked.map((p) => `:(top,literal)${p}`)]);
+  const opened: string[] = [];
+  let { made, fetched, links } = await ownRepos(wt);
+  // (Again: one may have been inside another.)
+  for (; made.length; { made, fetched, links } = await ownRepos(wt)) {
+    await moveAway(wt, made.map((p) => `${p}/.git`), left);
+    const held = made.find((p) => fs.existsSync(path.join(wt.path, p, '.git')));
+    if (held) throw new Error(L(`agent 另外建立的 git 專案正被別的程式開著，所以沒有繼續。關閉那個程式再按一次：${path.join(wt.path, held)}`, `Another program has a git project open that an agent made, so nothing was done. Close that program, then press again: ${path.join(wt.path, held)}`));
+    // (One the agent also committed is a link in the index: its files take that place.)
+    const linked = made.filter((p) => links.has(p));
+    if (linked.length) await git(wt.path, ['rm', '-r', '-q', '-f', '--cached', '--', ...linked.map((p) => `:(top,literal)${p}`)]);
+    opened.push(...made);
+  }
   await git(wt.path, [...eol, 'add', '-A', '--', ':/', ...without(fetched)]);
   // (Of a submodule of the project's, which commit it is at now, asked without looking at its files.)
   for (const p of fetched) {
     const at = await git(path.join(wt.path, p), ['rev-parse', '--verify', 'HEAD']).catch(() => '');
     if (at) await git(wt.path, ['update-index', '--cacheinfo', `160000,${at},${p}`]);
   }
-  return made;
+  return opened;
 }
 
 /** Pathspecs that keep git out of these folders. */
@@ -272,32 +294,39 @@ export const without = (repos: string[]) => repos.map((p) => `:(top,exclude,lite
 /**
  * Folders of the copy that are repositories of their own: `made` by an agent, or the project's submodules it `fetched`.
  * Git run on the copy would enter them and run what their own configuration names, which an agent can write; and it
- * stops at one that has no commit yet.
+ * stops at one that has no commit yet. `links`: what the index has as such a folder.
  */
-export async function ownRepos(wt: Pick<Worktree, 'path' | 'baseCommit'>): Promise<{ made: string[]; fetched: string[] }> {
-  const began = new Set((await git(wt.path, ['ls-tree', '-r', '-z', wt.baseCommit])).split('\0').filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1)));
-  const all: string[] = [];
+export async function ownRepos(wt: Pick<Worktree, 'path' | 'baseCommit'>): Promise<{ made: string[]; fetched: string[]; links: Set<string> }> {
+  const linksIn = (list: string) => new Set(list.split('\0').filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1)));
+  const [began, links, others] = await Promise.all([
+    git(wt.path, ['ls-tree', '-r', '-z', wt.baseCommit]).then(linksIn),
+    git(wt.path, ['ls-files', '-s', '-z']).then(linksIn),
+    git(wt.path, ['ls-files', '--others', '--exclude-standard', '-z']),
+  ]);
+  // Those git itself would enter, wherever they are (it lists one as a folder); and those it ignores, whose files come along.
+  const all = new Set([...links, ...others.split('\0').filter((p) => p.endsWith('/')).map((p) => p.slice(0, -1))]);
   const walk = async (dir: string): Promise<void> => {
     const entries = await fs.promises.readdir(path.join(wt.path, dir), { withFileTypes: true }).catch(() => []);
-    if (dir && entries.some((e) => e.name === '.git')) all.push(dir);
+    if (dir && entries.some((e) => e.name.toLowerCase() === '.git')) all.add(dir);
     // (What is inside a submodule is its own affair.)
     if (began.has(dir)) return;
     for (const e of entries) if (e.isDirectory() && !SKIP.has(e.name)) await walk(dir ? `${dir}/${e.name}` : e.name);
   };
   await walk('');
-  return { made: all.filter((p) => !began.has(p)), fetched: all.filter((p) => began.has(p)) };
+  const there = [...all].filter((p) => fs.existsSync(path.join(wt.path, p, '.git'))).sort();
+  return { made: there.filter((p) => !began.has(p)), fetched: there.filter((p) => began.has(p)), links };
 }
 
 /** The project's submodules that an agent fetched in the copy and changed there: git takes no more of them than which commit they are at. */
 export async function changedSubmodules(wt: Pick<Worktree, 'path' | 'baseCommit'>): Promise<string[]> {
-  const began = (await git(wt.path, ['ls-tree', '-r', '-z', wt.baseCommit])).split('\0').flatMap((l) => /^160000 commit (\w+)\t([\s\S]+)$/.exec(l) ?? []).filter((x, i) => i % 3);
   const out: string[] = [];
-  for (let i = 0; i < began.length; i += 2) {
-    const dir = path.join(wt.path, began[i + 1]);
-    if (!fs.existsSync(path.join(dir, '.git'))) continue;
+  for (const l of (await git(wt.path, ['ls-tree', '-r', '-z', wt.baseCommit])).split('\0')) {
+    const [, began, p] = /^160000 commit (\w+)\t([\s\S]+)$/.exec(l) ?? [];
+    const dir = p && path.join(wt.path, p);
+    if (!dir || !fs.existsSync(path.join(dir, '.git'))) continue;
     // (Asked there, with its own line ends and filters: with the project's, one only fetched can look changed.)
-    const same = (await git(dir, ['rev-parse', '--verify', 'HEAD']).catch(() => '')) === began[i];
-    if (!same || (await git(dir, [...(await lineEnds(dir)), ...(await noFilters(dir)), 'status', '--porcelain', '--ignore-submodules=dirty']))) out.push(began[i + 1]);
+    const same = (await git(dir, ['rev-parse', '--verify', 'HEAD']).catch(() => '')) === began;
+    if (!same || (await git(dir, [...(await lineEnds(dir)), ...(await noFilters(dir)), 'status', '--porcelain', '--ignore-submodules=dirty']))) out.push(p);
   }
   return out;
 }
@@ -308,7 +337,10 @@ export async function moveAway(wt: Pick<Worktree, 'path'>, files: string[], to: 
     const [from, dest] = [path.join(wt.path, p), path.join(to, p)];
     await fs.promises.mkdir(path.dirname(dest), { recursive: true });
     await fs.promises.rm(dest, { recursive: true, force: true });
-    await fs.promises.rename(from, dest).catch(() => fs.promises.cp(from, dest, { recursive: true, verbatimSymlinks: true }));
+    await fs.promises.rename(from, dest).catch(async () => {
+      await fs.promises.cp(from, dest, { recursive: true, verbatimSymlinks: true });
+      await fs.promises.rm(from, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => undefined);
+    });
   }
 }
 
@@ -351,46 +383,59 @@ export async function keepWorktree(wt: Worktree, done?: (note: string, branch: s
 const LOCAL = { env: { GIT_ALLOW_PROTOCOL: 'none', GIT_NO_LAZY_FETCH: '1' } };
 
 /**
- * Remove the worktree folder and its entry in the user's repository. Its link to the repository goes first: a copy
- * deleted only in part (a file held open, Aivenue closed meanwhile) is then never applied or kept (assertIntact), with
- * all that is missing in it taken for the agents' deletions.
+ * Takes a copy away that was dealt with: git's entry for it, its `branch`, and the folder. Its link to the repository
+ * goes first: what is left when a program has files open, or Aivenue is closed meanwhile, is then no copy any more. It
+ * is never applied or kept (assertIntact), with all that is missing in it taken for the agents' deletions, and goes at a
+ * later start. False: there is such a rest.
  */
-async function removeFolder(wt: Pick<Worktree, 'repo' | 'path'>): Promise<void> {
+async function takeAway(wt: Pick<Worktree, 'repo' | 'path'>, branch?: string): Promise<boolean> {
   // Only ever delete Aivenue's own worktree folders (dataDir/worktrees/<runId>).
   if (path.basename(path.dirname(path.resolve(wt.path))) !== 'worktrees') throw new Error(`not an isolated copy of Aivenue's: ${wt.path}`);
-  await deleteNulFiles(wt.path);
   try {
     if (fs.lstatSync(wt.path).isDirectory()) fs.unlinkSync(path.join(wt.path, '.git'));
   } catch {
     // gone already, or not the link file it should be
   }
-  try {
-    await fs.promises.rm(wt.path, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
-  } finally {
-    // Its entry alone; where that is refused (the folder is still there in part), the entries of all missing folders.
-    // (Forced twice: git locks a copy while it makes it, and leaves it so when it was ended in the middle.)
-    await git(wt.repo, ['worktree', 'remove', '--force', '--force', wt.path], LOCAL).catch(() => git(wt.repo, ['worktree', 'prune'], LOCAL)).catch(() => undefined);
-  }
-}
-
-/** Remove the worktree folder and its branch. */
-export async function removeWorktree(wt: Pick<Worktree, 'repo' | 'path' | 'branch'>): Promise<void> {
-  try {
-    await removeFolder(wt);
-  } finally {
-    await git(wt.repo, ['branch', '-D', wt.branch], LOCAL).catch(() => undefined);
-  }
+  await forget(wt);
+  if (branch) await git(wt.repo, ['branch', '-D', branch], LOCAL).catch(() => undefined);
+  await deleteNulFiles(wt.path);
+  await fs.promises.rm(wt.path, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }).catch(() => undefined);
+  return !fs.existsSync(wt.path);
 }
 
 /**
- * Remove the copy stored under a workflow's id, with its branch, when the workflow's record does not know it: closed
- * while it was being made (`cwd`: the project), or the record is damaged. Then the copy's own link says whose it is;
- * an agent could have changed that, so all git does there is to forget this one copy and its branch.
+ * Git's entry for this one copy goes, as `git worktree remove` does it. (That refuses while a rest of the folder is
+ * there; and `git worktree prune` takes the entry of every folder missing just now, one of the user's on a drive that
+ * is not plugged in too.)
  */
-export async function removeLeftCopy(dataDir: string, runId: string, cwd?: string): Promise<void> {
-  const wtPath = copyPath(dataDir, runId);
-  const repo = cwd ? await git(cwd, ['rev-parse', '--show-toplevel']).catch(() => undefined) : linkedRepo(wtPath);
-  if (repo || fs.existsSync(wtPath)) await removeWorktree({ repo: repo ?? path.dirname(wtPath), path: wtPath, branch: branchOf(runId) });
+async function forget(wt: Pick<Worktree, 'repo' | 'path'>): Promise<void> {
+  const entries = path.join(linkedRepo(wt.repo) ?? [path.join(wt.repo, '.git'), wt.repo].find((d) => fs.existsSync(path.join(d, 'worktrees'))) ?? wt.repo, 'worktrees');
+  const name = path.basename(wt.path);
+  for (const e of await fs.promises.readdir(entries).catch(() => [])) {
+    const at = await fs.promises.readFile(path.join(entries, e, 'gitdir'), 'utf8').catch(() => '');
+    if (at.trim().replace(/\\/g, '/').endsWith(`/worktrees/${name}/.git`)) await fs.promises.rm(path.join(entries, e), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => undefined);
+  }
+}
+
+/** Takes a copy away (takeAway): its folder alone, its result being on its branch; or for good. */
+export const removeFolder = (wt: Pick<Worktree, 'repo' | 'path'>) => takeAway(wt);
+export const removeWorktree = (wt: Pick<Worktree, 'repo' | 'path' | 'branch'>) => takeAway(wt, wt.branch);
+
+/**
+ * Takes the copies away that are stored under a workflow's id and that its record does not know: closed while one was
+ * being made (`cwd`: the project), or the record is damaged or deleted. One that still is a copy goes with its branch;
+ * of one dealt with before only the folder is left, and a branch that was kept stays (as that of `known`, the one on
+ * record). The copy's own link says whose it is where `cwd` does not; an agent could have changed that, so all git does
+ * there is to forget this one copy and its branch. False: a program has something in them open.
+ */
+export async function removeLeftCopies(dataDir: string, runId: string, o: { cwd?: string; known?: string } = {}): Promise<boolean> {
+  const project = o.cwd && (await git(o.cwd, ['rev-parse', '--show-toplevel']).catch(() => undefined));
+  let gone = true;
+  for (const wtPath of copiesOf(dataDir, runId)) {
+    const wt = { repo: project || linkedRepo(wtPath) || path.dirname(wtPath), path: wtPath, branch: branchOf(path.basename(wtPath)) };
+    if (!(await (isCopy(wtPath) && wtPath !== o.known ? removeWorktree(wt) : removeFolder(wt)))) gone = false;
+  }
+  return gone;
 }
 
 /** The git folder that a `.git` link file leads to: of a copy or another linked worktree the repository's, of a submodule its own. Undefined: there is no such file. */
