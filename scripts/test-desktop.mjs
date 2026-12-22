@@ -34,8 +34,12 @@ async function start(o = {}) {
     whenReady: async () => undefined,
     getVersion: () => '0.4.3',
     getName: () => 'Aivenue',
-    // As Electron does it: the windows close (without window-all-closed), then will-quit may still hold it up.
+    // As Electron does it: the windows close (without window-all-closed), then will-quit may still hold it up. While that
+    // goes on, and until what it set off at once is over, another quit() does nothing.
     quit: () => {
+      if (d.quitting) return;
+      d.quitting = true;
+      setImmediate(() => (d.quitting = false));
       app.emit('before-quit');
       if (d.win && !d.win.gone && !d.win.close(true)) return;
       let kept = false;
@@ -203,6 +207,7 @@ test('桌面版：有工作流在執行時，關閉視窗先問一次；取消�
   d = await start();
   d.closing = new Promise(() => undefined);
   d.app.quit();
+  await tick();
   d.app.quit();
   assert.deepEqual(d.did.slice(-2), ['hub closed', 'quit']);
   d = await start();

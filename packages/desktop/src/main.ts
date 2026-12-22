@@ -184,6 +184,7 @@ if (!app.requestSingleInstanceLock()) {
     e.preventDefault();
     const closing = hub.close();
     hub = undefined;
-    void closing.catch(() => undefined).then(() => app.quit());
+    // (A moment later: Electron takes no quit() before this event is over, and the hub may close at once.)
+    void closing.catch(() => undefined).then(() => setImmediate(() => app.quit()));
   });
 }
