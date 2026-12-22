@@ -10,7 +10,7 @@ import { test } from './lib/test-shard.mjs';
 
 // What a workflow changed, line by line (packages/core/src/changes.ts), with the real git on throwaway repositories.
 const bundled = await build({
-  stdin: { contents: `export * from './packages/core/src/changes'; export { applyWorktree, createWorktree } from './packages/core/src/worktree'; export { diffSnapshots, snapshot } from './packages/core/src/outputs'; export { diffRows } from './packages/ui/src/diffRows';`, resolveDir: process.cwd() },
+  stdin: { contents: `export * from './packages/core/src/changes'; export { applyWorktree, createWorktree, noFilters } from './packages/core/src/worktree'; export { diffSnapshots, snapshot } from './packages/core/src/outputs'; export { diffRows } from './packages/ui/src/diffRows';`, resolveDir: process.cwd() },
   bundle: true,
   platform: 'node',
   format: 'cjs',
@@ -243,6 +243,17 @@ test('不是 git 專案、git 設定在工作流中被改動、開始時的內�
   assert.deepEqual(await fine.lines('a.txt'), ['-b', '+c']);
 });
 
+test('讀不出 git 設定時，不知道要關掉哪些篩選程式，就不當成一個都沒有', async () => {
+  const { cwd } = project({ 'a.txt': 'a\n' }, { 'filter.mark.clean': 'cat' });
+  // (The user's own settings may name others, Git LFS for one.)
+  const mark = async () => (await C.noFilters(cwd)).filter((x) => x.startsWith('filter.mark.'));
+  assert.deepEqual(await mark(), ['filter.mark.clean=', 'filter.mark.smudge=', 'filter.mark.process=', 'filter.mark.required=false']);
+  git(cwd, 'config', '--remove-section', 'filter.mark');
+  assert.deepEqual(await mark(), []);
+  fs.appendFileSync(path.join(cwd, '.git/config'), '[filter "x\n');
+  await assert.rejects(C.noFilters(cwd), /config/);
+});
+
 test('停止的工作流：沒改到的檔案不留內容（沒進版控的可能很多），接續時再留一次；停止期間你改過的就說無法確定，不會拿錯的內容來比', async () => {
   const { cwd, changes } = project({ 'a.txt': 'a\n' });
   write(cwd, { 'one.txt': '1\n', 'two.txt': '2\n', 'three.txt': '3\n' });
@@ -260,15 +271,15 @@ test('停止的工作流：沒改到的檔案不留內容（沒進版控的可�
 });
 
 test('工作資料夾是專案裡的子資料夾、或另一份 git worktree 時也一樣；只看工作資料夾裡的檔案', async () => {
-  const { cwd, dir, changes } = project({ 'pkg/a.txt': 'a\n', 'other/b.txt': 'b\n' });
+  const { cwd, dir, changes } = project({ 'pkg/a.txt': 'a\n', 'pkg/b.txt': 'b\n', 'other/b.txt': 'b\n' });
   const linked = path.join(dir, 'linked');
   git(cwd, 'worktree', 'add', '-q', '-b', 'side', linked);
   for (const root of [cwd, linked]) {
     const pkg = path.join(root, 'pkg');
-    write(root, { 'pkg/mine.txt': 'm\n', 'other/mine.txt': 'm\n' });
+    write(root, { 'pkg/b.txt': 'mine\n', 'pkg/mine.txt': 'm\n', 'other/mine.txt': 'm\n' });
     const before = print(path.join(cwd, '.git'));
-    const w = await workflow(pkg, changes, () => write(pkg, { 'a.txt': 'A\n', 'mine.txt': 'M\n', 'new.txt': 'n\n' }));
-    assert.deepEqual([w.why, await w.lines('a.txt'), await w.lines('mine.txt'), await w.lines('new.txt')], [undefined, ['-a', '+A'], ['-m', '+M'], ['+n']]);
+    const w = await workflow(pkg, changes, () => write(pkg, { 'a.txt': 'A\n', 'b.txt': 'B\n', 'mine.txt': 'M\n', 'new.txt': 'n\n' }));
+    assert.deepEqual([w.why, await w.lines('a.txt'), await w.lines('b.txt'), await w.lines('mine.txt'), await w.lines('new.txt')], [undefined, ['-a', '+A'], ['-mine', '+B'], ['-m', '+M'], ['+n']]);
     assert.equal(print(path.join(cwd, '.git')), before);
   }
 });
@@ -395,7 +406,7 @@ test('git 記成連結、資料夾裡是一般檔案的（Windows 的預設）�
   assert.deepEqual([fs.lstatSync(path.join(cwd, 'link.txt')).isFile(), fs.readFileSync(path.join(cwd, 'link.txt'), 'utf8')], [true, 'real.txt']);
 });
 
-test('只改了檔名大小寫的檔案（Windows）：新舊兩列都是同一個檔案，看得到改了哪幾行，也還原得了', { skip: process.platform !== 'win32' }, async () => {
+test('只改了檔名大小寫的檔案（Windows）：新舊兩列都是同一個檔案，看得到改了哪幾行，也還原得了', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
   const { cwd, changes } = project({ 'src/Button.tsx': 'one\ntwo\n' });
   const w = await workflow(cwd, changes, () => {
     fs.renameSync(path.join(cwd, 'src/Button.tsx'), path.join(cwd, 'src/button.tsx'));
