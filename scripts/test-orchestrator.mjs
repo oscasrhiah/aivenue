@@ -10720,8 +10720,8 @@ test('交給審查者的變更清單：agent 推送過也照樣用 git 讀；只
   assert.equal(fs.existsSync(mark), false);
 });
 
-test('刪除對話：還沒處理的隔離副本，連同副本資料夾、git 裡的登記和分支一起移除；清單先標出這種對話；已保留的分支不動', async () => {
-  const { orch, cwd } = setup();
+test('刪除對話：還沒處理的隔離副本，連同副本資料夾、git 裡的登記和分支一起移除，中途被強制結束的下次啟動時做完；清單先標出這種對話；已保留的分支不動', async () => {
+  const { orch, cwd, dir } = setup();
   const git = gitProject(cwd);
   fakeAgents(orch, { executor: [writesOne] });
   const run = async () => finished(orch, orch.start(config(cwd, { ...withoutPlan, isolation: 'worktree' })).id);
@@ -10742,6 +10742,16 @@ test('刪除對話：還沒處理的隔離副本，連同副本資料夾、git �
   assert.equal(git('worktree', 'list').trim().split('\n').length, 1);
   assert.equal(git('branch', '--list', 'aivenue/*').trim(), kept.worktree.branch);
   assert.equal(fs.existsSync(path.join(cwd, 'one.txt')), false);
+
+  // Ended by force after git had forgotten the copy: its link and git's entry are gone, its branch and folder are not.
+  const cut = await run();
+  orch.suspendAll();
+  fs.renameSync(orch.d.store.dirOf(cut.id), path.join(orch.d.store.dirOf(cut.id), '..', `.deleted-${cut.id}`));
+  fs.rmSync(path.join(cut.worktree.path, '.git'));
+  fs.rmSync(path.join(cwd, '.git', 'worktrees', path.basename(cut.worktree.path)), { recursive: true });
+  const { orch: next } = setup({ dir });
+  await next.sweep();
+  assert.deepEqual([fs.existsSync(cut.worktree.path), git('branch', '--list', 'aivenue/*').trim(), fs.readdirSync(path.dirname(orch.d.store.dirOf(cut.id)))], [false, kept.worktree.branch, []]);
 });
 
 test('「保留」和「套用」一成就記下來：副本資料夾還在刪、Aivenue 就關閉，或之後 run.json 壞掉，重新開啟後都不會再問一次；刪掉對話，保留的分支還在', async () => {

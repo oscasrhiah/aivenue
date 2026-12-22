@@ -488,9 +488,17 @@ export class RunStore {
     }
   }
 
-  /** Runs put away of which something is left. */
-  putAwayBefore(): string[] {
-    return fs.readdirSync(this.runsDir).flatMap((f) => (f.startsWith(GONE) && !fs.existsSync(path.join(this.runsDir, f.slice(GONE.length))) ? [f.slice(GONE.length)] : []));
+  /** Runs put away of which something is left, with the record as long as it is there. */
+  putAwayBefore(): { id: string; run?: WorkflowRun }[] {
+    return fs.readdirSync(this.runsDir).flatMap((f) => {
+      const id = f.slice(GONE.length);
+      if (!f.startsWith(GONE) || fs.existsSync(path.join(this.runsDir, id))) return [];
+      try {
+        return [{ id, run: JSON.parse(fs.readFileSync(path.join(this.runsDir, f, 'run.json'), 'utf8')) }];
+      } catch {
+        return [{ id }];
+      }
+    });
   }
 
   /** A deletion was refused, but this folder could not get its name back then: the run went on in a new one, where what it held belongs. */

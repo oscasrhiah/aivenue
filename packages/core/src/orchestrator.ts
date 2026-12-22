@@ -2415,7 +2415,7 @@ export class Orchestrator {
 
   /** What is left of deleted conversations and of isolated copies dealt with: Aivenue was closed meanwhile, or a program had something of it open. */
   private async sweep(): Promise<void> {
-    for (const id of this.d.store.putAwayBefore()) this.d.store.clear(id, await removeLeftCopies(this.d.dataDir, id));
+    for (const { id, run } of this.d.store.putAwayBefore()) this.d.store.clear(id, await this.removeCopies(id, run).catch(() => false));
     for (const run of [...this.runs.values()]) {
       const wt = run.worktree;
       if (!wt || this.executions.has(run.id) || this.copyBusy.has(run.id)) continue;
