@@ -1277,6 +1277,13 @@ test('290 px 的側欄裡，檔案清單和檔案視窗的標題都寫出整個�
   assert.deepEqual(await p.at("(() => { const h = document.querySelector('.dialog-title'); const box = h.getBoundingClientRect(); const text = document.createRange(); text.selectNodeContents(h); return [h.textContent, [...text.getClientRects()].every((r) => r.right <= box.right + 0.5 && r.bottom <= box.bottom + 0.5), box.right <= document.querySelector('.dialog-head .icon-btn').getBoundingClientRect().left]; })()"), [name, true, true]);
 });
 
+test('290 px 的側欄裡，對話紀錄的一行有很長、沒有空格的名稱（另一段對話的標題、路徑），對話也不會左右捲動', onPage, async () => {
+  const log = ['info', 'warn', 'error'].map((level) => ({ ts: NOW, level, chat: true, text: `Preflight: the workflow of another chat, "packages_core_src_orchestrator_ts_resumeInterrupted_fails", is running in this folder` }));
+  const p = await open({ vscode: true, runs: [chat('a', 'a', { run: { log } })] }, { width: 290, hash: '#/run/a' });
+  await p.until("document.querySelectorAll('.divider.event').length === 3");
+  assert.deepEqual(await p.at("((e) => [e.scrollWidth - e.clientWidth, document.documentElement.scrollWidth])(document.querySelector('.thread'))"), [0, 290]);
+});
+
 test('背景程序的視窗在 290 px 的側欄裡，很長的日誌路徑也不會超出視窗', onPage, async () => {
   const proc = { pid: 4321, purpose: '下載資料', cleanup: 'keep', agentId: 'x', startedAt: NOW, alive: true };
   const log = 'C:\\Users\\someone\\AppData\\Local\\Temp\\downloads_of_today\\test_data_part_1.log';

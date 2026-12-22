@@ -702,6 +702,11 @@ p {
   margin-top: calc((1lh - 14px) / 2);
 }
 
+/* (A path, another chat's title: longer than a narrow column.) */
+.divider.event > span {
+  overflow-wrap: anywhere;
+}
+
 .divider.warn,
 .divider.warn span {
   color: var(--warn);
