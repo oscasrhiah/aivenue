@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { L } from './i18n';
 import { trackWaiting } from './promptStats';
 import { resetsAt } from './quotaWait';
-import { readWhole, setAside, writeAtomic } from './sharedFile';
+import { readWhole, renameOver, setAside, writeAtomic } from './sharedFile';
 import type { AgentEvent, RunHost, WorkflowPreset, WorkflowRun, WorkflowSummary } from './types';
 import { requestContext } from './windows';
 
@@ -328,7 +328,7 @@ export class RunStore {
     const stage = JSON.stringify([run.status, run.endedAt, ...Object.values(run.stages ?? {}).map((st) => [st?.status, st?.rounds?.length])]);
     if (this.lastStage.get(run.id) === stage) {
       fs.writeFileSync(file + '.tmp', text);
-      fs.renameSync(file + '.tmp', file);
+      renameOver(file + '.tmp', file);
       return;
     }
     // Another stage, round or state, or the end: onto the disk now, with a copy that the saves until the next one leave alone.

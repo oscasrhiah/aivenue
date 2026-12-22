@@ -19,10 +19,21 @@ export function writeAtomic(file: string, text: string, mode?: number) {
     } finally {
       fs.closeSync(fd);
     }
-    fs.renameSync(tmp, file);
+    renameOver(tmp, file);
   } catch (e) {
     fs.rmSync(tmp, { force: true });
     throw e;
+  }
+}
+
+/** Rename over a file. Windows refuses it while another program (the other hub, a backup) has that file open: tried again for a second. */
+export function renameOver(from: string, to: string) {
+  for (const until = Date.now() + 1_000; ; pause(20)) {
+    try {
+      return fs.renameSync(from, to);
+    } catch (e) {
+      if (!['EPERM', 'EACCES', 'EBUSY'].includes((e as NodeJS.ErrnoException).code ?? '') || Date.now() > until) throw e;
+    }
   }
 }
 
@@ -49,6 +60,8 @@ export function brokenFiles(dir: string): string[] {
 const LOCK_WAIT_MS = 3_000;
 /** An empty lock (its owner stopped between making it and writing its name) older than this is left over. */
 const EMPTY_LOCK_MS = 10_000;
+/** A lock of another computer name (this one was renamed, a container started anew) older than this is left over: its process cannot be asked about. */
+const OTHER_HOST_MS = 60_000;
 /** How long releasing the lock tries again after a failed read. */
 const RELEASE_WAIT_MS = 1_000;
 /** A change takes milliseconds: a lock is waited on this long before its owner's start time is asked for (a process query, half a second on Windows). */
@@ -141,7 +154,8 @@ export function readWhole<T>(file: string, ok: (v: unknown) => boolean): T | und
  *
  * The lock names its owner (PID, when that process started, host, a token of its own). It is taken over only when the
  * owner is provably gone: its process ended, or the PID now belongs to a process started at another time. A live owner,
- * however long it takes, is waited for and then the change is refused with an error: a change is never forced.
+ * however long it takes, is waited for and then the change is refused with an error: a change is never forced. (An owner
+ * of another computer name cannot be checked: its lock is left over after a minute, since a change takes milliseconds.)
  * Each holder removes the lock only while it is still its own.
  *
  * No file is a first run. One that cannot be parsed (the power went while it was written) is not: it is set aside under
@@ -166,9 +180,9 @@ export class SharedJson<T extends object> {
     this.told = this.value = this.load();
   }
 
-  /** The content as it is now, for reading only. `everyMs`: the file is looked at no more often than that. */
+  /** The content as it is now, for reading only. `everyMs`: the file is looked at no more often than that. (The clock may be set back meanwhile.) */
   get(everyMs = 0): T {
-    if (this.changing || Date.now() - this.lookedAt < everyMs) return this.value;
+    if (this.changing || Math.abs(Date.now() - this.lookedAt) < everyMs) return this.value;
     this.lookedAt = Date.now();
     if (this.fileStamp() !== this.stamp) this.value = this.load();
     return this.value;
@@ -262,7 +276,8 @@ export class SharedJson<T extends object> {
     // The whole wait, the check of the owner's process included, ends at `until`.
     const until = Date.now() + LOCK_WAIT_MS;
     const askAfter = Date.now() + BRIEF_MS;
-    const timedOut = () => new Error('settings are being saved by another Aivenue: try again');
+    const name = path.basename(this.file);
+    const timedOut = () => new Error(L(`另一個 Aivenue 正在儲存 ${name}，這次的修改沒有存進去，請稍後再試。如果沒有別的 Aivenue 在執行，請刪除 ${lock}`, `${name} is being saved by another Aivenue: this change was not saved, try again later. If no other Aivenue is running, remove ${lock}`));
     // A lock judged held by a live owner is not checked again (that check runs a process query).
     const living = new Set<string>();
     let refused = 0;
@@ -271,9 +286,13 @@ export class SharedJson<T extends object> {
         const fd = fs.openSync(lock, 'wx');
         try {
           fs.writeSync(fd, mine);
-        } finally {
+        } catch (e) {
+          // (A full disk: an empty lock left there would hold up the next changes.)
           fs.closeSync(fd);
+          fs.rmSync(lock, { force: true });
+          throw e;
         }
+        fs.closeSync(fd);
         break;
       } catch (e) {
         const { code } = e as NodeJS.ErrnoException;
@@ -288,7 +307,7 @@ export class SharedJson<T extends object> {
         if ('error' in seen) {
           // Could not be read. On Windows a lock being removed reads as EPERM for a moment: tried again until the
           // deadline; still unreadable then, the change is refused with why. Never taken over.
-          if (Date.now() > until) throw new Error(`the settings lock ${lock} cannot be read (${seen.error}): settings not saved. If no Aivenue is running, remove that file.`);
+          if (Date.now() > until) throw new Error(L(`鎖檔 ${lock} 讀不出來（${seen.error}），${name} 沒有儲存。如果沒有別的 Aivenue 在執行，請刪除這個檔案`, `The lock ${lock} cannot be read (${seen.error}): ${name} was not saved. If no other Aivenue is running, remove that file`));
           pause(20);
           continue;
         }
@@ -360,7 +379,9 @@ function ownerGone(text: string, age: number, timeLeft: number): boolean {
     // empty or cut short: its owner stopped right after making it, unless it is still writing
     return age > EMPTY_LOCK_MS;
   }
-  if (!owner || typeof owner.pid !== 'number' || owner.host !== os.hostname()) return false;
+  if (!owner || typeof owner.pid !== 'number') return false;
+  // (Only once it was waited for, `timeLeft`: the clock of another computer on a shared folder may differ.)
+  if (owner.host !== os.hostname()) return timeLeft > 0 && age > OTHER_HOST_MS;
   if (!alive(owner.pid)) return true;
   // This process: never holding it now (a change runs to its end without anything else in between), so it is a lock
   // left by an earlier change whose release failed; or, with another start time, an earlier process with this PID.
