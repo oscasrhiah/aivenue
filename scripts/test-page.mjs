@@ -37,6 +37,10 @@ function standInHub(data) {
     },
     'providers.list': () => data.providers ?? [],
     'providers.models': () => [],
+    'providers.setSharedOnly': ({ id, on }) => {
+      data.providers = data.providers.map((p) => (p.spec.id === id ? { ...p, sharedOnly: on || undefined } : p));
+      window.push('providers', data.providers);
+    },
     'presets.list': () => [],
     'workflows.list': lists,
     'workflows.get': ({ id }) => data.runs.find((r) => r.id === id),
@@ -105,7 +109,7 @@ test.after(async () => {
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
 });
 
-const KEYS = { Tab: 9, Enter: 13, Escape: 27, ArrowDown: 40, F2: 113 };
+const KEYS = { Tab: 9, Enter: 13, Escape: 27, Space: 32, ArrowDown: 40, F2: 113 };
 let pages = 0;
 /** The page at `hash` in a window `width` wide, on a stand-in hub with `data`. */
 async function open(data, { width = 1300, hash = '#/new' } = {}) {
@@ -133,7 +137,7 @@ async function open(data, { width = 1300, hash = '#/new' } = {}) {
     async press(...keys) {
       for (const k of keys) {
         const key = k.replace('Shift+', '');
-        for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode: KEYS[key], modifiers: k === key ? 0 : 8, ...(type === 'keyDown' && key === 'Enter' ? { text: '\r' } : {}) });
+        for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key: key === 'Space' ? ' ' : key, code: key, windowsVirtualKeyCode: KEYS[key], modifiers: k === key ? 0 : 8, ...(type === 'keyDown' ? { text: { Enter: '\r', Space: ' ' }[key] } : {}) });
       }
     },
     type: (text) => cdp.send('Input.insertText', { text }),
@@ -287,6 +291,25 @@ test('工作流設定收起來的段落：裡面有要你看的事就自己展�
   await p.until(`!!${row('預檢與試跑')}.querySelector('.btn')`);
   await p.at(`${row('預檢與試跑')}.querySelector('.btn').click()`);
   await p.until(`${ROWS}[7] === '+預檢與試跑：1 個錯誤' && ${ROWS}[1] === '+額外資料夾：1 個，和預設不同'`);
+});
+
+test('供應商頁：Claude Code 有「只用 Aivenue 分享的 MCP 與 Skill」開關，Codex 的寫出它真正關掉什麼，沒有這種參數的不顯示；用鍵盤開關，另一個視窗改了也跟著變', onPage, async () => {
+  const run = { common: [], sharedOnly: { args: [['--x']] } };
+  const providers = [provider('claude', 'Claude Code', { run, output: 'claude-stream' }), provider('codex', 'Codex', { run, output: 'codex-jsonl' }), provider('qwen', 'Qwen Code', { run: { common: [] }, output: 'claude-stream' })].map((p) => ({ ...p, authMode: 'subscription' }));
+  const p = await open({ runs: [], providers }, { hash: '#/settings/providers' });
+  await p.until("document.querySelectorAll('.prow-toggle').length === 3");
+  await p.at("document.querySelectorAll('.prow-toggle').forEach((b) => b.click())");
+  const rows = "[...document.querySelectorAll('.prow')].map((r) => r.querySelector('.sub-switch')?.firstChild.firstChild.textContent)";
+  await p.until(`${rows}[0]`);
+  assert.deepEqual(await p.at(rows), ['只用 Aivenue 分享的 MCP 與 Skill', '不載入你自己的 plugin 與 ChatGPT App', null]);
+  const input = "document.querySelector('.prow [role=switch]')";
+  assert.deepEqual(await p.at(`[${input}.checked, ${input}.ariaLabel]`), [false, 'Claude Code：只用 Aivenue 分享的 MCP 與 Skill']);
+  await p.at(`${input}.focus()`);
+  await p.press('Space');
+  await p.until(`${input}.checked`);
+  assert.deepEqual(await p.at('window.hub.providers.map((x) => !!x.sharedOnly)'), [true, false, false]);
+  await p.at("window.push('providers', window.hub.providers.map((x) => ({ ...x, sharedOnly: undefined })))");
+  await p.until(`!${input}.checked`);
 });
 
 // No page shows this view at the moment, so it is drawn without a browser.

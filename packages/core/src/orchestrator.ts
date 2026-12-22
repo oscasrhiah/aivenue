@@ -4044,7 +4044,8 @@ export class Orchestrator {
       let auth;
       let mcpServers;
       try {
-        auth = await this.d.registry.runAuth(info.provider);
+        // (/compact is a command of the CLI's own.)
+        auth = await this.d.registry.runAuth(info.provider, prompt.startsWith('/'));
         // Before the CLI starts, once per conversation (e.g. Windows about to ask for administrator rights).
         for (const n of auth?.notices ?? []) if (!run.log.some((l) => l.text === n)) this.log(run, n, 'warn', true);
         mcpServers = lean ? [] : await this.d.capabilities.serversFor(info.provider);

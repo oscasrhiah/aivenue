@@ -1444,6 +1444,23 @@ test('別的 agent 跑過、檔案也沒改過的指令又跑一次：提醒先�
   assert.match(reply, /already did this[\s\S]*pytest -q[\s\S]*search_records/);
 });
 
+test('Aivenue 送給 CLI 的 /compact 不關掉 CLI 自己的指令：只有那一輪這樣啟動，其他的照開關', async () => {
+  const claude = (id) => ({ ...spec(id), output: 'claude-stream', run: { args: [], resume: [['--resume', '{sessionId}']] } });
+  const { orch, cwd } = setup({ registry: { get: claude, runAuth: async (_id, command) => ({ env: {}, args: [[command ? 'commands stay' : 'as switched']] }) } });
+  fakeAgents(orch, { executor: [async (o, secret) => (await o.callTool(secret, 'submit_work', { summary: 'done' }), { lastSeq: 1, exitCode: 0, resumed: false, finalText: 'done', sessionId: 'sess-1' })] });
+  const id = orch.start(config(cwd, { ...noPlan, implement: { ...config(cwd).implement, reviewer: null } })).id;
+  const r = await settle(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  const seen = [];
+  globalThis.__fakeAgent = async (a) => (seen.push([a.prompt, a.auth.args.flat()]), { lastSeq: 1, exitCode: 0, resumed: true, finalText: 'compacted', sessionId: 'sess-1' });
+  const agent = Object.values(r.agents)[0];
+  orch.compactAgentNow(id, agent.id);
+  for (let i = 0; i < 200 && !agent.context?.compactedAt; i++) await new Promise((res) => setTimeout(res, 25));
+  assert.deepEqual(seen, [['/compact', ['commands stay']]]);
+  await orch.invoke(r, agent, 'go on', 'write', 'sess-1');
+  assert.deepEqual(seen.at(-1)[1], ['as switched']);
+});
+
 test('整理員：新筆記滿門檻就依主題整理，附出處；漏掉的逐字保留；read_context {topic} 拿得到', async () => {
   const { orch, cwd } = setup();
   let topic;

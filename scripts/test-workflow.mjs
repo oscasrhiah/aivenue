@@ -1961,6 +1961,38 @@ test('只回答別的 agent 問題的那一輪不能改檔案：唯讀旗標和�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('只用 Aivenue 分享的 MCP 與 Skill：這一版 CLI 不認得的參數不帶，並說明自己的仍會載入；常駐的 CLI 在開關改變後不沿用', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-shared-only-'));
+  const cli = path.join(dir, 'cli.js');
+  // It stays running and answers each message with its PID and how it was started; its help lists only one of the two flags.
+  fs.writeFileSync(
+    cli,
+    `if (process.argv.includes('--help')) console.log('  --strict-mcp-config   Only use MCP servers from --mcp-config');
+else require('readline').createInterface({ input: process.stdin }).on('line', () => console.log(JSON.stringify({ type: 'result', session_id: 's1', result: JSON.stringify({ pid: process.pid, args: process.argv.slice(2) }) })));`,
+  );
+  const spec = { id: 'fake', name: 'Fake', command: process.execPath, run: { fresh: [[cli]], resume: [[cli], ['--resume', '{sessionId}']], common: [], prompt: 'stdin', persistent: { args: [], stdinTemplate: '{promptJson}' } }, output: 'claude-stream' };
+  const { args, noCommands } = W.BUILTIN_PROVIDERS.find((p) => p.id === 'claude').run.sharedOnly;
+  const pool = new W.CliPool(60000);
+  const turn = async (auth, resumeSessionId) => {
+    const told = [];
+    const r = await W.runAgent({ spec, prompt: 'q', cwd: dir, mode: 'write', tmpDir: dir, resumeSessionId, auth: { env: {}, args: auth }, signal: new AbortController().signal, keepAlive: { pool, secret: 'x', onReuse() {}, onClose() {} }, onEvent: (e) => e.kind === 'info' && told.push(e.text) });
+    return { ...JSON.parse(r.finalText), told: told.join('\n') };
+  };
+  try {
+    const off = await turn([]);
+    assert.deepEqual([off.args, /不認得/.test(off.told)], [[], false]);
+    const on = await turn([...args, ...noCommands], 's1');
+    assert.notEqual(on.pid, off.pid, 'the one started before the switch is not used again');
+    assert.deepEqual(on.args, ['--resume', 's1', '--strict-mcp-config']);
+    assert.match(on.told, /這一版 Fake 不認得 --disable-slash-commands，這次仍會載入你自己的 MCP 與 Skill/);
+    assert.equal((await turn([...args, ...noCommands], 's1')).pid, on.pid, 'nothing changed: it goes on');
+    assert.notEqual((await turn([], 's1')).pid, on.pid, 'turned off again');
+  } finally {
+    pool.closeAll();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  }
+});
+
 /** One turn of a stand-in CLI that is given a shared MCP server with a key; `during`: the files in the temporary folder while it runs. */
 async function keyedTurn(over = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-keys-'));

@@ -15,7 +15,7 @@ interface StoredProviders {
   /** Built-in ids the user removed. */
   hidden: string[];
   /** Per-provider user choices that are not part of the spec. */
-  settings: Record<string, { authMode: AuthMode; baseUrl?: string; defaultModel?: string; defaultEffort?: string; color?: string; caps?: Record<string, number> }>;
+  settings: Record<string, { authMode: AuthMode; baseUrl?: string; defaultModel?: string; defaultEffort?: string; sharedOnly?: boolean; color?: string; caps?: Record<string, number> }>;
   /** Extra accounts of tools that can run several side by side (spec.accounts). */
   accounts: { providerId: string; slug: string; name: string }[];
   /** The order the user dragged the providers into (ids); the ones not in it keep their usual place after these. */
@@ -268,6 +268,12 @@ function located(p: ProviderSpec): ProviderSpec {
   // The built-in list as an earlier version saved it, not the user's choice: today's list, in today's order.
   const shipped = saved.every((x) => known.includes(x)) && saved.some((x) => x.includes('@opencodedesktop'));
   return { ...p, commandPaths: shipped ? known : [...new Set([...saved, ...known])] };
+}
+
+/** A saved provider that runs a built-in tool also gets the args for leaving the user's own things out, which came after it was saved. */
+function withSharedOnly(p: ProviderSpec): ProviderSpec {
+  const known = BUILTIN_PROVIDERS.find((b) => b.id === p.id || b.command === p.command)?.run.sharedOnly;
+  return !known || !p.run || p.run.sharedOnly ? p : { ...p, run: { ...p.run, sharedOnly: known } };
 }
 
 /** How often reading looks whether the other hub changed the file: the providers are read all the time. */
@@ -569,10 +575,15 @@ export class ProviderRegistry {
     await this.checkAuth(id);
   }
 
-  /** Environment/args a run needs for the provider's selected auth mode. */
-  async runAuth(id: string): Promise<RunAuth> {
+  /**
+   * Environment/args a run needs for the provider's selected auth mode, and for what the user has it leave out.
+   * `command`: this turn is a command of the CLI's own (/compact), so its commands stay on.
+   */
+  async runAuth(id: string, command = false): Promise<RunAuth> {
     const spec = this.get(id);
     const shared = spec ? sharedAccountSettings(spec) : { args: [], notices: [] };
+    const without = this.stored.settings[id]?.sharedOnly ? spec?.run.sharedOnly : undefined;
+    const args = [...shared.args, ...(without?.args ?? []), ...(command ? [] : (without?.noCommands ?? []))];
     if (!spec || this.authMode(id) !== 'api' || !spec.apiKey) {
       // Subscription: an API key in Aivenue's own environment (the shell or system that started it) would make the CLI
       // bill that key instead of the plan, and the usage caps, read from the plan, would then never trip.
@@ -580,23 +591,23 @@ export class ProviderRegistry {
       const notice = unset.length
         ? [L(`${spec!.name} 設定為訂閱方式：已忽略環境變數 ${unset.join('、')}，用訂閱帳號登入與計費。要用 API 金鑰計費，請在「供應商」改成 API 方式。`, `${spec!.name} is set to its subscription: ${unset.join(', ')} in the environment is ignored, so the plan's sign-in and billing are used. To bill an API key, switch it to API on the Providers page.`)]
         : [];
-      return { env: {}, args: shared.args, notices: [...(shared.notices ?? []), ...notice], unset };
+      return { env: {}, args, notices: [...(shared.notices ?? []), ...notice], unset };
     }
     const key = await this.secrets.get(keyName(id));
     if (!key) throw new Error(L(`${spec.name} 設定為 API 模式，但尚未輸入 API 金鑰`, `${spec.name} is in API mode but no API key has been entered`));
     const env: Record<string, string> = { ...(spec.apiKey.extraEnv ?? {}), [spec.apiKey.env]: key };
     const baseUrl = this.stored.settings[id]?.baseUrl;
     if (baseUrl && spec.apiKey.baseUrlEnv) env[spec.apiKey.baseUrlEnv] = baseUrl;
-    return { env, args: [...(spec.apiKey.args ?? []), ...shared.args], settingsExtra: spec.apiKey.settingsExtra, notices: shared.notices };
+    return { env, args: [...(spec.apiKey.args ?? []), ...args], settingsExtra: spec.apiKey.settingsExtra, notices: shared.notices };
   }
 
   specs(stored = this.stored): ProviderSpec[] {
     const out: ProviderSpec[] = [];
     for (const b of BUILTIN_PROVIDERS) {
       if (stored.hidden.includes(b.id)) continue;
-      out.push(located(stored.providers.find((p) => p.id === b.id) ?? b));
+      out.push(withSharedOnly(located(stored.providers.find((p) => p.id === b.id) ?? b)));
     }
-    for (const p of stored.providers) if (!BUILTIN_PROVIDERS.some((b) => b.id === p.id) && !RETIRED_BUILTINS.includes(p.id)) out.push(located(this.own.get(p.id) ?? p));
+    for (const p of stored.providers) if (!BUILTIN_PROVIDERS.some((b) => b.id === p.id) && !RETIRED_BUILTINS.includes(p.id)) out.push(withSharedOnly(located(this.own.get(p.id) ?? p)));
     // Each extra account runs the same tool with its own config folder, as a provider of its own.
     for (const a of stored.accounts) {
       const base = out.find((s) => s.id === a.providerId && s.accounts);
@@ -682,6 +693,15 @@ export class ProviderRegistry {
     return all.map((s, i) => ({ s, i })).sort((a, b) => rank(a.s.id) - rank(b.s.id) || a.i - b.i).map((x) => x.s);
   }
 
+  /** Whether the agents of a provider or account leave out what its CLI would load on its own (ProviderSpec.run.sharedOnly). */
+  setSharedOnly(id: string, on: boolean): void {
+    this.file.change((s) => {
+      if (!this.get(id)) throw new Error(L('找不到這個供應商', 'Provider not found'));
+      s.settings[id] = { ...(s.settings[id] ?? { authMode: 'subscription' }), sharedOnly: on || undefined };
+    });
+    this.onChange();
+  }
+
   /** The colour the user picked for a provider or account ("#rrggbb"); none gives back its usual one. */
   setColor(id: string, color?: string): void {
     if (color && !/^#[0-9a-f]{6}$/i.test(color)) throw new Error(L('顏色格式不正確', 'Invalid colour'));
@@ -743,6 +763,7 @@ export class ProviderRegistry {
         baseUrl: this.stored.settings[spec.id]?.baseUrl,
         defaultModel: this.stored.settings[spec.id]?.defaultModel,
         defaultEffort: this.stored.settings[spec.id]?.defaultEffort,
+        sharedOnly: this.stored.settings[spec.id]?.sharedOnly,
         color: this.stored.settings[spec.id]?.color,
         quotaCaps: this.stored.settings[spec.id]?.caps,
       };

@@ -83,6 +83,12 @@ export interface ProviderSpec {
     /** Args that turn off every built-in tool, for text-only calls such as the context compactor. */
     noTools?: ArgGroup[];
     /**
+     * Args that leave out what the CLI would load on its own (the user's MCP servers, skills, plugins), for the user's
+     * switch on the Providers page; without them there is no switch. `noCommands`: the ones that turn its slash commands
+     * off too, not given to a turn that is one (/compact).
+     */
+    sharedOnly?: { args: ArgGroup[]; noCommands?: ArgGroup[] };
+    /**
      * The CLI can stay running and take one message per stdin line (each turn ends with a result event).
      * Aivenue then keeps it open between turns of the same session instead of restarting it.
      */
@@ -582,6 +588,8 @@ export interface ProviderInfo {
   /** Used when a role does not pick its own model / effort (also in auto assignment). */
   defaultModel?: string;
   defaultEffort?: string;
+  /** The user has its agents leave out what its CLI would load on its own (ProviderSpec.run.sharedOnly). */
+  sharedOnly?: boolean;
   /** The colour the user picked for it ("#rrggbb"), shown wherever it appears; none: its usual colour. */
   color?: string;
   /** The most of each quota window a workflow may use, in percent, by window ("10080:" = weekly); see quotaWindowKey. */

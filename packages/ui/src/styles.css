@@ -9469,6 +9469,11 @@ label > input[type="radio"] {
   flex: 0 0 72px;
 }
 
+.prow-body .sub-switch {
+  border: 0;
+  padding: 0;
+}
+
 .agy-warning {
   margin: -4px 0 var(--sp-3) var(--prow-indent);
   line-height: var(--lh-body);
