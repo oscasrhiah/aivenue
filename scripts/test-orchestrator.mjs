@@ -1983,7 +1983,7 @@ async function atCap(o = {}, over = {}) {
   const id = s.orch.start(config(s.cwd, { ...noPlan, ...over })).id;
   const r = await waitPending(s.orch, id);
   const asked = r.pending;
-  s.orch.decide(id, asked.id, 'wait');
+  s.orch.decide(id, asked.id, 'wait', o.note);
   await until(() => r.pending?.auto);
   return { ...s, q, windows, calls, id, r, asked };
 }
@@ -2291,6 +2291,70 @@ function reopen(s, o = {}, { crash = false, put } = {}) {
   return { ...next, q: s.q, windows: s.windows, id: s.id, r: next.orch.runs.get(s.id) };
 }
 
+test('等重置的時候你說的話不會漏掉：選的時候寫的、暫停後按繼續時寫的、只交摘要時送的訊息，都交給接下來工作的 agent；它沒讀到就失敗的，留給下一次；重新啟動也還在', async () => {
+  const seen = [];
+  const works = async (o, secret, a) => (seen.push(a.prompt), void (await o.callTool(secret, 'submit_work', { summary: 'done' })));
+  const fails = async (_o, _s, a) => (seen.push(a.prompt), ended('', { exitCode: 1, error: LIMIT }));
+  const goOn = async (s) => {
+    s.q.used = 0;
+    clockAt(s.orch, s.q.at + 60000);
+    await until(() => seen.length === 1);
+  };
+  // Not started yet, in the middle of its turn, or failed on the limit: whoever goes on gets it, once.
+  for (const waiting of [() => atCap({ script: { executor: [works] } }), () => stoppedAtCap([works]), () => outOfQuota({}, { executor: [{ error: LIMIT }, works] })]) {
+    seen.length = 0;
+    const s = await waiting();
+    s.orch.pause(s.id);
+    await s.orch.interject(s.id, '也要更新 README');
+    s.orch.resume(s.id, '先看 docs 資料夾');
+    assert.ok(s.r.pending?.auto, 'it waits on');
+    await goOn(s);
+    assert.equal((await settle(s.orch, s.id)).status, 'completed', s.r.error);
+    assert.match(seen[0], /THE USER SENT YOU A MESSAGE[^\n]*\n也要更新 README\n先看 docs 資料夾/);
+    assert.equal(s.r.untold, undefined);
+  }
+
+  // Typed at the question of the usage cap, with this answer or another one; again when the first try fails unread.
+  for (const other of [false, true]) {
+    seen.length = 0;
+    const s = await atCap({ note: other ? undefined : '欄位照字母排', script: { executor: [fails, works] } });
+    if (other) {
+      s.orch.decide(s.id, s.r.pending.id, 'retry');
+      await until(() => s.r.pending && !s.r.pending.auto);
+      s.orch.decide(s.id, s.r.pending.id, 'switch:fake2', '欄位照字母排');
+    } else await goOn(s);
+    s.orch.decide(s.id, (await waitPending(s.orch, s.id)).pending.id, 'retry');
+    assert.equal((await settle(s.orch, s.id)).status, 'completed', s.r.error);
+    assert.equal(seen.length, 2);
+    for (const p of seen) assert.match(p, /THE USER SENT YOU A MESSAGE[^\n]*\n欄位照字母排/);
+  }
+
+  // Typed at the question that comes back because the quota did not, after a restart.
+  seen.length = 0;
+  const held = reopen(await outOfQuota());
+  fakeAgents(held.orch, { executor: [works] });
+  held.orch.autoResume();
+  await until(() => held.r.pending?.auto);
+  clockAt(held.orch, held.q.at + 60000);
+  await until(() => held.r.pending && !held.r.pending.auto);
+  held.orch.decide(held.id, held.r.pending.id, 'retry', '先修測試');
+  assert.equal((await settle(held.orch, held.id)).status, 'completed', held.r.error);
+  assert.match(seen[0], /THE USER SENT YOU A MESSAGE[^\n]*\n先修測試/);
+
+  // Agents that share only summaries have no shared notes to read it in. The first one fails before it read anything.
+  seen.length = 0;
+  const s = await outOfQuota({ config: { contextSharing: 'summary' } }, { executor: [{ error: LIMIT }, fails, works] });
+  await s.orch.interject(s.id, '欄位要有單位');
+  await goOn(s);
+  await waitPending(s.orch, s.id);
+  const again = reopen(s);
+  fakeAgents(again.orch, { executor: [works] });
+  again.orch.autoResume();
+  assert.equal((await settle(again.orch, s.id)).status, 'completed', again.r.error);
+  assert.equal(seen.length, 2);
+  for (const p of seen) assert.match(p, /THE USER SENT YOU A MESSAGE[^\n]*\n欄位要有單位/);
+});
+
 test('等重置的時候重新啟動：不管隔幾天、接續過幾次都自己接著等，不問你、也不啟動 agent；再重開一次也一樣；時間過了就直接從中斷的那一輪做', async () => {
   const first = await outOfQuota();
   // Closed four days ago after three resumes: an ordinary workflow would stay interrupted.
@@ -2494,6 +2558,7 @@ test('子 agent 在等重置時：等它的 agent 也停下，不會每幾分鐘
   const s = await waitingChild([
     async (o, secret, a) => ((sub = await spawnChild(o, secret)), wait(o, secret, a)),
     wait,
+    wait,
     async (o, secret) => {
       const got = JSON.parse(await o.callTool(secret, 'wait_subagent', { subagent_id: sub }));
       assert.equal(got.result, 'the child is done');
@@ -2509,10 +2574,16 @@ test('子 agent 在等重置時：等它的 agent 也停下，不會每幾分鐘
   await until(() => s.turns.length === 2);
   assert.match(s.turns[1].prompt, /先不用管文件/);
   await until(() => s.main().resetsAt);
+  // …and so does what they write when they let a paused workflow go on.
+  s.orch.pause(s.id);
+  s.orch.resume(s.id, '改用英文');
+  await until(() => s.turns.length === 3);
+  assert.match(s.turns[2].prompt, /改用英文/);
+  await until(() => s.main().resetsAt);
   s.q.used = 0;
   clockAt(s.orch, s.q.at + 60000);
   assert.equal((await settle(s.orch, s.id)).status, 'completed', s.r.error);
-  assert.deepEqual(s.turns.map((a) => a.resumeSessionId), [undefined, 'p1', 'p1']);
+  assert.deepEqual(s.turns.map((a) => a.resumeSessionId), [undefined, 'p1', 'p1', 'p1']);
   assert.equal(s.r.resets, undefined);
 });
 
