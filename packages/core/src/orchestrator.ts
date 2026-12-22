@@ -78,7 +78,7 @@ import { classifyFailure, recoveryFor } from './failures';
 import { exportBundle, distilProjectSkill, projectSkillsDir } from './bundle';
 import { exportRunPdf } from './runReport';
 import { skillsReminder } from './capabilities';
-import { addObserved, addTurn, costBreakdown, promptTurn, roleParts, startedAt, trackWaiting } from './promptStats';
+import { addCall, addObserved, addTurn, costBreakdown, promptTurn, roleParts, startedAt, trackWaiting } from './promptStats';
 import { memoryContentDigest, MemoryStore, type MemoryCandidate, type MemoryPatch } from './memoryStore';
 import { findProject, listProjects, normalizePath, relinkProject, resolveProject } from './memoryProject';
 import { fingerprint, recordEvent, stateDetail, WHOLE_CHECKOUT } from './memoryVerify';
@@ -96,7 +96,7 @@ import { captureScreenshot, isLoopbackUrl, resolveTarget } from './screenshot';
 import { CliPool } from './cliPool';
 import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneLine, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
-import { codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
+import { codexCalls, codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
 import { applyWorktree, createWorktree, gitStamp, keepWorktree, removeWorktree, safeGit } from './worktree';
 import { deleteNulFile, isNulFile } from './nulFiles';
 import * as P from './prompts';
@@ -4152,10 +4152,12 @@ export class Orchestrator {
         ],
         !!resume,
         turnStart,
+        plain || spec.capabilities?.mcp === false ? '' : JSON.stringify(this.toolsFor(secret)),
       );
       // The latest 40 turns in detail; the whole run in totals.
       info.promptTurns = [...(info.promptTurns ?? []), turn].slice(-40);
       info.promptTotals = addTurn(info.promptTotals, turn);
+      const onCall = (input?: number) => addCall(info.promptTotals!, turn, input);
       const res = await runAgent({
         spec,
         prompt: plain ? prompt : prompt + rules + shared + projectMemory + advisorText + files + skills + skillsAgain,
@@ -4198,6 +4200,7 @@ export class Orchestrator {
           onClose: (s) => this.sessions.delete(s),
         },
         onEvent: (e, isUpdate) => this.onAgentEvent(run, info, e, isUpdate),
+        onCall,
       });
       keptAlive = !!res.keptAlive;
       if (res.sessionId) info.sessionId = res.sessionId;
@@ -4209,6 +4212,7 @@ export class Orchestrator {
       const wordsSid = res.sessionId ?? resume;
       if (earlierWords && wordsSid && delivered) (run.wordsSeen ??= {})[wordsSid] = earlierIds;
       await this.readAgentContext(info, spec, res.sessionId, run.config.cwd);
+      if (spec.output === 'codex-jsonl' && res.sessionId) for (const input of await codexCalls(spec, res.sessionId, resume ? turnStart : undefined).catch(() => [])) onCall(input);
       const served = await this.d.servedBy?.(spec.accountOf ?? spec.id, this.requestedModel.get(info.id) ?? info.model, turnStart, now()).catch(() => undefined);
       if (served) info.servedBy = [...new Set([...(info.servedBy ?? []), ...served])];
       info.resumed = info.resumed || res.resumed;

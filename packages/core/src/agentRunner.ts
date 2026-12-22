@@ -29,6 +29,8 @@ export interface RunAgentOptions {
   bridge?: BridgeLaunch;
   tmpDir: string;
   onEvent: (e: AgentEvent, isUpdate: boolean) => void;
+  /** Each model call its output shows, with what it read (see ParserSink). */
+  onCall?: (input?: number) => void;
   signal: AbortSignal;
   /** Continue event numbering (when one agent node spans several CLI invocations). */
   seqStart?: number;
@@ -443,6 +445,7 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
       if (files?.length) e.files = files;
       o.onEvent(e, true);
     },
+    call: o.onCall,
   }, o.cwd);
 
   if (persistent) {

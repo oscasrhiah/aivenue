@@ -685,6 +685,11 @@ export interface PromptTurn {
   tokens: number;
   /** What shortening to fit removed (characters): not sent, so not in chars or tokens. */
   cut?: { key: string; chars: number }[];
+  /** Aivenue's tool definitions the agent was given (their JSON), estimated like the blocks: beside the prompt, so not in chars or tokens. */
+  tools?: { chars: number; tokens: number };
+  /** Model calls its CLI reported in this turn, and what the first one read (new and cached input). Absent: not known. */
+  calls?: number;
+  firstInput?: number;
 }
 
 /** An agent's prompts over its whole run (the per-turn detail keeps only the latest turns). */
@@ -694,6 +699,20 @@ export interface PromptTotals {
   tokens: number;
   blocks: Record<string, { chars: number; tokens: number; turns: number }>;
   cut: Record<string, number>;
+  /** Model calls, and the turns they are known for (nothing is known of the others: not 0). Absent in records from before they were counted. */
+  calls?: { n: number; turns: number };
+  starts?: ConversationStarts;
+}
+
+/**
+ * What a new conversation begins with besides the prompt, summed over `turns` of them: Aivenue's tool definitions, and
+ * what the CLI itself brings (what the first model call read, without the prompt and those definitions), each with the
+ * conversations it is known for. Estimates; a CLI that loads tools later did not send all definitions.
+ */
+export interface ConversationStarts {
+  turns: number;
+  tools: { tokens: number; turns: number };
+  cli: { tokens: number; turns: number };
 }
 
 // ---------- Usage / quota ----------
@@ -2051,6 +2070,8 @@ export interface CostRow {
   /** Tokens of the prompts Aivenue assembled for them (an estimate, not what the provider billed). */
   promptTokens: number;
   turns: number;
+  /** Model calls their CLIs reported, and the turns whose calls are not known. Absent in runs from before they were counted. */
+  calls?: { n: number; unknown: number };
 }
 
 /** One model's share of a workflow's cost breakdown: every agent that ran on it (its last model, see `changed`). */
@@ -2089,4 +2110,6 @@ export interface CostBreakdown {
   cut: { key: string; chars: number }[];
   /** Prompt turns counted, and how many of them still have their per-turn detail kept. */
   turns: number;
+  /** Absent in runs from before it was measured. */
+  starts?: ConversationStarts;
 }

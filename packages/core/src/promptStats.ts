@@ -1,5 +1,5 @@
 import { estimateTokens } from './agentContext';
-import type { CostBreakdown, CostModelRow, CostRow, ObservedTotals, PromptTotals, PromptTurn, TokenUsage, WorkflowRun } from './types';
+import type { ConversationStarts, CostBreakdown, CostModelRow, CostRow, ObservedTotals, PromptTotals, PromptTurn, TokenUsage, WorkflowRun } from './types';
 
 /**
  * What a prompt Aivenue sent was made of (docs/workflow-efficiency-plan.md A1). Observation only: nothing here changes
@@ -72,8 +72,9 @@ export function roleParts(prompt: string, goal: string): Piece[] {
 /**
  * One turn's record. Every block's tokens are estimated from its own text (Chinese and English count differently);
  * the turn's tokens are the sum of its blocks. `cut` is what a shortening removed: listed, never counted as sent.
+ * `tools`: the JSON of the tool definitions given beside the prompt.
  */
-export function promptTurn(groups: { key: string; text: string; parts?: Piece[]; cut?: { key: string; chars: number }[] }[], resumed: boolean, at = Date.now()): PromptTurn {
+export function promptTurn(groups: { key: string; text: string; parts?: Piece[]; cut?: { key: string; chars: number }[] }[], resumed: boolean, at = Date.now(), tools = ''): PromptTurn {
   const sums = new Map<string, { chars: number; tokens: number }>();
   const add = (key: string, text: string) => {
     if (!text) return;
@@ -93,7 +94,7 @@ export function promptTurn(groups: { key: string; text: string; parts?: Piece[];
     for (const c of g.cut ?? []) cut.push({ key: `${g.key}.${c.key}`, chars: c.chars });
   }
   const blocks = [...sums.entries()].map(([key, v]) => ({ key, ...v }));
-  return { at, resumed, blocks, chars: blocks.reduce((n, b) => n + b.chars, 0), tokens: blocks.reduce((n, b) => n + b.tokens, 0), ...(cut.length ? { cut } : {}) };
+  return { at, resumed, blocks, chars: blocks.reduce((n, b) => n + b.chars, 0), tokens: blocks.reduce((n, b) => n + b.tokens, 0), ...(cut.length ? { cut } : {}), ...(tools ? { tools: { chars: tools.length, tokens: estimateTokens(tools) } } : {}) };
 }
 
 /** Add a turn to an agent's whole-run totals (the detail keeps only the latest turns). */
@@ -107,9 +108,31 @@ export function addTurn(t: PromptTotals | undefined, turn: PromptTurn): PromptTo
     out.blocks[b.key] = { chars: cur.chars + b.chars, tokens: cur.tokens + b.tokens, turns: cur.turns + 1 };
   }
   for (const c of turn.cut ?? []) out.cut[c.key] = (out.cut[c.key] ?? 0) + c.chars;
+  out.calls = { n: 0, turns: 0, ...t?.calls };
+  if (!turn.resumed) {
+    const s = (out.starts = structuredClone(t?.starts ?? noStarts()));
+    s.turns++;
+    if (turn.tools) (s.tools.tokens += turn.tools.tokens), s.tools.turns++;
+  }
   return out;
 }
 
+const noStarts = (): ConversationStarts => ({ turns: 0, tools: { tokens: 0, turns: 0 }, cli: { tokens: 0, turns: 0 } });
+
+/** One more model call of the turn added last. `input`: what it read, new and cached; undefined when the CLI does not say. */
+export function addCall(t: PromptTotals, turn: PromptTurn, input?: number): void {
+  const calls = (t.calls ??= { n: 0, turns: 0 });
+  calls.n++;
+  turn.calls = (turn.calls ?? 0) + 1;
+  if (turn.calls > 1) return;
+  calls.turns++;
+  turn.firstInput = input;
+  // A conversation that goes on: its first call also read what was said before.
+  if (turn.resumed || !input) return;
+  const { cli } = (t.starts ??= noStarts());
+  cli.turns++;
+  cli.tokens += Math.max(0, input - turn.tokens - (turn.tools?.tokens ?? 0));
+}
 
 const EMPTY = (): ObservedTotals => ({ uncachedInput: 0, cachedInput: 0, output: 0, events: 0 });
 
@@ -176,6 +199,9 @@ export function costBreakdown(run: WorkflowRun, at = Date.now()): CostBreakdown 
   const models = new Map<string, CostModelRow>();
   const blocks = new Map<string, { key: string; chars: number; tokens: number; turns: number }>();
   const cut = new Map<string, number>();
+  // Runs from before model calls were counted show nothing about them.
+  const counted = Object.values(run.agents).some((a) => a.promptTotals?.calls);
+  const starts = noStarts();
   let agentMs = 0;
   let turns = 0;
   let total = EMPTY();
@@ -205,6 +231,15 @@ export function costBreakdown(run: WorkflowRun, at = Date.now()): CostBreakdown 
         blocks.set(k, cur);
       }
       for (const [k, n] of Object.entries(p.cut)) cut.set(k, (cut.get(k) ?? 0) + n);
+      if (counted) {
+        const c = (row.calls ??= { n: 0, unknown: 0 });
+        c.n += p.calls?.n ?? 0;
+        c.unknown += p.turns - (p.calls?.turns ?? 0);
+      }
+      if (p.starts) {
+        starts.turns += p.starts.turns;
+        for (const k of ['tools', 'cli'] as const) (starts[k].tokens += p.starts[k].tokens), (starts[k].turns += p.starts[k].turns);
+      }
     }
     rows.set(key, row);
     // By model: the model it ran last (a change mid-run cannot be split; the row says so).
@@ -232,5 +267,6 @@ export function costBreakdown(run: WorkflowRun, at = Date.now()): CostBreakdown 
     blocks: [...blocks.values()].sort((a, b) => b.tokens - a.tokens),
     cut: [...cut.entries()].map(([key, chars]) => ({ key, chars })).sort((a, b) => b.chars - a.chars),
     turns,
+    ...(starts.turns ? { starts } : {}),
   };
 }

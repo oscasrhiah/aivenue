@@ -2475,6 +2475,51 @@ test('A1／A2：每輪記下的 prompt 組成，加總正好是送出的 prompt�
   assert.ok(cost.wallMs > 0);
 });
 
+test('成本分解記下每一輪的模型呼叫：CLI 逐次回報的、Codex 從對話紀錄讀出的都算，不說的寫未知；工具說明照 agent 真的拿到的量', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-home-'));
+  const codex = { output: 'codex-jsonl', accounts: { env: 'CODEX_HOME', home: '~/.codex' }, accountOf: 'codex', accountHome: home };
+  const { orch, cwd } = setup({ ids: ['fake', 'fake2', 'codex~t'], registry: { get: (id) => ({ ...spec(id), ...(id === 'codex~t' ? codex : {}) }) } });
+  const given = {};
+  const submit = (args) => async (o, secret) => {
+    given[args.verdict ? 'reviewer' : 'author'] = JSON.stringify(o.toolsFor(secret));
+    await o.callTool(secret, args.verdict ? 'submit_review' : 'submit_work', args);
+  };
+  const review = (verdict) => submit({ verdict, summary: 'r', issues: verdict === 'revise' ? [{ id: 'R1', severity: 'major', title: 'x' }] : [] });
+  fakeAgents(orch, {
+    // It says each call as it makes it: the cost view shows them before the turn ends.
+    executor: [
+      async (o, secret, a) => {
+        a.onCall(30000);
+        a.onCall(31000);
+        assert.deepEqual(o.costOf([...o.runs.keys()][0]).rows[0].calls, { n: 2, unknown: 0 });
+        await submit({ summary: 'done' })(o, secret);
+      },
+      submit({ summary: 'fixed' }),
+    ],
+    code_reviewer: [
+      async (o, secret) => {
+        await review('revise')(o, secret);
+        fs.mkdirSync(path.join(home, 'sessions/2026/12/01'), { recursive: true });
+        const entry = (last, total) => JSON.stringify({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: total }, last_token_usage: { input_tokens: last } } } });
+        fs.writeFileSync(path.join(home, 'sessions/2026/12/01/rollout-x-th-1.jsonl'), [entry(25000, 25000), entry(25000, 25000), entry(26000, 51000)].join('\n'));
+        return { lastSeq: 1, exitCode: 0, resumed: false, finalText: 'done', sessionId: 'th-1' };
+      },
+      review('approve'),
+    ],
+  });
+  const base = config(cwd);
+  const r = await finished(orch, orch.start({ ...base, ...noPlan, implement: { ...base.implement, reviewer: { provider: 'codex~t' } } }).id);
+  assert.equal(r.status, 'completed', r.error);
+  const [author, reviewer] = ['executor', 'code_reviewer'].map((x) => Object.values(r.agents).find((a) => a.role === x).promptTurns[0]);
+  assert.deepEqual([author.calls, author.firstInput, author.tools.chars], [2, 30000, given.author.length]);
+  assert.deepEqual([reviewer.calls, reviewer.firstInput, reviewer.tools.chars], [2, 25000, given.reviewer.length]);
+  const cost = orch.costOf(r.id);
+  assert.deepEqual(cost.rows.map((x) => [x.role, x.calls]), [['executor', { n: 2, unknown: 1 }], ['code_reviewer', { n: 2, unknown: 1 }]]);
+  const brings = (t) => t.firstInput - t.tokens - t.tools.tokens;
+  assert.deepEqual([cost.starts.turns, cost.starts.cli], [4, { tokens: brings(author) + brings(reviewer), turns: 2 }]);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
 // ---------- B：標準模式的流程（替身 agent） ----------
 
 test('標準模式：不開計畫階段，實作後進入程式審查，通過就完成；實作 prompt 要求先寫幾行計畫', async () => {

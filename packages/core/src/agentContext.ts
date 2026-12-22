@@ -80,6 +80,34 @@ export function codexContext(spec: ProviderSpec, threadId: string): { used?: num
 }
 
 /**
+ * What each model call of a Codex turn read (new and cached input), in order, from its rollout file: its output gives only
+ * the turn's total. `since`: when the turn started; without it the whole conversation. Every call raises the running
+ * total; an entry that leaves it as it was only brings the rate limits, or a compaction.
+ */
+export async function codexCalls(spec: ProviderSpec, threadId: string, since?: number): Promise<number[]> {
+  const file = codexRollout(codexHome(spec), threadId);
+  if (!file) return [];
+  const calls: number[] = [];
+  let total: string | undefined;
+  // Line by line: the file holds every tool's output, and the turn may be longer than any fixed part of its end.
+  for await (const line of (await fs.promises.open(file)).readLines()) {
+    if (!line.includes('"token_count"')) continue;
+    let e: any;
+    try {
+      e = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const info = e.payload?.type === 'token_count' ? e.payload.info : undefined;
+    const sum = info?.total_token_usage && JSON.stringify(info.total_token_usage);
+    if (!sum || sum === total) continue;
+    total = sum;
+    if (since === undefined || Date.parse(e.timestamp) >= since) calls.push(info.last_token_usage?.input_tokens);
+  }
+  return calls;
+}
+
+/**
  * The model an OpenCode session used ("provider/model"), from `opencode session export` (older CLIs: `opencode
  * export`): its JSON output has no model, so a session on OpenCode's own default would otherwise show none.
  */

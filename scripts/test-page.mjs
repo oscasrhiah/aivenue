@@ -44,6 +44,7 @@ function standInHub(data) {
     'presets.list': () => [],
     'workflows.list': lists,
     'workflows.get': ({ id }) => data.runs.find((r) => r.id === id),
+    'workflows.cost': ({ id }) => data.costs[id],
     'workflows.preflight': ({ config }) => config.extraDirs.map((d) => ({ level: 'error', area: 'path', message: `找不到額外資料夾：${d}` })),
     'workflows.rename': ({ id, title }) => {
       data.runs.find((r) => r.id === id).config.title = title;
@@ -140,6 +141,7 @@ async function open(data, { width = 1300, hash = '#/new' } = {}) {
         for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key: key === 'Space' ? ' ' : key, code: key, windowsVirtualKeyCode: KEYS[key], modifiers: k === key ? 0 : 8, ...(type === 'keyDown' ? { text: { Enter: '\r', Space: ' ' }[key] } : {}) });
       }
     },
+    width: (width) => cdp.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false }),
     type: (text) => cdp.send('Input.insertText', { text }),
     /** Text an input method still composes (type() then ends it). */
     compose: (text) => cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length }),
@@ -310,6 +312,44 @@ test('供應商頁：Claude Code 有「只用 Aivenue 分享的 MCP 與 Skill」
   assert.deepEqual(await p.at('window.hub.providers.map((x) => !!x.sharedOnly)'), [true, false, false]);
   await p.at("window.push('providers', window.hub.providers.map((x) => ({ ...x, sharedOnly: undefined })))");
   await p.until(`!${input}.checked`);
+});
+
+test('成本分解：角色表有「模型呼叫」，不完整的寫「至少」、沒回報的寫「未知」；另外兩列寫出工具說明和 CLI 自帶的內容，都標明是估算；以前的紀錄看起來和原本一樣；窄視窗的文字不會被切掉', onPage, async () => {
+  const seen = { uncachedInput: 1000, cachedInput: 9000, output: 100, events: 1, costUnknown: true };
+  const line = (role, calls) => ({ key: role, role, agents: 1, agentMs: 1000, observed: seen, promptTokens: 500, turns: 1, ...(calls ? { calls } : {}) });
+  const blocks = [...Array(14)].map((_, i) => ({ key: `shared.x${i}`, chars: 400, tokens: 100, turns: 2 }));
+  const cost = (rows, starts) => ({ wallMs: 1000, agentMs: 1000, waitingMs: 0, rows, models: [], total: seen, blocks, cut: [], turns: 3, ...(starts ? { starts } : {}) });
+  const costs = {
+    now: cost([line('planner', { n: 14, unknown: 0 }), line('subagent', { n: 12, unknown: 1 }), line('verifier', { n: 0, unknown: 1 })], { turns: 3, tools: { tokens: 1500, turns: 3 }, cli: { tokens: 6900, turns: 2 } }),
+    silent: cost([line('executor', { n: 0, unknown: 1 })], { turns: 1, tools: { tokens: 1500, turns: 1 }, cli: { tokens: 0, turns: 0 } }),
+    before: cost([line('executor')]),
+  };
+  const p = await open({ runs: Object.keys(costs).map((id) => chat(id, id)), costs }, { width: 1440, hash: '#/run/now' });
+  const shown = async (id) => {
+    await p.at(`location.hash = '#/run/${id}'`);
+    await p.until(`document.querySelector('.title-text')?.textContent === '${id}'`);
+    await p.at("document.querySelector('.topbar [aria-haspopup=menu]').click()");
+    await p.until("[...document.querySelectorAll('[role=menuitem]')].some((b) => b.textContent.startsWith('成本分解') && (b.click(), true))");
+    await p.until("!!document.querySelector('.cost-blocks li')");
+    return p.at("({ head: [...document.querySelectorAll('.cost-table th')].map((x) => x.textContent).slice(0, 3), calls: [...document.querySelectorAll('[data-label=模型呼叫]')].map((x) => x.textContent), rows: [...document.querySelectorAll('.cost-blocks li')].map((x) => x.children[1].textContent + '：' + x.children[2].textContent), note: document.querySelector('.cost-blocks').previousSibling.textContent })");
+  };
+  const now = await shown('now');
+  assert.deepEqual(now.head, ['角色', '次數', '模型呼叫']);
+  assert.deepEqual(now.calls, ['14', '至少 12', '未知', '至少 26']);
+  assert.deepEqual([now.rows.length, ...now.rows.slice(0, 3)], [14, 'CLI 自帶的內容：約 6.9k tokens，佔 70%，2 次，另 1 次未知', 'Aivenue 的工具說明：最多 1.5k tokens，佔 15%，3 次', 'shared.x0：100 tokens，佔 1%，2 次']);
+  assert.match(now.note, /估算，不是計費/);
+  await p.at("[...document.querySelectorAll('.cost-window .hint-more')].at(-1).click()");
+  assert.match(await p.until("document.querySelector('.cost-window .hint-rest')?.textContent"), /每次呼叫模型都會再讀一次，大多來自快取，所以不是花費或額度的占比/);
+  await p.width(290);
+  assert.deepEqual(await p.at("[...document.querySelectorAll('.cost-blocks li > :last-child')].filter((x) => x.scrollWidth > x.clientWidth || x.getBoundingClientRect().right > innerWidth).map((x) => x.textContent)"), []);
+  await p.width(1440);
+  await p.press('Escape');
+  const silent = await shown('silent');
+  assert.deepEqual([silent.calls, silent.rows.at(-1)], [['未知', '未知'], 'CLI 自帶的內容：未知']);
+  await p.press('Escape');
+  const before = await shown('before');
+  assert.deepEqual([before.head, before.calls, before.rows.length, before.rows[0]], [['角色', '次數', '耗時'], [], 12, 'shared.x0：100 tokens，佔 7%，2 次']);
+  assert.equal(before.note, 'Aivenue 組裝的估算');
 });
 
 // No page shows this view at the moment, so it is drawn without a browser.

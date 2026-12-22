@@ -8828,7 +8828,7 @@ label > input[type="radio"] {
     row-gap: 2px;
   }
 
-  .cost-blocks li > :last-child {
+  .cost-window .cost-blocks li > :last-child {
     grid-column: 2;
     margin-left: 0;
     text-align: left;

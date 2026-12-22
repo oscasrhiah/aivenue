@@ -23,9 +23,9 @@ const bundled = await build({
       export { contextBlock, conversationLog, formatTranscript, handoverOf, overview, shownElsewhere, toolInputText } from './packages/core/src/context';
       export { agentsList } from './packages/core/src/agentMessages';
       export { groupFolders } from './packages/core/src/outputs';
-      export { codexContext } from './packages/core/src/agentContext';
+      export { codexCalls, codexContext } from './packages/core/src/agentContext';
       export { buildTopics, topicDetail, topicIndexBlock, topicList } from './packages/core/src/topics';
-      export { addObserved, addTurn, costBreakdown, promptTurn, roleParts, trackWaiting } from './packages/core/src/promptStats';
+      export { addCall, addObserved, addTurn, costBreakdown, promptTurn, roleParts, trackWaiting } from './packages/core/src/promptStats';
       export { createParser, classifyTool, HUB_TITLES } from './packages/core/src/providers/parsers';
       export { capture, cliEnv, consoleCodePage, decodeShellOutput } from './packages/core/src/proc';
       export { runAgent } from './packages/core/src/agentRunner';
@@ -1205,6 +1205,24 @@ test('Codex 沒指定模型時：從它的對話紀錄讀出實際用的模型�
   assert.deepEqual(W.codexContext(spec, tid), { used: 28800, window: 475000, model: 'gpt-6.1-sol' });
 });
 
+test('Codex 的模型呼叫：從它的對話紀錄逐次讀出，只更新額度的重複紀錄不算；接續的對話只算這一輪；中間夾著很長的輸出也不漏；找不到紀錄就沒有數字', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-calls-'));
+  const dir = path.join(home, 'sessions', '2026', '12', '01');
+  fs.mkdirSync(dir, { recursive: true });
+  const at = (sec) => new Date(Date.UTC(2026, 11, 1, 8, 0, sec));
+  const count = (sec, last, total) => JSON.stringify({ timestamp: at(sec).toISOString(), type: 'event_msg', payload: { type: 'token_count', info: last === null ? null : { total_token_usage: { input_tokens: total, total_tokens: total + 5 }, last_token_usage: { input_tokens: last }, model_context_window: 258400 }, rate_limits: {} } });
+  // Longer than the end of the file codexContext looks at, and it quotes such an entry.
+  const output = JSON.stringify({ timestamp: at(3).toISOString(), type: 'response_item', payload: { type: 'function_call_output', output: count(1, 7, 7) + 'x'.repeat(700000) } });
+  const lines = [count(1, null), count(2, 20800, 20800), count(3, 20800, 20800), output, count(4, 24000, 44800), 'not json "token_count"'];
+  const next = [count(60, 24000, 44800), count(61, 26000, 70800), count(62, 0, 70800), count(63, 9000, 79800)];
+  fs.writeFileSync(path.join(dir, 'rollout-2026-12-01T08-00-00-th-1.jsonl'), [...lines, ...next].join('\n') + '\n');
+  const spec = { id: 'codex~work', output: 'codex-jsonl', accounts: { env: 'CODEX_HOME', home: '~/.codex' }, accountOf: 'codex', accountHome: home };
+  assert.deepEqual(await W.codexCalls(spec, 'th-1'), [20800, 24000, 26000, 9000]);
+  assert.deepEqual(await W.codexCalls(spec, 'th-1', at(59).getTime()), [26000, 9000]);
+  assert.deepEqual(await W.codexCalls(spec, 'th-2'), []);
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
 // ---------- 階段 A：成本可解釋（docs/workflow-efficiency-plan.md A1／A2，只觀測、不改行為） ----------
 
 /** contextBlock with its measure; also checks the kept pieces join back into exactly the text returned. */
@@ -1354,6 +1372,72 @@ test('A2：各家用量保留原始欄位，換算成同一口徑；既有欄位
   const [gem] = parse('gemini-stream', [{ type: 'result', status: 'success', stats: { input_tokens: 800, output_tokens: 40, cached: 300 } }]);
   assert.deepEqual([gem.input, gem.output, gem.cached], [800, 40, 300]);
   assert.deepEqual(gem.observed, { reportedInput: 800, reportedCached: 300, output: 40, splitKnown: false });
+});
+
+/** What each model call read, as a parser reports it for these lines. */
+function callsIn(format, lines) {
+  const calls = [];
+  const p = W.createParser(format, { emit: () => 1, updateTool: () => undefined, call: (input) => calls.push(input) }, '/w');
+  for (const l of lines) p.line(JSON.stringify(l));
+  p.end?.();
+  return calls;
+}
+
+test('模型呼叫：Claude Code 一則訊息分成幾個事件也只算一次，它自己開的子 agent 和它自己寫的訊息不算；OpenCode 每一步一次；沒有逐次回報的 CLI 什麼都不說', async () => {
+  const init = { type: 'system', subtype: 'init', session_id: 's', claude_code_version: '2.1.306' };
+  const say = (id, usage, over) => ({ type: 'assistant', message: { id, content: [{ type: 'text', text: 'x' }], usage }, ...over });
+  const first = { input_tokens: 4, cache_creation_input_tokens: 9000, cache_read_input_tokens: 12000 };
+  const second = { input_tokens: 6, cache_read_input_tokens: 21004 };
+  const limit = say('m3', { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0 });
+  assert.deepEqual(callsIn('claude-stream', [init, say('m1', first), say('m1', first), say('s1', first, { parent_tool_use_id: 'toolu_1' }), say('m2', second), say('m1', first), limit, { type: 'result', subtype: 'success', result: 'ok', usage: first }]), [21004, 21010]);
+  // Another CLI that prints the same format: a call is a call, but whether its input holds the cached part is not known.
+  assert.deepEqual(callsIn('claude-stream', [{ ...init, claude_code_version: undefined }, say('q1', { input_tokens: 0 }), say('q2', { input_tokens: 15000 }), say('q3', { input_tokens: 16000, cache_read_input_tokens: 15000 }), say(undefined, first)]), [15000, undefined]);
+  const step = (tokens) => ({ type: 'step_finish', part: { cost: 0, tokens } });
+  assert.deepEqual(callsIn('opencode-json', [step({ input: 50, output: 20, cache: { read: 300, write: 10 } }), step({ input: 7, output: 1, cache: { read: 360, write: 0 } }), step({ input: 0, output: 0 })]), [360, 367, undefined]);
+  assert.deepEqual(callsIn('codex-jsonl', [{ type: 'turn.completed', usage: { input_tokens: 1000, cached_input_tokens: 600, output_tokens: 90 } }]), []);
+  assert.deepEqual(callsIn('gemini-stream', [{ type: 'message', role: 'assistant', content: 'x' }, { type: 'result', status: 'success', stats: { input_tokens: 800 } }]), []);
+  assert.deepEqual(callsIn('copilot-json', [{ type: 'assistant.message', data: { content: 'x' } }, { type: 'result' }]), []);
+  // From a CLI that runs (a stand-in printing the same).
+  const s = standIn(`for (const l of ${JSON.stringify([init, say('m1', first), say('m2', second)].map((l) => JSON.stringify(l)))}) console.log(l);`);
+  s.spec.output = 'claude-stream';
+  const got = [];
+  await s.run({ onCall: (input) => got.push(input) });
+  assert.deepEqual(got, [21004, 21010]);
+});
+
+test('CLI 自帶的內容：開新對話的那一輪，第一次呼叫讀入的扣掉 Aivenue 的 prompt 和工具說明；接續的對話不算，沒有回報的是未知；舊紀錄照舊，什麼都不多', () => {
+  // 500 tokens of prompt, 1,000 of tool definitions beside it.
+  const turn = (resumed) => W.promptTurn([{ key: 'role', text: 'y'.repeat(2000) }], resumed, 1, 'x'.repeat(4000));
+  const [fresh, goesOn, silent] = [turn(false), turn(true), turn(false)];
+  assert.deepEqual([fresh.chars, fresh.tokens, fresh.tools], [2000, 500, { chars: 4000, tokens: 1000 }], 'the definitions are not part of the prompt');
+  let mine = W.addTurn(undefined, fresh);
+  for (const input of [20000, 21000]) W.addCall(mine, fresh, input);
+  mine = W.addTurn(mine, goesOn);
+  W.addCall(mine, goesOn, 50000);
+  mine = W.addTurn(mine, silent);
+  assert.deepEqual([fresh.calls, fresh.firstInput, goesOn.calls, goesOn.firstInput, silent.calls], [2, 20000, 1, 50000, undefined]);
+  assert.deepEqual([mine.calls, mine.tokens], [{ n: 3, turns: 2 }, 1500]);
+  assert.deepEqual(mine.starts, { turns: 2, tools: { tokens: 2000, turns: 2 }, cli: { tokens: 18500, turns: 1 } });
+  // An estimate larger than what was read, and a first call whose input is not said.
+  const other = (input) => {
+    const t = turn(false);
+    const sum = W.addTurn(undefined, t);
+    W.addCall(sum, t, input);
+    return sum;
+  };
+  assert.deepEqual(other(900).starts.cli, { tokens: 0, turns: 1 });
+  assert.deepEqual([other(undefined).calls, other(undefined).starts.cli], [{ n: 1, turns: 1 }, { tokens: 0, turns: 0 }]);
+
+  const before = { turns: 2, chars: 40, tokens: 10, blocks: { role: { chars: 40, tokens: 10, turns: 2 } }, cut: {} };
+  const agent = (role, promptTotals) => ({ id: role, role, task: '', startedAt: 1, endedAt: 2, stats: {}, promptTotals });
+  const cost = (...agents) => W.costBreakdown({ id: 'r', createdAt: 0, endedAt: 10, agents: Object.fromEntries(agents.map((a) => [a.id, a])) }, 10);
+  // A run that went on after an update: what an agent did before is not known.
+  const c = cost(agent('executor', mine), agent('code_reviewer', other(30000)), agent('planner', before));
+  assert.deepEqual(c.rows.map((r) => [r.role, r.calls, r.promptTokens]), [['executor', { n: 3, unknown: 1 }, 1500], ['code_reviewer', { n: 1, unknown: 0 }, 500], ['planner', { n: 0, unknown: 2 }, 10]]);
+  assert.deepEqual(c.starts, { turns: 3, tools: { tokens: 3000, turns: 3 }, cli: { tokens: 18500 + 28500, turns: 2 } });
+  assert.deepEqual(c.blocks.map((b) => b.key), ['role'], "Aivenue's own prompt stays apart");
+  const old = cost(agent('planner', before));
+  assert.deepEqual(['calls' in old.rows[0], 'starts' in old], [false, false]);
 });
 
 /** The tool calls an OpenCode stream reports: each `{tool, code}` as one completed code-mode (or plain) call. */
