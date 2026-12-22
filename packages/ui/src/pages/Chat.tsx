@@ -1730,7 +1730,11 @@ export function Chat({ id }: { id?: string }) {
       <div className="chat">
         <div className="chat-deleted">
           <h1 className="home-title">{lost.title}</h1>
-          <DamagedRecord w={lost}>{t('這段對話的紀錄讀不出來，所以看不到內容。', 'The record of this chat could not be read, so there is nothing to show.')}</DamagedRecord>
+          <DamagedRecord w={lost}>
+            {lost.held
+              ? t('這段對話的紀錄現在讀不出來，可能有別的程式正在使用。過一會兒再開啟這段對話，讀得出來就會回到清單。', 'The record of this chat cannot be read right now; another program may be using it. Open this chat again in a while: once it can be read, it is back in the list.')
+              : t('這段對話的紀錄讀不出來，所以看不到內容。', 'The record of this chat could not be read, so there is nothing to show.')}
+          </DamagedRecord>
           <div className="row gap">
             <button className="btn primary" onClick={() => navigate('new')}>
               {t('開新對話', 'Start a new chat')}
@@ -1881,7 +1885,11 @@ export function Chat({ id }: { id?: string }) {
           >
             <div className="column" ref={column}>
               <FullAccessBanner run={run} />
-              {lost && <DamagedRecord w={lost}>{t(`這段對話的第一則訊息（${msgTime(lost.createdAt)}）讀不出來。`, `The first message of this chat (${msgTime(lost.createdAt)}) could not be read.`)}</DamagedRecord>}
+              {lost && (
+                <DamagedRecord w={lost}>
+                  {t(`這段對話的第一則訊息（${msgTime(lost.createdAt)}）${lost.held ? '現在讀不出來，可能有別的程式正在使用' : '讀不出來'}。`, `The first message of this chat (${msgTime(lost.createdAt)}) ${lost.held ? 'cannot be read right now; another program may be using it' : 'could not be read'}.`)}
+                </DamagedRecord>
+              )}
               {earlier.map((r, i) => (
                 <EarlierMessage key={r.id} run={r} before={earlier.slice(0, i)} providers={providers} onImage={setLightbox} />
               ))}

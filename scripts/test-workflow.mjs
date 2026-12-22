@@ -4344,6 +4344,29 @@ const cliCouldLoad = (lib) => {
 };
 const libSkills = (caps) => fs.readdirSync(caps.skillsDir).filter((n) => fs.existsSync(path.join(caps.skillsDir, n, 'SKILL.md')));
 
+test('核准 Skill 的那一刻，另一邊（App 或 VS Code）正好在看技能庫：已核准的不會被它退回審查區', () => {
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const home = skillTmp();
+  const here = store(home);
+  const there = store(home);
+  here.importSkill(writeSkill(skillTmp(), RISKY));
+  const { hash } = here.listSkills().find((x) => x.name === 'demo').review;
+  const { renameSync } = nfs;
+  let looked = 0;
+  nfs.renameSync = (from, to) => {
+    renameSync(from, to);
+    if (path.resolve(String(to)) === path.resolve(here.skillsDir, 'demo') && !looked++) there.listSkills();
+  };
+  try {
+    here.approveSkill('demo', hash, true);
+  } finally {
+    nfs.renameSync = renameSync;
+  }
+  assert.equal(looked, 1);
+  assert.deepEqual(libSkills(here), ['demo']);
+  assert.equal(here.listSkills().find((x) => x.name === 'demo').review.state, 'approved');
+});
+
 test('交給 CLI 的技能庫只放已核准的內容：匯入的版本在審查區，核准才搬進來；手動放入、核准後改過、根目錄的 .claude／.github 都移出，.bundled 不動', () => {
   const home = skillTmp();
   const caps = store(home);

@@ -448,6 +448,60 @@ test('App 與 VS Code 同時改供應商（providers.json）：帳號、用量�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('電腦的時鐘被往回調：這一邊照樣馬上看到另一邊改的用量上限和顏色，不必等時鐘追上', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { ProviderRegistry, SettingsStore, secrets } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-clock-back-'));
+  const { now } = Date;
+  try {
+    // Eight hours ahead while this side looks at the files, then corrected.
+    Date.now = () => now() + 8 * 3600000;
+    const here = new ProviderRegistry(dir, secrets(), () => undefined);
+    here.upsert(TOOL);
+    const settings = new SettingsStore(dir);
+    assert.deepEqual([here.quotaCaps('tool'), here.follow(), settings.follow()], [{}, false, undefined]);
+    Date.now = now;
+    new ProviderRegistry(dir, secrets(), () => undefined).setQuotaCap('tool', '10080:', 80);
+    new SettingsStore(dir).set({ accent: '#112233' });
+    assert.deepEqual([here.quotaCaps('tool'), here.follow(), settings.get().accent], [{ '10080:': 80 }, true, '#112233']);
+  } finally {
+    Date.now = now;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CLI 回報的模型上下文大小：App 與 VS Code 各記的都在；啟動時檔案正被別的程式占用，也不會把以前記的蓋掉', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { ProviderRegistry, secrets } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-measured-'));
+  const file = path.join(dir, 'model-context.json');
+  const hub = () => new ProviderRegistry(dir, secrets(), () => undefined);
+  hub().upsert(TOOL);
+  const app = hub();
+  const { readFileSync } = nfs;
+  let vscode;
+  app.noteContext('tool', 'a', 100);
+  nfs.readFileSync = (f, ...rest) => {
+    if (String(f) === file) throw Object.assign(new Error('EBUSY: resource busy or locked, open'), { code: 'EBUSY' });
+    return readFileSync(f, ...rest);
+  };
+  try {
+    vscode = hub();
+    vscode.noteContext('tool', 'b', 200);
+  } finally {
+    nfs.readFileSync = readFileSync;
+  }
+  vscode.noteContext('tool', 'c', 300);
+  app.noteContext('tool', 'd', 400);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { 'tool a': 100, 'tool b': 200, 'tool c': 300, 'tool d': 400 });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('另一邊改了供應商：這一邊只通知畫面一次，新加的帳號也在這一邊檢查登入；自己的改動不算；OmniRoute 兩邊各跑一份時，各用各的位址', async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');
@@ -676,6 +730,63 @@ test('執行中設定檔壞掉：用這一邊記得的內容補回來，壞檔�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('存檔的那一刻有別的程式正在讀設定檔（Windows 不讓人換掉它，EPERM）：等一下就存得進去；一直換不掉時，大約一秒後帶著原因拒絕，什麼都沒改，也不留暫存檔', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { ProviderRegistry, secrets } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-being-read-'));
+  const file = path.join(dir, 'providers.json');
+  const app = new ProviderRegistry(dir, secrets(), () => undefined);
+  app.upsert(TOOL);
+  const { renameSync } = nfs;
+  let busy = 2;
+  nfs.renameSync = (from, to) => {
+    if (String(to) === file && busy-- > 0) throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' });
+    return renameSync(from, to);
+  };
+  try {
+    app.setQuotaCap('tool', '300:', 50);
+    assert.deepEqual(new ProviderRegistry(dir, secrets(), () => undefined).quotaCaps('tool'), { '300:': 50 }, 'on disk');
+    busy = Infinity;
+    const before = fs.readFileSync(file, 'utf8');
+    const t0 = Date.now();
+    assert.throws(() => app.setQuotaCap('tool', '300:', 90), /EPERM/);
+    assert.ok(Date.now() - t0 >= 900, `${Date.now() - t0} ms`);
+    assert.equal(fs.readFileSync(file, 'utf8'), before);
+    assert.deepEqual([app.quotaCaps('tool'), fs.readdirSync(dir).filter((f) => f.startsWith('providers'))], [{ '300:': 50 }, ['providers.json']]);
+  } finally {
+    nfs.renameSync = renameSync;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('設定檔正由 0.4.3 寫到一半（它直接寫在原檔上）：等它寫完再改，不當成壞檔搬走，它寫的內容還在', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { CapabilityStore, secrets } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-half-way-'));
+  const file = path.join(dir, 'capabilities.json');
+  const caps = new CapabilityStore(dir, secrets());
+  caps.setInstructions({ executor: 'mine' });
+  const whole = JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), instructions: { executor: 'from 0.4.3' } });
+  fs.writeFileSync(file, whole);
+  const { readFileSync } = nfs;
+  let half = 2;
+  nfs.readFileSync = (f, ...rest) => (String(f) === file && half-- > 0 ? whole.slice(0, 40) : readFileSync(f, ...rest));
+  try {
+    caps.setInstructions({ planner: 'short' });
+  } finally {
+    nfs.readFileSync = readFileSync;
+  }
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).instructions, { executor: 'from 0.4.3', planner: 'short' });
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => f.includes('broken')), []);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 /** The presets (RunStore) and the API keys (FileSecretStore, here without encryption) on a data folder of its own. */
 async function presetsAndKeys() {
   const fs = await import('node:fs');
@@ -854,7 +965,7 @@ test('設定鎖：另一個程序還活著時，不管拿著鎖多久都不搶�
     const old = new Date(Date.now() - 60_000);
     fs.utimesSync(lock, old, old);
     const t0 = Date.now();
-    assert.throws(() => store.set({ sidebarHidden: { vscode: true } }), /being saved by another Aivenue/);
+    assert.throws(() => store.set({ sidebarHidden: { vscode: true } }), /另一個 Aivenue 正在儲存|being saved by another Aivenue/);
     assert.ok(Date.now() - t0 >= 2900, 'it waited first');
     assert.match(fs.readFileSync(lock, 'utf8'), /"token":"holder"/, "the holder's lock is untouched");
     assert.deepEqual(disk().sidebarHidden, { app: true }, 'nothing written over');
@@ -939,7 +1050,7 @@ test('設定鎖讀不到時（例如 EACCES）：在時限內回報錯誤、不�
   );
   assert.equal(child.error, undefined, 'it answered in time (no busy loop)');
   const said = JSON.parse(child.stdout.trim());
-  assert.match(said.error ?? '', /settings lock .* cannot be read \(EACCES\): settings not saved/);
+  assert.match(said.error ?? '', /鎖檔 .* 讀不出來（EACCES），settings\.json 沒有儲存|lock .* cannot be read \(EACCES\): settings\.json was not saved/);
   assert.ok(said.ms < 5000, `answered by the deadline (${said.ms} ms)`);
   assert.match(fs.readFileSync(lock, 'utf8'), /"token":"unreadable"/, 'not taken over');
   assert.equal(disk().theme, undefined);
@@ -990,7 +1101,7 @@ test('設定鎖讀不到時（例如 EACCES）：在時限內回報錯誤、不�
     const old = new Date(Date.now() - 60_000);
     fs.utimesSync(lock, old, old);
     const t0 = Date.now();
-    assert.throws(() => store.set({ theme: 'light' }), /being saved by another Aivenue/);
+    assert.throws(() => store.set({ theme: 'light' }), /另一個 Aivenue 正在儲存|being saved by another Aivenue/);
     const ms = Date.now() - t0;
     assert.ok(ms >= 2900 && ms < 5000, `refused after the 3 s wait (${ms} ms)`);
     assert.equal(disk().theme, 'dark');
@@ -1042,6 +1153,42 @@ test('設定鎖：儲存後釋放時讀鎖檔短暫失敗（EPERM）會再試並
     assert.equal(fs.existsSync(lock), false);
   } finally {
     nfs.readFileSync = realRead;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('設定鎖：當掉時留下、名字是另一台電腦的鎖（電腦改了名）：超過一分鐘就接手，剛建立的照樣等，再拒絕並說出是哪個檔案；鎖的內容寫不進去時（硬碟滿了）不留下空的鎖', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { SettingsStore } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-settings-renamed-'));
+  const lock = path.join(dir, 'settings.json.lock');
+  const store = new SettingsStore(dir);
+  const left = (seconds) => {
+    fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, started: 1, host: `not-${os.hostname()}`, token: 'left' }));
+    const at = new Date(Date.now() - seconds * 1000);
+    fs.utimesSync(lock, at, at);
+  };
+  const { writeSync } = nfs;
+  try {
+    left(5);
+    assert.throws(() => store.set({ theme: 'dark' }), (e) => /另一個 Aivenue 正在儲存|being saved by another Aivenue/.test(e.message) && e.message.includes(lock));
+    assert.match(fs.readFileSync(lock, 'utf8'), /"token":"left"/);
+    left(120);
+    store.set({ theme: 'dark' });
+    assert.deepEqual([new SettingsStore(dir).get().theme, fs.existsSync(lock)], ['dark', false]);
+    nfs.writeSync = () => {
+      throw Object.assign(new Error('ENOSPC: no space left on device, write'), { code: 'ENOSPC' });
+    };
+    assert.throws(() => store.set({ theme: 'light' }), /ENOSPC/);
+    assert.equal(fs.existsSync(lock), false);
+    nfs.writeSync = writeSync;
+    store.set({ theme: 'light' });
+    assert.equal(new SettingsStore(dir).get().theme, 'light');
+  } finally {
+    nfs.writeSync = writeSync;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -168,6 +168,77 @@ test('開啟 impeccable 或 CodeGraph 時，安裝開始前顯示「準備安裝
   }
 });
 
+/** This side's extensions, with the switches as the other side saves them (`turn`: one of them, told as the hub tells it). */
+function otherSide() {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-other-side-'));
+  let cfg = {};
+  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (change) => (cfg = change(cfg)) };
+  const s = new ExtensionService({ dataDir: data, bundledDir: BUNDLED, capabilities: caps, registry: {}, secrets: {}, onChange: () => undefined });
+  s.lookMs = 10;
+  const turn = (id, enabled) => {
+    const was = cfg;
+    cfg = { ...cfg, [id]: { enabled } };
+    s.follow(was);
+  };
+  const put = (...file) => {
+    fs.mkdirSync(path.join(data, 'tools', ...file.slice(0, -1)), { recursive: true });
+    fs.writeFileSync(path.join(data, 'tools', ...file), '');
+  };
+  const look = async (id, done) => {
+    for (let i = 0; i < 100 && !done(s.list().find((x) => x.id === id)); i++) await new Promise((r) => setTimeout(r, 10));
+    return s.list().find((x) => x.id === id);
+  };
+  return { s, turn, put, look, end: () => (s.shutdown(), fs.rmSync(data, { recursive: true, force: true })) };
+}
+
+test('另一邊剛開啟、還在安裝的工具：這一邊寫正在準備，不是紅色的「尚未安裝」（也就沒有「重試」，不會再裝一次）；裝好後變成可以使用；等太久還是沒裝好才說沒有安裝', async () => {
+  const { s, turn, look, end } = otherSide();
+  let installs = 0;
+  s.installCodegraph = async () => void installs++;
+  let there = false;
+  s.checkCodegraph = async () => !!(s.codegraphVersion = there ? '1.0.0' : undefined);
+  turn('codegraph', true);
+  await new Promise((r) => setTimeout(r, 60));
+  const row = s.list().find((x) => x.id === 'codegraph');
+  assert.equal(row.state, 'working', row.message);
+  assert.match(row.message, /另一邊|other side/);
+  there = true;
+  assert.equal((await look('codegraph', (x) => x.state !== 'working')).state, 'ready');
+  assert.equal(installs, 0);
+  // Never there: said as before, once the wait is over.
+  s.waitMs = 30;
+  s.checkImpeccable = async () => false;
+  turn('impeccable', true);
+  assert.equal((await look('impeccable', (x) => x.state !== 'working')).message, 'impeccable 尚未安裝');
+  end();
+});
+
+test('OmniRoute 在另一邊開啟：這一邊等它裝好也啟動一次，之後別的能力改變不會再啟動；在另一邊關掉，這一邊也停止', async () => {
+  const { s, turn, put, look, end } = otherSide();
+  let started = 0;
+  s.startOmni = async () => {
+    started++;
+    s.omni = { url: 'http://127.0.0.1:1', ready: true, connections: [], models: [], at: 0, candidates: new Set() };
+  };
+  turn('omniroute', true);
+  put('omniroute', 'node_modules', 'omniroute', 'bin', 'omniroute.mjs');
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual([started, s.list().find((x) => x.id === 'omniroute').state], [0, 'working'], 'npm is still at it');
+  // npm writes this last.
+  put('omniroute', 'node_modules', '.package-lock.json');
+  assert.equal((await look('omniroute', (x) => x.state === 'ready')).state, 'ready');
+  s.omni = undefined;
+  turn('ponytail', true);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(started, 1, 'one that ended is not started again by every change');
+  await s.startOmni();
+  turn('ponytail', false);
+  assert.ok(s.omni, 'still on: left alone');
+  turn('omniroute', false);
+  assert.equal(s.omni, undefined);
+  end();
+});
+
 test('複製到 Aivenue 的 Skill 資料夾後，scripts/ 底下以 #! 開頭的檔案設成可執行（Windows 不動，資料檔不動）', () => {
   const { markRunnable } = mod.exports;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-runnable-'));

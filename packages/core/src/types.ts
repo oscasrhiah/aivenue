@@ -1953,6 +1953,8 @@ export interface WorkflowSummary {
   resumesAt?: number;
   /** Its record cannot be read: the folder its files are in. There is no workflow to get, only this entry. */
   damaged?: string;
+  /** With `damaged`: it could not even be looked at (another program may hold it), so it may be whole. */
+  held?: boolean;
   /** Its isolated copy was not applied, kept or discarded yet: deleting the conversation removes it too. */
   copyLeft?: boolean;
   /** Its background processes that have not ended: they go on after the conversation is deleted, and nothing leads to them then. */

@@ -279,18 +279,42 @@ export class ExtensionService {
   }
 
   /**
-   * The other hub switched something: a tool turned on there is looked for here too (its files are shared, whether it
-   * answers is this hub's own finding), and OmniRoute stops here as well when it was turned off.
+   * The other hub switched something (`was`: how they were before): a tool turned on there is looked for here too (its
+   * files are shared, whether it answers is this hub's own finding), and OmniRoute starts and stops here as well. Only
+   * just turned on: a start that failed is not repeated by every change.
    */
-  follow() {
+  follow(was: ExtensionsConfig | undefined) {
     const c = this.cfg();
     const found = () => this.changed();
-    if (c.graphify?.enabled && !this.graphifyVersion) void this.checkGraphify().then(found);
-    if (c.codegraph?.enabled && !this.codegraphVersion) void this.checkCodegraph().then(found);
-    if (c.impeccable?.enabled && !this.impeccableVersion) void this.checkImpeccable().then(found);
+    const justOn = (id: ExtensionId) => !!c[id]?.enabled && !was?.[id]?.enabled;
+    const find = (id: ExtensionId, check: () => Promise<boolean>) => void (justOn(id) ? this.awaitOther(id, check) : check().then(found));
+    if (c.graphify?.enabled && !this.graphifyVersion) find('graphify', () => this.checkGraphify());
+    if (c.codegraph?.enabled && !this.codegraphVersion) find('codegraph', () => this.checkCodegraph());
+    if (c.impeccable?.enabled && !this.impeccableVersion) find('impeccable', () => this.checkImpeccable());
+    // Started at the second look that finds it installed (npm writes that lock file last): the other side starts its own
+    // first, so the two do not reach for one port.
+    let looks = 0;
+    if (justOn('omniroute') && !this.omni) void this.awaitOther('omniroute', async () => fs.existsSync(this.omniBin()) && fs.existsSync(path.join(this.omniDir(), 'node_modules', '.package-lock.json')) && ++looks > 1 && this.startOmni().then(() => true, () => true));
     if (!c.omniroute?.enabled && this.omni) this.stopOmni();
     this.changed();
     this.o.onPackChange?.(this.packSkills());
+  }
+
+  /** How often, and how long, a tool the other side installs is looked for. */
+  private lookMs = 10_000;
+  private waitMs = 20 * 60_000;
+
+  /**
+   * Turned on at the other side, which installs or starts it now: said so, not shown as an error with a retry (that
+   * would start a second install into the same folder). Until `look` finds it, or something else is done with it here.
+   */
+  private async awaitOther(id: ExtensionId, look: () => Promise<boolean>) {
+    const w = { message: L('另一邊（App 或 VS Code）剛開啟，正在準備；好了之後這裡就能用', 'Just turned on at the other side (the app or VS Code), which is getting it ready; then it works here too'), since: Date.now() };
+    this.work.set(id, w);
+    const waits = () => this.work.get(id) === w && !!this.cfg()[id]?.enabled;
+    while (waits() && !(await look().catch(() => false)) && Date.now() - w.since < this.waitMs) await new Promise<void>((r) => setTimeout(r, this.lookMs).unref());
+    if (this.work.get(id) === w) this.work.delete(id);
+    this.changed();
   }
 
   private cfg(): ExtensionsConfig {
@@ -1626,6 +1650,7 @@ export class ExtensionService {
 
   shutdown() {
     this.stopOmni();
+    this.work.clear();
   }
 }
 

@@ -1670,6 +1670,33 @@ test('標記超過上限時寫入失敗：新操作的「已開始」寫不進�
   }
 });
 
+test('操作紀錄啟動時正被別的程式占用：不當成空的，也不蓋掉它；讀得到之前不執行有外部效果的操作，讀得到之後，以前開始過的仍不會再執行一次', async () => {
+  const { OpLog } = mod.exports;
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { readFileSync } = nfs;
+  const file = path.join(tmp('ops-held'), 'hub-ops.json');
+  const saved = JSON.stringify({ 'install-1': { at: Date.now() - 60_000, started: true } });
+  fs.writeFileSync(file, saved);
+  let effects = 0;
+  let log;
+  nfs.readFileSync = (f, ...rest) => {
+    if (String(f) === file) throw Object.assign(new Error('EBUSY: resource busy or locked, open'), { code: 'EBUSY' });
+    return readFileSync(f, ...rest);
+  };
+  try {
+    log = new OpLog(file);
+    assert.equal(await log.once('plain-1', () => 'x'), 'x');
+    await assert.rejects(log.once('install-2', () => effects++, undefined, true), /沒有執行.*hub-ops\.json（EBUSY）|was not run.*hub-ops\.json/);
+  } finally {
+    nfs.readFileSync = readFileSync;
+  }
+  assert.equal(fs.readFileSync(file, 'utf8'), saved, 'not written over');
+  await assert.rejects(log.once('install-1', () => effects++, undefined, true), /不知道有沒有完成|whether it finished is unknown/);
+  assert.equal(effects, 0);
+  await log.once('install-2', () => effects++, undefined, true);
+  assert.deepEqual([effects, Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))).sort()], [1, ['install-1', 'install-2', 'plain-1']]);
+});
+
 test('操作紀錄的備援：資料裡記著做完（有回覆、錯誤）就照答；記著開始卻沒做完的，拒絕再執行', async () => {
   const { OpLog } = mod.exports;
   const log = new OpLog();

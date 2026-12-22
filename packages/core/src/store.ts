@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { L } from './i18n';
 import { trackWaiting } from './promptStats';
 import { resetsAt } from './quotaWait';
-import { readWhole, setAside, writeAtomic } from './sharedFile';
+import { readWhole, renameOver, setAside, writeAtomic } from './sharedFile';
 import type { AgentEvent, RunHost, WorkflowPreset, WorkflowRun, WorkflowSummary } from './types';
 import { requestContext } from './windows';
 
@@ -95,15 +95,15 @@ export class RunStore {
     return path.join(this.runsDir, id);
   }
 
-  /** A run as saved in its folder: damaged when neither run.json nor the copy beside it can be read, undefined when the folder has none. */
-  private load(id: string): WorkflowRun | 'damaged' | undefined {
+  /** A run as saved in its folder: damaged when neither run.json nor the copy beside it holds one, held when run.json cannot be read now, undefined when the folder has none. */
+  private load(id: string): WorkflowRun | 'damaged' | 'held' | undefined {
     const file = path.join(this.runDir(id), 'run.json');
     let text: string | undefined;
     try {
       text = fs.readFileSync(file, 'utf8');
     } catch (e) {
       // (Held by another program, say: it may be whole, so it is not replaced by the older copy.)
-      if (!['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) return 'damaged';
+      if (!['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) return 'held';
     }
     const run = text === undefined ? undefined : parseRun(text);
     if (run) return run;
@@ -142,22 +142,27 @@ export class RunStore {
    * A damaged run in the list: its date is all that is known. Cut short, the file may still say whose it is; when nothing
    * does (all zeros, as a power loss can leave it), both hubs list it, so that it is missing in neither.
    */
-  private listDamaged(id: string) {
+  private listDamaged(id: string, held: boolean) {
     const dir = this.runDir(id);
     const host = /"host":"(app|vscode)"/.exec(readText(path.join(dir, 'run.json')) + readText(path.join(dir, 'run.prev.json')))?.[1];
     if (host && host !== this.host) return;
     const at = startOf(id) ?? fs.statSync(dir).mtimeMs;
-    this.damaged.set(id, { id, threadId: id, title: `${L('紀錄損壞', 'Damaged record')} ${when(at)}`, status: 'interrupted', createdAt: at, updatedAt: at, cwd: '', damaged: dir });
+    this.damaged.set(id, { id, threadId: id, title: `${held ? L('現在讀不出來', 'Cannot be read now') : L('紀錄損壞', 'Damaged record')} ${when(at)}`, status: 'interrupted', createdAt: at, updatedAt: at, cwd: '', damaged: dir, ...(held ? { held } : {}) });
   }
 
-  loadAll(): WorkflowRun[] {
+  /** A run listed as damaged is looked at once more: undefined when it still is, or is the other hub's, or gone. */
+  reread(id: string): WorkflowRun | undefined {
+    return this.damaged.delete(id) ? this.loadAll([id])[0] : undefined;
+  }
+
+  loadAll(ids = fs.readdirSync(this.runsDir)): WorkflowRun[] {
     const out: WorkflowRun[] = [];
-    for (const id of fs.readdirSync(this.runsDir)) {
+    for (const id of ids) {
       try {
         if (!SAFE_ID.test(id)) continue;
         const run = this.load(id);
-        if (run === 'damaged') this.listDamaged(id);
-        if (!run || run === 'damaged') continue;
+        if (run === 'damaged' || run === 'held') this.listDamaged(id, run === 'held');
+        if (!run || run === 'damaged' || run === 'held') continue;
         // Another host's workflow (the VS Code extension's, or the app's): not this hub's to list, resume or write.
         if ((run.host ?? 'app') !== this.host) continue;
         // The folder name is the id: an id inside the file must not point anywhere else.
@@ -170,7 +175,8 @@ export class RunStore {
           // Kept so it can be resumed where it stopped (by itself, or when the user continues a paused one).
           run.interruptedFrom = run.status;
           // When Aivenue closed; after a crash, its last save is the nearest there is.
-          run.interruptedAt = run.stoppedAt ?? run.updatedAt;
+          // (The later one: 0.4.3, used again meanwhile, leaves an older stoppedAt as it is.)
+          run.interruptedAt = Math.max(run.stoppedAt ?? 0, run.updatedAt);
           run.stoppedAt = undefined;
           run.status = 'interrupted';
           run.pending = undefined;
@@ -184,6 +190,8 @@ export class RunStore {
           }
           this.saveLoaded(run);
         }
+        // Cut off by 0.4.3, which went on counting the wait.
+        else if (run.status === 'interrupted' && run.timing?.waitingSince !== undefined) trackWaiting({ ...run, approvals: undefined }, run.interruptedAt ?? run.updatedAt);
         out.push(run);
       } catch {
         // its folder went meanwhile
@@ -328,7 +336,7 @@ export class RunStore {
     const stage = JSON.stringify([run.status, run.endedAt, ...Object.values(run.stages ?? {}).map((st) => [st?.status, st?.rounds?.length])]);
     if (this.lastStage.get(run.id) === stage) {
       fs.writeFileSync(file + '.tmp', text);
-      fs.renameSync(file + '.tmp', file);
+      renameOver(file + '.tmp', file);
       return;
     }
     // Another stage, round or state, or the end: onto the disk now, with a copy that the saves until the next one leave alone.

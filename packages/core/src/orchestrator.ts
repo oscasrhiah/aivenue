@@ -2096,9 +2096,27 @@ export class Orchestrator {
     this.decisionWaiters.get(id)?.({ optionId, text: text?.trim() || undefined });
   }
 
+  /**
+   * A record that could not be read is looked at once more, when its page is opened or before it is deleted: another
+   * program may only have held it as Aivenue started. True: it can be read now, and this side's chat is back in the list.
+   */
+  reread(id: string): boolean {
+    const was = this.d.store.damaged.get(id);
+    if (!was) return false;
+    const run = this.d.store.reread(id);
+    if (run) {
+      this.runs.set(id, run);
+      this.loadApprovals(run);
+      void this.endCutOff(run).catch(() => undefined);
+    }
+    if (this.d.store.damaged.get(id)?.title !== was.title) this.d.push({ topic: 'workflows', data: this.summaries() });
+    return !!run || this.d.store.readable(id);
+  }
+
   async delete(id: string): Promise<void> {
     const run = this.runs.get(id);
     if (!run && !this.d.store.damaged.has(id)) return;
+    if (!run && this.reread(id)) throw new Error(L('這段對話的紀錄現在讀得出來了，剛才可能有別的程式正在使用，所以沒有刪除。對話清單已經更新', "This chat's record can be read now (another program may have been using it), so it was not deleted. The list of chats is up to date again"));
     if (run && (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human')) throw new Error(L('請先停止這個工作流', 'Stop this workflow first'));
     this.assertCopyFree(id);
     this.runs.delete(id);

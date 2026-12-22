@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import { L } from './i18n';
+import { isObject, readWhole } from './sharedFile';
 
 /**
  * Each client operation runs once. A client tags every call with an id of its own (`op`); a call sent again (after a
@@ -44,15 +45,22 @@ export class OpLog {
   private marks = new Map<string, number>();
 
   constructor(private file?: string) {
-    if (!file) return;
     try {
-      const saved = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, Done>;
-      for (const [op, d] of Object.entries(saved)) {
-        if (d.started) this.marks.set(op, d.at);
-        else if (Date.now() - d.at < KEEP_MS) this.done.set(op, d);
-      }
+      this.load();
     } catch {
-      // none yet
+      // cannot be read right now: tried again with the next operation
+    }
+  }
+
+  /** What an earlier hub kept is known. Until then (another program holds the file) nothing is written over it. */
+  private loaded = false;
+  private load() {
+    if (!this.file || this.loaded) return;
+    const saved = readWhole<Record<string, Done>>(this.file, (v) => isObject(v) && Object.values(v as object).every(isObject)) ?? {};
+    this.loaded = true;
+    for (const [op, d] of Object.entries(saved)) {
+      if (d.started) this.marks.set(op, d.at);
+      else if (Date.now() - d.at < KEEP_MS) this.done.set(op, d);
     }
   }
 
@@ -64,6 +72,12 @@ export class OpLog {
   once<T>(op: string, fn: () => T | Promise<T>, recorded?: () => { done?: boolean; result?: unknown; error?: string } | undefined, outside = false): Promise<T> {
     const running = this.running.get(op);
     if (running) return running as Promise<T>;
+    try {
+      this.load();
+    } catch (e) {
+      // (It may have started before: not known, so not run.)
+      if (outside) return Promise.reject(new Error(L(`這個操作沒有執行：${(e as Error).message}`, `This operation was not run: ${(e as Error).message}`)));
+    }
     // Started and never seen to finish (the hub stopped meanwhile): it may have happened. Not run again.
     if (this.marks.has(op)) return Promise.reject(new Error(UNKNOWN()));
     const d = this.done.get(op);
@@ -147,6 +161,7 @@ export class OpLog {
    */
   private save(strict = false): boolean {
     if (!this.file) return true;
+    if (!this.loaded) return false;
     const out: Record<string, Done> = {};
     // In memory a large answer is kept whole (a repeat now gets it); in the file only that it was done.
     for (const [k, v] of this.done) out[k] = v.big ? { at: v.at, big: true } : v;
