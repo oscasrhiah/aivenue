@@ -241,7 +241,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
   // Settings → General: how long kept CLIs stay idle after their workflow ended.
   orchestrator.setCliIdleMinutes(settings.get().cliIdleMinutes ?? 5);
   // Workflows an update or a restart cut off go on by themselves (Settings → General can turn it off).
-  if (settings.get().autoResume !== false) setTimeout(() => orchestrator.autoResume(), 3000);
+  const resumeTimer = settings.get().autoResume === false ? undefined : setTimeout(() => orchestrator.autoResume(), 3000);
   void registry.checkAll();
   /** The settings changed, on this side or the other: the page, and what else goes by them. */
   const settingsChanged = (before: AppSettings) => {
@@ -754,6 +754,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     }),
     close: () =>
       new Promise((resolve) => {
+        clearTimeout(resumeTimer);
         // Stop agent processes so no CLI keeps running after the app exits; the workflows stay resumable.
         try {
           orchestrator.suspendAll();

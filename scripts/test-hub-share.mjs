@@ -593,18 +593,21 @@ test('hub 關閉時，還沒存的用量一起寫進去（平常每秒存一次�
   assert.deepEqual(Object.values(days.fake ?? {}).map((d) => d.runs), [1], id);
 });
 
-test('hub 關閉時，等 agent 紀錄還在寫的那幾行寫完（VS Code 的背景服務關閉後立刻結束）；同一筆的新舊狀態照順序寫；硬碟卡住時最多等兩秒', async () => {
+test('hub 關閉時，等 agent 紀錄還在寫的那幾行寫完（VS Code 的背景服務關閉後立刻結束）；同一筆的新舊狀態照順序寫；硬碟卡住時最多等兩秒，這段時間裡也不會又自動接續上次中斷的工作', async () => {
   const nfs = createRequire(import.meta.url)('node:fs');
   const { appendFile } = nfs;
   const dir = tmp('events-close');
   const events = (id) => path.join(dir, 'runs', id, 'events');
+  let [turns, opened] = [0, 0];
   const work = async (window, slow) => {
+    opened = Date.now();
     const { hub, ep } = await sharedHub(dir);
     const a = await windowOf(ep, window, path.join(dir, 'projA'));
     const va = new View(ep, a.id);
     let say;
     const speaks = new Promise((r) => (say = r));
     globalThis.__fakeAgent = async (opts) => {
+      turns++;
       say(opts.onEvent);
       await new Promise((r) => opts.signal.addEventListener('abort', r));
       // Its last words, while it is being stopped.
@@ -631,6 +634,9 @@ test('hub 關閉時，等 agent 紀錄還在寫的那幾行寫完（VS Code 的�
     assert.deepEqual(lines.map((e) => [e.seq, e.tool?.status ?? e.text]), [[1, 'running'], [1, 'ok'], [2, 'all green'], [3, 'stopping here']]);
     const stuck = await work('win-b', () => undefined);
     assert.ok(stuck.took >= 1500 && stuck.took < 4000, `${stuck.took} ms`);
+    // The first hub's workflow was to go on by itself three seconds after the second one started, which is closed by then.
+    await sleep(Math.max(0, opened + 4500 - Date.now()));
+    assert.equal(turns, 2);
   } finally {
     nfs.appendFile = appendFile;
   }
