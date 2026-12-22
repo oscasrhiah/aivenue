@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { CheckShell, ConditionWait, GpuDetail } from './types';
 import { childEnv, decodeShellOutput, killTree } from './proc';
-import { endProcesses } from './endProcesses';
+import { endProcesses, endTree } from './endProcesses';
 
 /** A GPU as nvidia-smi reports it. */
 export interface GpuInfo {
@@ -269,13 +269,22 @@ export function pidAlive(pid: number): boolean {
 }
 
 /**
- * Stop a background process an agent registered, with what it started, but (on Linux and macOS) not the others that are
- * `registered`. True when it is gone. PID 1 and Aivenue's own are never stopped, whatever was registered.
+ * Stop a background process an agent registered, with what it started, but not the others that are `registered`. True when
+ * it is gone. PID 1 and Aivenue's own are never stopped, whatever was registered.
  */
-export async function killPid(pid: number, registered?: () => number[]): Promise<boolean> {
+export async function killPid(pid: number, registered: () => number[] = () => []): Promise<boolean> {
   if (pid <= 1 || pid === process.pid) return false;
   if (!isWin) return endProcesses(pid, registered);
-  await new Promise((done) => spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', done).on('close', done));
+  if (registered().some((p) => p !== pid)) {
+    // (Without the process list only the program itself: what else its tree holds is not known.)
+    if (!(await endTree(pid, registered))) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // gone, or another user's
+      }
+    }
+  } else await new Promise((done) => spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', done).on('close', done));
   for (let i = 0; i < 20 && pidAlive(pid); i++) await new Promise((r) => setTimeout(r, 100));
   return !pidAlive(pid);
 }

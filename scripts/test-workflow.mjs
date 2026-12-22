@@ -500,6 +500,58 @@ test('停止的途中：剛開出來的程式也會結束；PID 已經換成別�
   assert.deepEqual(blind.sent, ['SIGTERM 103', 'SIGKILL 103']);
 });
 
+test('Windows 停止一個 agent：從程序清單找出它開出來的，登記過的背景程序連同它開的留著；PID 後來換了主人的不算上層；讀清單時又開出來的下一次看到；清單讀不到就只結束它自己', async () => {
+  // Aivenue (50) runs a CLI (100): a shell (103) that stays with a registered job (120) and its worker (121), another
+  // shell (104) with a test run (105). An old program (90) still names 100 as its parent, a PID that belonged to a program
+  // before; and one (91) names 104, just as old a story. 130 is somebody else's.
+  const LIST = [[1, 0, 0], [50, 1, 10], [90, 100, 500], [91, 104, 600], [103, 100, 1100], [100, 50, 1000], [120, 103, 1200], [121, 120, 1300], [104, 100, 1400], [105, 104, 1500], [130, 1, 1600]];
+  const machine = (list, onLook = () => undefined) => {
+    let rows = list.map(([pid, ppid, startedAt]) => ({ pid, ppid, pgid: 0, startedAt }));
+    const m = {
+      looks: 0,
+      pids: () => rows.map((r) => r.pid),
+      ends: [],
+      start: (pid, ppid, startedAt) => rows.push({ pid, ppid, pgid: 0, startedAt }),
+      end: (pid) => (m.ends.push(pid), (rows = rows.filter((r) => r.pid !== pid))),
+      rows: async () => {
+        const seen = rows.map((r) => ({ ...r }));
+        onLook(m, ++m.looks);
+        return seen;
+      },
+    };
+    return m;
+  };
+  const left = async (m, registered = [120]) => (assert.equal(await W.End.endTree(100, () => registered, 1000, m), true), m.pids());
+  const quiet = machine(LIST);
+  assert.deepEqual(await left(quiet), [1, 50, 90, 91, 120, 121, 130]);
+  assert.deepEqual([quiet.looks, quiet.ends[0]], [2, 100], 'looked at again until there is nothing new; the CLI goes first');
+  assert.deepEqual(await left(machine(LIST), []), [1, 50, 90, 91, 130]);
+  // While the list was read, the test run started one more (106), and so did the job; then the PID of the shell that was
+  // ended (104) goes to somebody's new program, which starts one of its own.
+  const busy = machine(LIST, (m, n) => (n === 1 ? (m.start(106, 105, 1700), m.start(122, 121, 1700)) : n === 2 && (m.start(104, 1, 1800), m.start(107, 104, 1900))));
+  assert.deepEqual(await left(busy), [1, 50, 90, 91, 120, 121, 130, 122, 104, 107]);
+  // Told to end, some take a moment and are still in the next list, with something they had just started.
+  const slow = machine(LIST);
+  const { end } = slow;
+  slow.end = (pid) => (pid === 104 && slow.looks === 1 ? (slow.start(108, 104, 1750), setTimeout(end, 20, pid)) : end(pid));
+  assert.deepEqual(await left(slow), [1, 50, 90, 91, 120, 121, 104, 130]);
+  // The CLI ended before the list was there, and its PID is already somebody's new program, with one it started.
+  const late = machine([...LIST.filter(([pid]) => pid !== 100), [100, 1, 9000], [140, 100, 9100]]);
+  assert.deepEqual(await left(late), [1, 50, 90, 91, 120, 121, 130, 100, 140]);
+  // One background job on its own, without a registered one that it started.
+  const job = machine(LIST);
+  await W.End.endTree(120, () => [120, 121], undefined, job);
+  assert.deepEqual(job.pids(), [1, 50, 90, 91, 103, 100, 121, 104, 105, 130]);
+  // The list cannot be read: nothing is ended here, and that is what is said (the caller then ends the program alone).
+  const blind = machine(LIST);
+  assert.equal(await W.End.endTree(100, () => [120], 1000, { ...blind, rows: async () => undefined }), false);
+  assert.deepEqual(blind.ends, []);
+  // What Aivenue itself runs under is never stopped, whatever was registered.
+  const own = machine([[1, 0, 0], [40, 1, 10], [process.pid, 40, 20], [41, 40, 30]]);
+  await W.End.endTree(40, () => [], undefined, own);
+  assert.deepEqual(own.pids(), [1, 40, process.pid, 41]);
+});
+
 test('讀 ps 的清單：欄位照順序，已結束只等收回的（Z）不算在執行', () => {
   const out = '      1       0       1 Ss   Tue Dec 22 08:00:01 2026\n  50123    1204   50123 Ssl+ Tue Dec  1 23:59:59 2026\n  50124   50123   50123 Z+   Tue Dec  1 23:59:59 2026\nnot a row\n';
   assert.deepEqual(W.End.parseRows(out), [
@@ -629,7 +681,7 @@ setInterval(() => {}, 1000);`);
   }
 });
 
-const POSIX_ONLY = process.platform === 'win32' && 'Linux and macOS only (Windows ends the whole tree with taskkill)';
+const POSIX_ONLY = process.platform === 'win32' && 'Linux and macOS only (Windows has a test of its own)';
 
 test('停止 agent（Linux）：CLI、它的子程序、孫程序、上層已結束的程式都結束，不理會結束訊號的 5 秒後強制結束；登記過的背景程序和它開的留著', { skip: POSIX_ONLY }, async () => {
   const s = standIn(`
@@ -667,6 +719,54 @@ setInterval(() => {}, 1000);`);
     assert.deepEqual(Object.fromEntries(names.map((n, i) => [n, runs(pids[i])])), { cli: false, child: false, grandchild: false, orphan: false, job: true, worker: true });
   } finally {
     endAll(pids);
+  }
+});
+
+test('停止 agent（Windows）：啟動它的 shell 還在的背景程序，登記過就繼續執行，連同它開的；CLI 和它開出來的其他程式都結束，隔了幾層也一樣；都沒有登記時照舊全部結束', { exclusive: true, skip: process.platform !== 'win32' && 'Windows only (Linux and macOS have the test above)' }, async () => {
+  // As a CLI's own run-in-background does it: a shell that stays with the job, on the CLI's hidden console.
+  const cli = `
+const keep = 'setInterval(() => {}, 1000)';
+const withOne = (name, other) => "const c = require('child_process').spawn(process.execPath, ['-e', '" + keep + "'], { stdio: 'ignore' }); const w = (n, p) => require('fs').writeFileSync(require('path').join(" + JSON.stringify(__dirname) + ", n), String(p)); w('" + other + "', c.pid); w('" + name + "', process.pid); " + keep;
+const script = (name, code) => { const f = path.join(__dirname, name + '.js'); fs.writeFileSync(f, code); return f; };
+const shell = spawn('"' + process.execPath + '" "' + script('job', withOne('job', 'worker')) + '"', { shell: true, stdio: 'ignore' });
+note('shell', shell.pid);
+spawn(process.execPath, [script('child', withOne('child', 'grandchild'))], { stdio: 'inherit' });
+// A test run two shells down: Node ends the first shell with itself, and nothing would lead to the rest any more.
+spawn('cmd /c ""' + process.execPath + '" "' + script('deep', withOne('deep', 'deeper')) + '""', { shell: true, stdio: 'ignore' });
+note('cli', process.pid);
+setInterval(() => {}, 1000);`;
+  const names = ['cli', 'child', 'grandchild', 'deep', 'deeper', 'shell', 'job', 'worker'];
+  const PATH = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH');
+  const was = process.env[PATH];
+  // Once more without the process list (no PowerShell to be found): then only the CLI itself is ended.
+  for (const [registers, list] of [[true, true], [false, true], [true, false]]) {
+    const s = standIn(cli);
+    let job;
+    const turn = s.run({ registered: () => (job ? [job] : []) });
+    const pids = [];
+    try {
+      for (const n of names) pids.push(await s.pid(n));
+      if (registers) job = pids[6];
+      await sleepMs(300);
+      assert.deepEqual(pids.map(runs), names.map(() => true));
+      const t = Date.now();
+      if (!list) process.env[PATH] = '';
+      s.ac.abort();
+      if (list) assert.match((await turn).error, /已停止|Stopped/);
+      if (list) assert.ok(Date.now() - t < 6000, `${Date.now() - t} ms`);
+      await W.End.allEnded();
+      for (let i = 0; i < 40 && pids.slice(0, !list ? 1 : registers ? 6 : 8).some(runs); i++) await sleepMs(50);
+      await sleepMs(300);
+      if (!list) {
+        assert.deepEqual(['cli', 'job', 'worker'].map((n) => runs(pids[names.indexOf(n)])), [false, true, true]);
+        continue;
+      }
+      assert.deepEqual(Object.fromEntries(names.map((n, i) => [n, runs(pids[i])])), { cli: false, child: false, grandchild: false, deep: false, deeper: false, shell: false, job: registers, worker: registers });
+    } finally {
+      process.env[PATH] = was;
+      endAll(pids.filter(runs));
+      await turn;
+    }
   }
 });
 

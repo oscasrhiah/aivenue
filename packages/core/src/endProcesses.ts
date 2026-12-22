@@ -1,8 +1,9 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 
 /*
- * Ending a program with everything it started, on Linux and macOS (Windows has `taskkill /T` for it: proc.ts,
- * resources.ts). Each is asked first (SIGTERM); what is still there 5 seconds later is made to end (SIGKILL).
+ * Ending a program with everything it started. On Linux and macOS each is asked first (SIGTERM); what is still there 5
+ * seconds later is made to end (SIGKILL). Windows has `taskkill /T` for it (proc.ts, resources.ts), which takes the whole
+ * tree: where a registered background process may be in it, what is meant is found from the process list here (endTree).
  */
 
 /** A running program as the system lists it. */
@@ -124,6 +125,66 @@ export function endProcesses(pid: number, registered: () => number[] = () => [],
         await new Promise((r) => setTimeout(r, Math.min(50, graceMs)));
       } while (Date.now() < until && [...told.values()].some((r) => sys.alive(r.pid)));
     }
+  };
+  const done = end().finally(() => ending.delete(done));
+  ending.add(done);
+  return done;
+}
+
+/** Windows, as `System` above. */
+interface Windows {
+  rows(): Promise<ProcRow[] | undefined>;
+  end(pid: number): void;
+}
+
+/** The process list being read: CLIs stopped at the same moment (a workflow, Aivenue closing) share it. */
+let looking: Promise<ProcRow[] | undefined> | undefined;
+
+const windows: Windows = {
+  // One PowerShell call, about half a second. Without conhost, which holds the console of the programs on it (perhaps a
+  // registered one among them) and ends with the last of them.
+  rows() {
+    if (looking) return looking;
+    setImmediate(() => (looking = undefined));
+    return (looking = new Promise((done) => {
+      const query = `Get-CimInstance Win32_Process -Filter "Name<>'conhost.exe'" | ForEach-Object { if ($_.CreationDate) { "$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.ToUniversalTime().ToString('o'))" } }`;
+      execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', query], { encoding: 'utf8', timeout: 15000, windowsHide: true, maxBuffer: 32 * 1024 * 1024 }, (e, out) => {
+        const rows = [...(out ?? '').matchAll(/^(\d+) (\d+) (\S+)\r?$/gm)].map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), pgid: 0, startedAt: Date.parse(m[3]) }));
+        done(e || !rows.length ? undefined : rows);
+      });
+    }));
+  },
+  end: (pid) => system.signal(pid, 'SIGKILL'),
+};
+
+/**
+ * Windows: end the program `pid` and what it started (familyOf), but not `registered` ones. A program names its parent
+ * only by a PID, which may belong to a later program by now; that one is no parent: a child cannot be older. The list is
+ * read again until it shows nothing new, for what was started meanwhile. `since`: when the program was started, if known
+ * (it may end by itself before the list is there). False when the list cannot be read: then nothing was ended.
+ */
+export function endTree(pid: number, registered: () => number[], since?: number, sys: Windows = windows): Promise<boolean> {
+  const end = async () => {
+    // What was ended, and when it had started: its children still name it. (Below as a negative PID: it may be in use again.)
+    const ended = new Map<number, number>();
+    for (let look = 0; look < 5; look++) {
+      const rows = await sys.rows();
+      if (!rows) return !!look;
+      const starts = new Map(rows.map((r) => [r.pid, r.startedAt]));
+      if (!look && since !== undefined && !(Math.abs((starts.get(pid) ?? NaN) - since) < 3000)) ended.set(pid, since);
+      const parent = (r: ProcRow) => ((starts.get(r.ppid) ?? Infinity) <= r.startedAt ? r.ppid : (ended.get(r.ppid) ?? Infinity) <= r.startedAt ? -r.ppid : 0);
+      // (One ended a moment ago may still be listed.)
+      const roots = ended.size ? [...ended].flatMap(([p, start]) => (starts.get(p) === start ? [p, -p] : [-p])) : [pid];
+      const family = familyOf(rows.map((r) => ({ ...r, ppid: parent(r) })), roots, registered()) ?? [];
+      const found = family.filter((r) => ended.get(r.pid) !== r.startedAt);
+      if (!found.length) return true;
+      // The program itself first: it would only go on with something else.
+      for (const r of found.sort((x, y) => Number(y.pid === pid) - Number(x.pid === pid))) {
+        sys.end(r.pid);
+        ended.set(r.pid, r.startedAt);
+      }
+    }
+    return true;
   };
   const done = end().finally(() => ending.delete(done));
   ending.add(done);

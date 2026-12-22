@@ -1949,8 +1949,8 @@ export class Orchestrator {
     if (p.startMark) this.touch(run, run.updatedAt);
   }
 
-  /** The registered processes that have not ended, of every conversation: stopping an agent's CLI leaves them running. */
-  private registeredPids = () => [...this.keptRunning, ...[...this.runs.values()].flatMap(unended)];
+  /** The registered processes that still run, of every conversation: stopping an agent's CLI leaves them running. */
+  private registeredPids = () => [...this.keptRunning.filter(pidAlive), ...[...this.runs.values()].flatMap(unended)];
   /** Those of conversations deleted since: a CLI that served one is closed only later. */
   private keptRunning: number[] = [];
 
