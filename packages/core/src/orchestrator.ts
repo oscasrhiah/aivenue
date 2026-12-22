@@ -331,16 +331,17 @@ interface WaitingCall {
 
 /**
  * Extra folders as given by the user: absolute, existing folders, not the working folder itself,
- * without duplicates (max 20). Throws with a clear message for one that can't be used.
+ * without duplicates (max 20). Throws with a clear message for one that can't be used. `had`: those in use already, which
+ * may be gone by now (the agents then do without).
  */
-function checkExtraDirs(dirs: string[] | undefined, cwd: string): string[] {
+function checkExtraDirs(dirs: string[] | undefined, cwd: string, had: string[] = []): string[] {
   const out: string[] = [];
   const same = (a: string, b: string) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
   for (const raw of dirs ?? []) {
     const d = path.resolve(String(raw ?? '').trim());
     if (!String(raw ?? '').trim()) continue;
     if (!path.isAbsolute(String(raw).trim())) throw new Error(L(`額外資料夾要用完整路徑：${raw}`, `Extra folders need a full path: ${raw}`));
-    if (!fs.existsSync(d) || !fs.statSync(d).isDirectory()) throw new Error(L(`找不到額外資料夾：${d}`, `Extra folder not found: ${d}`));
+    if (!had.includes(d) && (!fs.existsSync(d) || !fs.statSync(d).isDirectory())) throw new Error(L(`找不到額外資料夾：${d}`, `Extra folder not found: ${d}`));
     if (same(d, path.resolve(cwd)) || out.some((x) => same(x, d))) continue;
     out.push(d);
   }
@@ -899,9 +900,11 @@ export class Orchestrator {
       const said = this.agentNotes.get(info.id);
       this.agentNotes.delete(info.id);
       const paused = await this.waitIfPaused(run);
+      const again = this.startsOver(run, info);
+      if (again) resume = undefined;
       // (One that answers a question goes on with that: the agent that asked gets the user's message.)
       const note = info.answersAs ? undefined : [said, paused].filter(Boolean).join('\n') || undefined;
-      const session = moved ? undefined : (res.sessionId ?? info.sessionId);
+      const session = moved || again ? undefined : (res.sessionId ?? info.sessionId);
       const spec = this.d.registry.get(info.provider);
       const canResume = !!(session && spec?.run.resume && spec.capabilities?.resume !== false);
       // It replied that the message changes the plan: the planner updates it, then this agent goes on with that.
@@ -1323,14 +1326,15 @@ export class Orchestrator {
 
   /**
    * The agent's account is at a usage cap the user set: the workflow waits for the user before the agent goes on —
-   * move it to another provider, raise the cap, pause, or end the workflow. True when it moved to another provider
-   * (its conversation stays behind; the turn starts over there).
+   * move it to another provider, raise the cap, pause, or end the workflow. True when it moved to another provider, or its
+   * role's settings were changed (its conversation stays behind; the turn starts over there).
    */
   private async capGate(run: WorkflowRun, info: AgentRunInfo): Promise<boolean> {
     if (info.role === 'compactor') return false;
     let moved = false;
     let refresh = false;
     for (;;) {
+      if (this.startsOver(run, info)) moved = true;
       const over = this.aborted(run) ? undefined : await this.capHit(info.provider, refresh);
       if (!over) return moved;
       // One that answers a question: nothing for the user to decide, the agent that asked goes on without the answer.
@@ -1384,16 +1388,58 @@ export class Orchestrator {
     }
   }
 
+  /** What an agent of a role runs with: what the role leaves open is the provider's default. */
+  private startWith(role: RoleConfig) {
+    const def = this.d.registry.defaults(role.provider);
+    return { provider: role.provider, model: role.model || def.model, modelDefault: !role.model || undefined, effort: role.effort || def.effort };
+  }
+
+  /** An agent goes on with other settings, in a new conversation. */
+  private setUp(info: AgentRunInfo, role: RoleConfig) {
+    Object.assign(info, this.startWith(role), { sessionId: undefined, context: undefined });
+    this.requestedModel.set(info.id, info.model);
+  }
+
+  /** The settings, as they are now, of the role an agent works in. Undefined: it has none of its own, or the role was taken away. */
+  private roleOf(run: WorkflowRun, info: AgentRunInfo): RoleConfig | undefined {
+    const { plan, implement, verify, review } = run.config;
+    if (info.role === 'planner') return plan.author;
+    if (info.role === 'plan_reviewer') return plan.reviewer ?? undefined;
+    if (info.role === 'executor') return implement.author;
+    if (info.role === 'code_reviewer') return implement.reviewer ?? (review ? implement.author : undefined);
+    if (info.role === 'verifier' && verify?.enabled) return verify.by === 'planner' ? (plan.enabled ? plan.author : implement.author) : verify.verifier;
+    return undefined;
+  }
+
+  /** An agent's result is in (its turn may still be ending). */
+  private handedIn(agentId: string): boolean {
+    const s = this.submissions.get(agentId);
+    return !!s && [s.plan, s.review, s.work, s.verification, s.rulings].some((v) => v !== undefined);
+  }
+
+  /**
+   * Whether an agent at work runs with other settings than its role has now. The permission counts for the turn it is in:
+   * the next one takes it anyway.
+   */
+  private outOfDate(run: WorkflowRun, info: AgentRunInfo): boolean {
+    const role = this.roleOf(run, info);
+    if (!role || !['running', 'queued', 'paused'].includes(info.status) || this.handedIn(info.id)) return false;
+    const wanted = this.startWith(role);
+    if (wanted.provider !== info.provider || wanted.model !== this.requestedModel.get(info.id) || wanted.effort !== info.effort) return true;
+    return this.agentAborts.has(info.id) && !!info.snapshot && (info.snapshot.permission ?? 'auto') !== (run.config.permission ?? 'auto');
+  }
+
+  /** "Re-dispatch now" came while the agent was between two turns, paused, or not begun: it starts over with its role's settings. */
+  private startsOver(run: WorkflowRun, info: AgentRunInfo): boolean {
+    if (!this.redispatch.delete(info.id)) return false;
+    this.setUp(info, this.roleOf(run, info) ?? info);
+    return true;
+  }
+
   /** An agent stopped at a usage cap goes on with another provider (its default model); its role keeps that provider. */
   private moveAgent(run: WorkflowRun, info: AgentRunInfo, provider: string) {
     const old = info.provider;
-    const def = this.d.registry.defaults(provider);
-    info.provider = provider;
-    info.model = def.model;
-    info.modelDefault = true;
-    info.effort = def.effort;
-    info.sessionId = undefined;
-    this.requestedModel.set(info.id, info.model);
+    this.setUp(info, { provider });
     for (const key of ['plan', 'implement'] as StageKey[]) {
       if (info.stage !== key) continue;
       const cfg = run.config[key];
@@ -1594,27 +1640,14 @@ export class Orchestrator {
   /**
    * Change settings of a conversation while it runs. Applies to agents started from now on;
    * running agents keep theirs. The working folder and isolation are fixed once a run started.
+   * `restart` ("Re-dispatch now"): the agents at work with other settings than their role has now stop and start again
+   * with them (same round, same task). Told by what each was started with: the window sent every change before.
    */
   updateConfig(id: string, patch: Partial<Pick<WorkflowConfig, 'plan' | 'implement' | 'subagents' | 'permission' | 'contextSharing' | 'context' | 'assignment' | 'advisor' | 'extraDirs' | 'verify' | 'limits'>>, restart = false): WorkflowRun {
     const run = this.runs.get(id);
     if (!run) throw new Error(L('找不到工作流', 'Workflow not found'));
-    // "Apply now": the agents of a changed role stop and start again with the new settings (same round, same task).
-    if (restart && run.status === 'running') {
-      for (const key of ['plan', 'implement'] as StageKey[]) {
-        const next = patch[key];
-        if (!next) continue;
-        const cur = run.config[key];
-        const changed = (a?: RoleConfig | null, b?: RoleConfig | null) => !!a && (!b || a.provider !== b.provider || (a.model ?? '') !== (b.model ?? '') || (a.effort ?? '') !== (b.effort ?? ''));
-        const roles: AgentRole[] = [];
-        if (changed(next.author, cur.author)) roles.push(key === 'plan' ? 'planner' : 'executor');
-        if (next.reviewer !== undefined && changed(next.reviewer, cur.reviewer)) roles.push(key === 'plan' ? 'plan_reviewer' : 'code_reviewer');
-        for (const a of Object.values(run.agents)) {
-          if (a.status !== 'running' || a.stage !== key || !roles.includes(a.role)) continue;
-          this.redispatch.add(a.id);
-          this.agentAborts.get(a.id)?.abort();
-        }
-      }
-    }
+    // First, so that one folder that is refused does not leave the rest half done.
+    const extraDirs = patch.extraDirs && checkExtraDirs(patch.extraDirs, run.worktree?.origCwd ?? run.config.cwd, run.config.extraDirs);
     for (const key of ['plan', 'implement'] as StageKey[]) {
       const next = patch[key];
       if (!next) continue;
@@ -1633,19 +1666,27 @@ export class Orchestrator {
     if (patch.context) run.config.context = patch.context;
     if (patch.assignment) run.config.assignment = patch.assignment;
     if (patch.advisor) run.config.advisor = patch.advisor;
-    if (patch.extraDirs) run.config.extraDirs = checkExtraDirs(patch.extraDirs, run.worktree?.origCwd ?? run.config.cwd);
+    if (extraDirs) run.config.extraDirs = extraDirs;
     if (patch.verify) {
       run.config.verify = patch.verify;
       if (patch.verify.enabled) run.stages.verify ??= { key: 'verify', status: 'pending', rounds: [], roundLimit: 999 };
     }
     if (patch.limits) run.config.limits = patch.limits;
-    this.log(
-      run,
-      restart
-        ? L('你調整了設定並立即重新派發，受影響的 agent 會用新設定重來', 'You changed the settings and re-dispatched now: affected agents start again with them')
-        : L('你調整了這段對話的設定（套用到接下來開始的 agent）', 'You changed this conversation\'s settings (applies to agents started from now on)'),
-    );
-    this.touch(run);
+    if (!restart) {
+      this.log(run, L('你調整了這段對話的設定（套用到接下來開始的 agent）', 'You changed this conversation\'s settings (applies to agents started from now on)'));
+      return run;
+    }
+    const old = Object.values(run.agents).filter((a) => this.outOfDate(run, a));
+    // (Pressed again while they are still ending: said once.)
+    const again = old.filter((a) => !this.redispatch.has(a.id));
+    for (const a of again) {
+      this.redispatch.add(a.id);
+      this.agentAborts.get(a.id)?.abort();
+    }
+    const [zh, en] = [again.map((a) => this.label(a)).join('、'), again.map((a) => this.label(a)).join(', ')];
+    if (again.length && run.status === 'paused') this.log(run, L(`你按了「立即重新派發」：${zh} 會用新設定重來，按「繼續」後開始`, `Re-dispatch now: ${en} will start again with the new settings once you press Continue`), 'info', true);
+    else if (again.length) this.log(run, L(`你按了「立即重新派發」：${zh} 停下，用新設定重來`, `Re-dispatch now: ${en} stopped, to start again with the new settings`), 'info', true);
+    else if (!old.length) this.log(run, L('你按了「立即重新派發」：沒有 agent 需要重來，之後開始的都用現在的設定', 'Re-dispatch now: no agent had to start again; those that start from now on use the settings as they are'), 'info', true);
     return run;
   }
 
@@ -3243,6 +3284,12 @@ export class Orchestrator {
     this.touch(run);
     const work = [...run.stages.implement.rounds].reverse().find((r) => r.submission)?.submission?.summary ?? '';
     const tried = new Set<string>();
+    // Another one checks instead: the verifier from now on, as for every other role (the planner stays the planner).
+    const handTo = (provider: string) => {
+      who = { provider };
+      stage.authorSessionId = undefined;
+      if (!byPlanner && run.config.verify) run.config.verify.verifier = who;
+    };
     let verification: Verification | undefined;
     for (;;) {
       const spec = this.d.registry.get(who.provider);
@@ -3274,12 +3321,16 @@ export class Orchestrator {
         if (basis) verification.fingerprint = basis;
         break;
       }
+      if (this.redispatch.delete(r.info.id)) {
+        stage.rounds.pop();
+        stage.authorSessionId = undefined;
+        return this.runVerify(run, run.config.verify ?? vcfg);
+      }
       tried.add(who.provider);
       const fallback = this.stoppedByUser.has(r.info.id) ? undefined : this.failoverTarget(run, 'review', new Set([...tried, run.config.implement.author.provider])) ?? this.failoverTarget(run, 'review', tried);
       if (fallback) {
         this.log(run, L(`自動換手：驗收者 ${this.providerName(who.provider)} 失敗，改由 ${this.providerName(fallback)} 驗收`, `Auto failover: verifier ${this.providerName(who.provider)} failed; ${this.providerName(fallback)} verifies instead`), 'warn', true);
-        who = { provider: fallback };
-        stage.authorSessionId = undefined;
+        handTo(fallback);
         continue;
       }
       // There is no "accept as met": an unverified goal is not a met goal.
@@ -3289,10 +3340,7 @@ export class Orchestrator {
         { id: 'incomplete', label: L('停止並標為未完成', 'Stop, mark incomplete') },
       ]);
       if (dec.optionId === 'incomplete') throw new Incomplete(L('目標驗收沒有完成', 'goal verification did not finish'));
-      if (dec.optionId.startsWith('switch:')) {
-        who = { provider: dec.optionId.slice(7) };
-        stage.authorSessionId = undefined;
-      }
+      if (dec.optionId.startsWith('switch:')) handTo(dec.optionId.slice(7));
     }
     round.verification = verification;
     if (run.plan?.goal) this.memoryCapture(run, fromVerification(run.id, run.plan.goal, verification, verification.evidence?.at ?? now(), n, run.projectMemory?.checkoutId));
@@ -3531,6 +3579,7 @@ export class Orchestrator {
           break;
         }
         if (this.redispatch.delete(a.info.id)) {
+          if (cfg.author.provider !== a.info.provider) stage.authorSessionId = undefined;
           this.log(run, L(`依新的設定重新派發${roleLabel(a.info.role)}（${this.providerName(cfg.author.provider)}）`, `Re-dispatching the ${roleLabel(a.info.role)} with the new settings (${this.providerName(cfg.author.provider)})`), 'info', true);
           continue;
         }
@@ -3595,6 +3644,11 @@ export class Orchestrator {
       let accepted = false;
       const reviewerTried = new Set<string>();
       for (;;) {
+        // (Taken away while it worked, and it did not finish: this round goes without a review.)
+        if (!cfg.reviewer) {
+          accepted = true;
+          break;
+        }
         const reviewerSpec = this.d.registry.get(cfg.reviewer.provider);
         const reviewerResume = !!(this.keepsSessions(run) && stage.reviewerSessionId && reviewerSpec?.run.resume && reviewerSpec.capabilities?.resume !== false);
         const changes = isPlan ? '' : await this.describeChanges(run);
@@ -3621,7 +3675,10 @@ export class Orchestrator {
           review.evidence = evidence;
           break;
         }
-        if (this.redispatch.delete(r.info.id)) continue;
+        if (this.redispatch.delete(r.info.id)) {
+          if (cfg.reviewer?.provider !== r.info.provider) stage.reviewerSessionId = undefined;
+          continue;
+        }
         reviewerTried.add(cfg.reviewer.provider);
         // Prefer a reviewer from another vendor than the author, if any is left.
         const fallback = this.stoppedByUser.has(r.info.id) ? undefined : (this.failoverTarget(run, 'review', new Set([...reviewerTried, cfg.author.provider])) ?? this.failoverTarget(run, 'review', reviewerTried));
@@ -3794,7 +3851,11 @@ export class Orchestrator {
         if (unchecked) review.workspaceUnchecked = unchecked;
         break;
       }
-      if (this.redispatch.delete(r.info.id)) continue;
+      if (this.redispatch.delete(r.info.id)) {
+        reviewer = cfg.reviewer ?? cfg.author;
+        if (reviewer.provider !== r.info.provider) stage.reviewerSessionId = undefined;
+        continue;
+      }
       tried.add(reviewer.provider);
       const fallback = this.stoppedByUser.has(r.info.id) ? undefined : this.failoverTarget(run, 'review', tried);
       if (fallback) {
@@ -3880,16 +3941,12 @@ export class Orchestrator {
     run: WorkflowRun,
     o: { role: AgentRole; roleCfg: RoleConfig; stage: PhaseKey; round: number; prompt: string; mode: 'write' | 'readonly'; resume?: string; expect: Expect; task: string },
   ): Promise<{ info: AgentRunInfo; res: RunAgentResult; sub?: Submission }> {
-    const def = this.d.registry.defaults(o.roleCfg.provider);
-    const info = this.newAgent(run, { role: o.role, provider: o.roleCfg.provider, model: o.roleCfg.model || def.model, modelDefault: !o.roleCfg.model || undefined, effort: o.roleCfg.effort || def.effort, stage: o.stage, round: o.round, depth: 0, task: o.task });
+    const info = this.newAgent(run, { role: o.role, ...this.startWith(o.roleCfg), stage: o.stage, round: o.round, depth: 0, task: o.task });
     this.adoptWaitedJobs(run, info);
     // Every turn of this role ends the same way: if it handed in nothing with a submit tool while a job whose result it
     // needs runs, it is waiting, not done (its reply text is not its result). Continue it when the job ends, before its
     // reply is read as a result: in the same conversation, or a new one given the task when it cannot be continued.
-    const handedIn = () => {
-      const s = this.submissions.get(info.id);
-      return !!s && [s.plan, s.review, s.work, s.verification, s.rulings].some((v) => v !== undefined);
-    };
+    const handedIn = () => this.handedIn(info.id);
     const turn = async (prompt: string, resume?: string, seq?: number) => {
       const r = await this.invokePausable(run, info, prompt, o.mode, resume, seq);
       return !handedIn() && !r.error ? this.continueTurn(run, info, o.mode, r, handedIn, o.prompt) : r;
@@ -4026,7 +4083,8 @@ export class Orchestrator {
     const wf = this.aborts.get(run.id);
     const onWfAbort = () => ac.abort();
     wf?.signal.addEventListener('abort', onWfAbort);
-    if (wf?.signal.aborted) ac.abort();
+    // (Also when its role's settings were changed, to apply now, while this turn was being prepared.)
+    if (wf?.signal.aborted || this.redispatch.has(info.id)) ac.abort();
     info.status = 'running';
     info.startedAt ??= now();
     info.readonly = mode === 'readonly';

@@ -2860,6 +2860,211 @@ test('安全檢查只在開始前設定：執行中的設定更新即使帶了 s
   }
 });
 
+/** Works until it is stopped; `turns` gets what each of its turns was started with. */
+const worksOn = (turns) => async (_o, _secret, a) => {
+  turns.push(a);
+  if (!a.signal.aborted) await new Promise((res) => a.signal.addEventListener('abort', res));
+  return { lastSeq: (a.seqStart ?? 0) + 1, exitCode: 1, resumed: false, finalText: '', error: '已停止', sessionId: `s${turns.length}` };
+};
+/** The settings window of a conversation at work: every change is sent at once, and the button sends the same again with `restart`. */
+const settingsWindow = (orch, id) => {
+  const send = (restart) => orch.updateConfig(id, JSON.parse(JSON.stringify(draft)), restart);
+  const { plan, implement, subagents, verify = { enabled: false, by: 'planner' }, permission, extraDirs = [] } = orch.runs.get(id).config;
+  const draft = structuredClone({ plan, implement, subagents, verify, permission, extraDirs });
+  return { change: (fn) => (fn(draft), send(false)), applyNow: () => send(true) };
+};
+/** What the conversation says about the button. */
+const redispatched = (run) => run.log.filter((l) => l.chat && /立即重新派發|Re-dispatch now/.test(l.text)).map((l) => l.text);
+/** Defaults of its own, so that a role without a model or an effort runs with the provider's. */
+const withDefaults = { registry: { defaults: (id) => ({ model: `${id}-std`, effort: 'high' }) } };
+
+test('「立即重新派發」：設定視窗的每個改動都先送出，按下按鈕時照樣只讓設定真的變了的角色停下、用新設定重來；沒變的照常做完；對話裡寫出是誰重來，或沒有人需要', async () => {
+  const { orch, cwd } = setup(withDefaults);
+  const turns = [];
+  const reviews = [];
+  fakeAgents(orch, {
+    executor: [
+      worksOn(turns),
+      worksOn(turns),
+      async (o, secret, a) => {
+        turns.push(a);
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+        // Its work is in and its turn is ending: nothing to start again.
+        w.change((d) => (d.implement.author.model = 'for the next round'));
+        w.applyNow();
+      },
+    ],
+    code_reviewer: [async (o, secret, a) => (reviews.push(a), void (await o.callTool(secret, 'submit_review', defaults.code_reviewer.args)))],
+  });
+  const id = orch.start(implOnly(cwd)).id;
+  const run = orch.runs.get(id);
+  await until(() => turns.length === 1);
+  const w = settingsWindow(orch, id);
+  // Nothing changed; then another role, with nobody working in it.
+  w.applyNow();
+  w.change((d) => (d.implement.reviewer.model = 'careful'));
+  w.applyNow();
+  // The same, named instead of left to the default.
+  w.change((d) => Object.assign(d.implement.author, { model: 'fake-std', effort: 'high' }));
+  w.applyNow();
+  await new Promise((res) => setTimeout(res, 300));
+  assert.deepEqual([turns.length, turns[0].signal.aborted], [1, false], 'the implementer goes on');
+  assert.equal(redispatched(run).length, 3);
+  for (const l of redispatched(run)) assert.match(l, /沒有 agent 需要重來|no agent had to start again/);
+  // Its own model: nothing happens to it until the button; pressed twice (two windows), it is stopped and said once.
+  w.change((d) => (d.implement.author.model = 'other'));
+  assert.equal(turns[0].signal.aborted, false);
+  w.applyNow();
+  w.applyNow();
+  await until(() => turns.length === 2);
+  assert.deepEqual([turns[0].signal.aborted, turns[0].model, turns[1].model, turns[1].effort], [true, 'fake-std', 'other', 'high']);
+  assert.equal(redispatched(run).length, 4);
+  assert.match(redispatched(run)[3], /實作 \(fake\)|Implementer \(fake\)/);
+  assert.equal(run.stages.implement.rounds.length, 1, 'the same round');
+  // The card of a turn says that a changed permission waits, and to press the button: so it applies too.
+  w.change((d) => (d.permission = 'edit'));
+  w.applyNow();
+  await until(() => turns.length === 3);
+  assert.deepEqual([turns[1].permission, turns[2].permission, turns[2].model], ['auto', 'edit', 'other']);
+  const r = await finished(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.match(redispatched(r).at(-1), /沒有 agent 需要重來|no agent had to start again/);
+  assert.deepEqual(reviews.map((a) => [a.model, a.spec.id]), [['careful', 'fake2']]);
+  assert.deepEqual(Object.values(r.agents).filter((a) => a.role === 'executor').map((a) => a.status), ['cancelled', 'cancelled', 'completed']);
+});
+
+test('暫停時按「立即重新派發」：按「繼續」後才用新設定重來，不接回原本供應商的對話，你那時寫的話也收得到；沒改到它的就從原本的對話接著做', async () => {
+  const { orch, cwd } = setup({ ...withDefaults, resumable: true });
+  const turns = [];
+  fakeAgents(orch, { executor: [worksOn(turns), worksOn(turns), async (o, secret, a) => (turns.push(a), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))], code_reviewer: [defaults.code_reviewer] });
+  const id = orch.start(implOnly(cwd, { implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id;
+  const run = orch.runs.get(id);
+  await until(() => turns.length === 1);
+  const w = settingsWindow(orch, id);
+  const paused = async () => {
+    orch.pause(id);
+    await until(() => Object.values(run.agents)[0].status === 'paused');
+  };
+  await paused();
+  w.applyNow();
+  orch.resume(id);
+  await until(() => turns.length === 2);
+  assert.deepEqual([turns[1].resumeSessionId, turns[1].model], ['s1', 'fake-std']);
+  await paused();
+  w.change((d) => (d.implement.author = { provider: 'fake2' }));
+  w.applyNow();
+  await new Promise((res) => setTimeout(res, 200));
+  assert.equal(turns.length, 2, 'still paused');
+  assert.match(redispatched(run).at(-1), /實作 \(fake\).*按「繼續」|Implementer \(fake\).*Continue/);
+  orch.resume(id, 'mind the old clients');
+  const r = await finished(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual([turns[2].spec.id, turns[2].model, turns[2].resumeSessionId], ['fake2', 'fake2-std', undefined]);
+  assert.match(turns[2].prompt, /make the tests pass[\s\S]*mind the old clients/);
+  assert.equal(r.config.implement.author.provider, 'fake2');
+});
+
+test('還沒真正開始的 agent 也照「立即重新派發」換設定：停在用量上限的問題時，回答之後就由新的那一家開始，不再問一次；還在整理共用上下文時，舊設定不會先跑一輪', async () => {
+  const { orch, cwd } = setup({ ...withDefaults, caps: { fake: { '300:': 50 } }, windows: (id) => (id === 'fake' ? [{ minutes: 300, usedPercent: 60, resetsAt: Date.now() + HOUR }] : []) });
+  const turns = [];
+  const works = async (o, secret, a) => {
+    turns.push([a.spec.id, a.model, a.signal.aborted]);
+    if (a.signal.aborted) return { lastSeq: 1, exitCode: null, resumed: false, finalText: '', error: '已停止' };
+    await o.callTool(secret, 'submit_work', { summary: 'done' });
+  };
+  fakeAgents(orch, { executor: [works] });
+  const alone = { implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } };
+  const id = orch.start(implOnly(cwd, alone)).id;
+  let r = await waitPending(orch, id);
+  let w = settingsWindow(orch, id);
+  w.change((d) => (d.implement.author = { provider: 'fake2' }));
+  w.applyNow();
+  orch.decide(id, r.pending.id, 'retry');
+  await new Promise((res) => setTimeout(res, 100));
+  r = await settle(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual([turns, r.log.filter((l) => /達到你設的上限|at the cap/.test(l.text)).length], [[['fake2', 'fake2-std', false]], 1]);
+
+  turns.length = 0;
+  let ready;
+  orch.maybeAutoCompact = () => new Promise((res) => (ready = res));
+  const next = orch.start(implOnly(cwd, { implement: { ...alone.implement, author: { provider: 'fake2' } } })).id;
+  await until(() => ready);
+  delete orch.maybeAutoCompact;
+  w = settingsWindow(orch, next);
+  w.change((d) => (d.implement.author.model = 'other'));
+  w.applyNow();
+  ready();
+  r = await finished(orch, next);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual(turns.at(-1), ['fake2', 'other', false]);
+  assert.ok(turns.slice(0, -1).every(([, , stopped]) => stopped), JSON.stringify(turns));
+});
+
+test('「立即重新派發」也算獨立審查的審查者與驗收者：用你剛選的設定重來，不是原本那一個；自動換手之後的驗收者就是設定裡的那一個', async () => {
+  const { orch, cwd } = setup(withDefaults);
+  const reviews = [];
+  fakeAgents(orch, { independent: [worksOn(reviews), async (o, secret, a) => (reviews.push(a), void (await o.callTool(secret, 'submit_review', { ...reviewReport, verdict: 'approve', issues: [] })))] });
+  const review = orch.start(implOnly(cwd, { review: { target: '' } })).id;
+  await until(() => reviews.length === 1);
+  let w = settingsWindow(orch, review);
+  w.change((d) => (d.implement.reviewer = { provider: 'fake', model: 'other' }));
+  w.applyNow();
+  let r = await finished(orch, review);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual(reviews.map((a) => [a.spec.id, a.model]), [['fake2', 'fake2-std'], ['fake', 'other']]);
+
+  const checks = [];
+  fakeAgents(orch, {
+    verifier: [
+      async (_o, _secret, a) => (checks.push(a), { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: 'crashed' }),
+      worksOn(checks),
+      async (o, secret, a) => (checks.push(a), void (await o.callTool(secret, 'submit_verification', verdict('met', true)))),
+    ],
+  });
+  const id = orch.start(config(cwd, { verify: { enabled: true, by: 'independent', verifier: { provider: 'fake2', model: 'v1' } } })).id;
+  r = await settle(orch, id);
+  // It failed, and you hand the check to another one: that is the verifier now, also for the button.
+  orch.decide(id, r.pending.id, 'switch:fake');
+  await until(() => checks.length === 2);
+  w = settingsWindow(orch, id);
+  w.applyNow();
+  assert.match(redispatched(r)[0], /沒有 agent 需要重來|no agent had to start again/);
+  w.change((d) => (d.verify.verifier = { provider: 'fake', model: 'v2' }));
+  w.applyNow();
+  r = await finished(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual(checks.map((a) => [a.spec.id, a.model]), [['fake2', 'v1'], ['fake', 'fake-std'], ['fake', 'v2']]);
+  assert.deepEqual([r.stages.verify.rounds.length, routes(r)], [1, ['done']]);
+});
+
+test('執行中改設定：有一個額外資料夾不能用就整次都不改，說出是哪一個，也不會先停下 agent；之前加的資料夾後來不在了，不擋其他改動', async () => {
+  const { orch, cwd, dir } = setup(withDefaults);
+  const turns = [];
+  fakeAgents(orch, { executor: [worksOn(turns)] });
+  const lib = path.join(dir, 'lib');
+  fs.mkdirSync(lib);
+  const id = orch.start(implOnly(cwd, { extraDirs: [lib] })).id;
+  const run = orch.runs.get(id);
+  await until(() => turns.length === 1);
+  const w = settingsWindow(orch, id);
+  const before = structuredClone(run.config);
+  const missing = path.join(dir, 'not-there');
+  const all = (d) => {
+    d.implement.author.model = 'other';
+    d.permission = 'edit';
+    d.extraDirs = [lib, missing];
+  };
+  assert.throws(() => w.change(all), (e) => e.message.includes(missing));
+  assert.throws(() => w.applyNow(), (e) => e.message.includes(missing));
+  assert.deepEqual([run.config, turns[0].signal.aborted], [before, false]);
+  fs.rmSync(lib, { recursive: true });
+  w.change((d) => (d.extraDirs = [lib]));
+  assert.deepEqual([run.config.implement.author.model, run.config.permission, run.config.extraDirs], ['other', 'edit', [lib]]);
+  orch.cancel(id);
+  await finished(orch, id);
+});
+
 // ---------- 審查的「待驗證」不觸發返工、不清除已確認問題 ----------
 
 const NV = [{ id: 'V1', title: 'admin header may be client-controlled', location: 'src/server.js:22', missing: 'the code trusts the header; whether a client can set it depends on the proxy', how: 'check the deployment config' }];
