@@ -24,9 +24,12 @@ function socketUrl(): string {
   return `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?token=${token ?? ''}`;
 }
 
-/** How long a call waits for the hub (across reconnects) before it fails; not those that wait for the user, in the system's file window. */
+/**
+ * How long a call waits for the hub (across reconnects) before it fails; not those that wait for the user, in the
+ * system's file window, nor those that go through every file of a project (minutes in a big one).
+ */
 const CALL_TIMEOUT_MS = 120_000;
-const WAITS_FOR_USER = new Set(['host.pickFolder', 'attachments.pick', 'skills.import', 'providers.setProgram']);
+const NO_LIMIT = new Set(['host.pickFolder', 'attachments.pick', 'skills.import', 'providers.setProgram', 'workflows.worktree', 'workflows.delete', 'workflows.restore', 'workflows.undoRestore', 'changes.copy', 'changes.plan']);
 
 class HubClient {
   private ws?: WebSocket;
@@ -131,7 +134,7 @@ class HubClient {
         this.pending.delete(id);
         reject(new Error('與 Aivenue 的連線中斷，這個操作沒有得到回應'));
       };
-      const timer = WAITS_FOR_USER.has(method) ? undefined : setTimeout(giveUp, CALL_TIMEOUT_MS);
+      const timer = NO_LIMIT.has(method) ? undefined : setTimeout(giveUp, CALL_TIMEOUT_MS);
       const entry = { resolve, reject, msg, method, sent: false, timer };
       this.pending.set(id, entry);
       // Not connected now: sent when the connection opens.
