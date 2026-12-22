@@ -455,6 +455,7 @@ const asked = (method, what) => `JSON.stringify(window.calls.filter((c) => c.met
 const BOX = "document.querySelector('.composer textarea')";
 const SEND = "document.querySelector('.composer .send').getAttribute('aria-label')";
 const NOTE = "document.querySelector('.dock .note.err')?.textContent";
+const NOTE_HOME = "document.querySelector('.home .note.err')?.textContent";
 
 test('連按兩次 Enter，執行中的工作流只收到一次：還在送的時候輸入框照常能用，改寫過的和後來附的檔案照樣送得出去，離開再回來也不會重送；沒送成時文字留著，可以再送', onPage, async () => {
   const p = await open({ runs: [chat('a', 'a', { run: LIVE }), chat('b', 'b')] }, { hash: '#/run/a' });
@@ -1112,6 +1113,104 @@ test('送出前的預檢有錯誤時，「先不送，我去處理」開啟工�
   await found([error('path', '工作資料夾不存在：/work/app')], '先不送，我去處理');
   assert.deepEqual(await p.until(at), ['工作資料夾', true, '工作資料夾不存在：/work/app']);
   await close();
+});
+
+test('送出前的提醒還開著時改了文字、檔案或設定，就當作「先不送」：可以再送一次，送出的是畫面上的樣子；沒有改就「仍然送出」；檢查途中改過設定也不會照舊的開始，並說明沒有送出', onPage, async () => {
+  const draft = { cwd: '/work/app', plan: { ...stage, enabled: false }, implement: stage, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' } };
+  const checks = [{ level: 'warn', area: 'path', ask: true, message: '另一段對話也在這個資料夾' }];
+  const SENT = "(({ params: { config: c } }) => [c.userText, c.permission ?? 'auto', c.isolation ?? 'none', c.attachments.map((a) => a.name).join()])(window.calls.filter((c) => c.method === 'workflows.start').at(-1))";
+  const manual = async (p) => {
+    await p.click('.perm-btn');
+    await p.until("!!document.querySelector('.perm-menu')");
+    await p.at("[...document.querySelectorAll('.perm-menu .perm-item')].find((b) => b.textContent.startsWith('手動核准')).click()");
+  };
+  const isolated = async (p) => {
+    await p.click('.perm-btn');
+    await p.click('.perm-iso');
+    await p.press('Escape');
+  };
+  const words = async (p) => {
+    await p.at(`${BOX}.focus(); ${BOX}.setSelectionRange(99, 99)`);
+    await p.type('，不要動 README');
+  };
+  const file = (p) => p.at(`(() => { const d = new DataTransfer(); d.items.add(new File(['x'], 'a.txt')); ${BOX}.dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })); })()`);
+  const folder = (p) => p.click('.home-recent-btn');
+  const asks = "!!document.querySelector('.note.warn .btn.danger')";
+  for (const [hash, change, sent] of [
+    ['#/new', undefined, ['改成表格', 'auto', 'none', '']],
+    ['#/new', words, ['改成表格，不要動 README', 'auto', 'none', '']],
+    ['#/new', file, ['改成表格', 'auto', 'none', 'a.txt']],
+    ['#/new', manual, ['改成表格', 'ask', 'none', '']],
+    ['#/new', folder, ['改成表格', 'auto', 'none', '']],
+    ['#/run/a', isolated, ['改成表格', 'auto', 'worktree', '']],
+  ]) {
+    const p = await open({ runs: [chat('a', 'a'), chat('b', 'b', { cwd: '/work/other' })], providers: PROVIDERS, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', draft }, checks, next: chat('n', 'n') }, { hash });
+    await p.until(`!!${BOX}`);
+    await p.at(`${BOX}.focus()`);
+    await p.type('改成表格');
+    await p.press('Enter');
+    await p.until(asks);
+    if (change) {
+      await change(p);
+      await p.until(`!(${asks}) && !document.querySelector('.composer .send').disabled`);
+      assert.equal(await p.at("window.calls.some((c) => c.method === 'workflows.start')"), false);
+      await p.at(`${BOX}.focus()`);
+      await p.press('Enter');
+      await p.until(asks);
+    }
+    await p.click('.note.warn .btn.danger');
+    await p.until("location.hash === '#/run/n'");
+    assert.deepEqual(await p.at(SENT), sent);
+    if (change === folder) assert.equal(await p.at("window.calls.find((c) => c.method === 'workflows.start').params.config.cwd"), '/work/other');
+  }
+  // Changed while it is still being checked: nothing starts with what was set before, whether there is something to ask or not.
+  for (const found of [checks, []]) {
+    const p = await open({ runs: [], providers: PROVIDERS, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', draft }, checks: found, next: chat('n', 'n') });
+    await p.until(`!!${BOX}`);
+    await p.at(`window.hold = ['workflows.preflight']; ${BOX}.focus()`);
+    await p.type('改成表格');
+    await p.press('Enter');
+    await manual(p);
+    await p.at('window.hold = []; window.go()');
+    assert.match(await p.until(NOTE_HOME), /^這則訊息還沒有送出：預檢完成前，內容或設定改過了/);
+    assert.equal(await p.at(`window.calls.some((c) => c.method === 'workflows.start') + ${BOX}.value`), 'false改成表格');
+    await p.at(`${BOX}.focus()`);
+    await p.press('Enter');
+    if (found.length) await p.click('.note.warn .btn.danger');
+    await p.until("location.hash === '#/run/n'");
+    assert.deepEqual(await p.at(SENT), ['改成表格', 'ask', 'none', '']);
+  }
+});
+
+test('送出後在預檢途中離開，預檢發現問題就不送：回來時寫明沒有送出和發現了什麼，文字還在；再送一次或關掉就消失', onPage, async () => {
+  const checks = [{ level: 'warn', area: 'path', ask: true, message: '另一段對話也在這個資料夾' }];
+  const p = await open({ runs: [chat('a', 'a'), chat('b', 'b')], providers: PROVIDERS, checks, next: chat('n', 'n') }, { hash: '#/run/a' });
+  const go = async (id) => {
+    await p.at(`location.hash = '#/run/${id}'`);
+    await p.until(`document.querySelector('.title-text')?.textContent === '${id}'`);
+  };
+  await p.at(`window.hold = ['workflows.preflight']; ${BOX}.focus()`);
+  await p.type('接著做');
+  await p.press('Enter');
+  await p.until("window.calls.some((c) => c.method === 'workflows.preflight')");
+  await go('b');
+  await p.at('window.hold = []; window.go()');
+  await go('a');
+  assert.match(await p.until(NOTE), /^這則訊息還沒有送出：預檢發現以下問題，而你離開了這個頁面。.*另一段對話也在這個資料夾/);
+  assert.equal(await p.at(`window.calls.some((c) => c.method === 'workflows.start') + ${BOX}.value`), 'false接著做');
+  await go('b');
+  assert.equal(await p.at(`!!${NOTE}`), false, 'another conversation');
+  await go('a');
+  await p.at(`${BOX}.focus()`);
+  await p.press('Enter');
+  await p.until("!!document.querySelector('.note.warn .btn.danger')");
+  assert.equal(await p.at(`!!${NOTE}`), false, 'sent again: the question itself');
+  // Left with the question open: the same; and it can be closed.
+  await go('b');
+  await go('a');
+  await p.until(NOTE);
+  await p.click('.dock .note.err .icon-btn');
+  await p.until(`!${NOTE}`);
 });
 
 test('角色用的帳號已經移除時，工作流設定照實寫出來，不會顯示成清單的第一家；改選第一家也選得了', onPage, async () => {

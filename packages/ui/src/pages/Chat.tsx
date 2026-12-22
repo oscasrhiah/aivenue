@@ -1262,6 +1262,7 @@ export function Chat({ id }: { id?: string }) {
   // whether the workflow is there: until an existing conversation is loaded it is not the new-chat page.
   const draftKey = id ? threadKey || id : NEW_CHAT;
   const sending = useUnsent(draftKey, (u) => !!u.sending);
+  const held = useUnsent(draftKey, (u) => u.held);
   const [lightbox, setLightbox] = useState<string>();
   const [agentMap, setAgentMap] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
@@ -1379,7 +1380,7 @@ export function Chat({ id }: { id?: string }) {
     setError(undefined);
     setDraft(d);
     if (own) ownNew.current = forNewConversations(setupOf(own));
-    keepUnsent(NEW_CHAT, () => ({ settings: onceOnly(d) }));
+    keepUnsent(NEW_CHAT, () => ({ settings: onceOnly(d), picked: d }));
     // What is for one conversation only (whole-computer access, the security check, an independent review) is not kept
     // for new ones.
     saveSettings({ draft: forNewConversations(d, settings.draft ?? ownNew.current), ...(own ? { flowBefore: ownNew.current } : {}) }).catch((e) => setError((e as Error).message));
@@ -1413,7 +1414,7 @@ export function Chat({ id }: { id?: string }) {
     const later = forNextMessage(d, run.config, active);
     // (Whole-computer access for the next message shows here only: it is not kept.)
     setNext(!active && d.permission === 'full' ? { ...later, permission: 'full' } : later);
-    keepUnsent(draftKey, () => ({ settings: later, ...(own ? { own: setupOf(own) } : {}) }));
+    keepUnsent(draftKey, () => ({ settings: later, picked: d, ...(own ? { own: setupOf(own) } : {}) }));
     const patch = active ? runChange(shown, d, run.config) : {};
     if (!Object.keys(patch).length) return;
     const change = { settings: Object.fromEntries(Object.keys(patch).map((k) => [k, d[k as keyof RoleDraft]])) };
@@ -1451,9 +1452,11 @@ export function Chat({ id }: { id?: string }) {
       .catch((e) => setError((e as Error).message));
   };
   // Found before sending, an error or a warning to ask about (another chat's workflow in the same folder): the user
-  // decides to send anyway or not yet. Leaving the page with the question open is "not yet".
+  // decides to send anyway or not yet. Leaving the page with the question open is "not yet"; so is changing the text, a
+  // file or a setting: "send anyway" would send what was checked, not what the page shows.
   const [pre, setPre] = useState<{ items: PreflightItem[]; decide: (go: boolean) => void }>();
-  useEffect(() => () => pre?.decide(false), [pre]);
+  const asked = useUnsent(draftKey, (u) => (pre ? u : undefined));
+  useEffect(() => () => pre?.decide(false), [pre, asked]);
   const here = useRef(true);
   useEffect(() => {
     here.current = true;
@@ -1522,15 +1525,20 @@ export function Chat({ id }: { id?: string }) {
       }, 50);
       return false;
     }
-    keepUnsent(draftKey, () => ({ sending: true }));
+    keepUnsent(draftKey, () => ({ sending: true, held: undefined }));
+    const was = unsentOf(draftKey);
+    // Not sent, and the user did not say so: what was written is kept, with the reason beside it.
+    const hold = (why: 'left' | 'changed', found: PreflightItem[]) => (keepUnsent(draftKey, () => ({ held: { why, found } })), false);
     try {
       const checks = await hub.call<PreflightItem[]>('workflows.preflight', { config }).catch(() => [] as PreflightItem[]);
-      if (checks.some((c) => c.level === 'error' || c.ask)) {
-        // The page was left while it was checked: nobody to ask, so it is not sent (what was written is kept).
-        if (!here.current) return false;
-        const go = await new Promise<boolean>((resolve) => setPre({ items: checks, decide: resolve }));
+      const found = checks.filter((c) => c.level === 'error' || c.ask);
+      // (With nothing to ask, what was written on meanwhile is the next message; the settings are this one's.)
+      if (found.length ? unsentOf(draftKey) !== was : unsentOf(draftKey).picked !== was.picked) return hold('changed', found);
+      if (found.length) {
+        // The page was left while it was checked: nobody to ask.
+        const go = here.current && (await new Promise<boolean>((resolve) => setPre({ items: checks, decide: resolve })));
         setPre(undefined);
-        if (!go) return false;
+        if (!go) return here.current ? false : hold('left', found);
       }
       const newId = await hub.call<string>('workflows.start', { config });
       keepUnsent(draftKey, () => ({ settings: undefined }));
@@ -1633,6 +1641,14 @@ export function Chat({ id }: { id?: string }) {
       )}
       {/* (While the settings window is open it stands there, not behind it.) */}
       {error && !rolesOpen && <ErrorNote onClose={() => setError(undefined)}>{error}</ErrorNote>}
+      {held && (
+        <ErrorNote onClose={() => keepUnsent(draftKey, () => ({ held: undefined }))}>
+          {held.why === 'left'
+            ? t('這則訊息還沒有送出：預檢發現以下問題，而你離開了這個頁面。', 'This message was not sent: the check found the problems below, and you had left this page.')
+            : t('這則訊息還沒有送出：預檢完成前，內容或設定改過了。要送出現在的內容，請再送一次。', 'This message was not sent: its text or settings changed before the check ended. Send it again to send it as it is now.')}
+          <PreflightList items={held.found} />
+        </ErrorNote>
+      )}
       {pre && (
         <div className={cx('note', pre.items.some((c) => c.level === 'error') ? 'err' : 'warn')} role="alert">
           <div>{t('送出前的預檢發現問題：', 'The check before sending found problems:')}</div>
