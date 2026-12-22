@@ -51,6 +51,11 @@ export class SettingsStore {
     return this.file.get();
   }
 
+  /** When the other hub changed them since the last call: what they were then. */
+  follow(): AppSettings | undefined {
+    return this.file.news();
+  }
+
   set(patch: Partial<AppSettings>): AppSettings {
     if (patch.locale && !['zh-TW', 'en'].includes(patch.locale)) throw new Error('unsupported locale');
     if (patch.theme && !['system', 'light', 'dark'].includes(patch.theme)) throw new Error('unsupported theme');

@@ -540,6 +540,43 @@ test('App 與 VS Code 同時開著：在 App 改的能力，幾秒內出現在 V
   }
 });
 
+test('App 與 VS Code 同時開著：在一邊改的外觀、語言和常駐 CLI 的閒置時間，幾秒內也在另一邊生效，不用重新啟動；自己改的只通知一次', async () => {
+  const dir = tmp('follow-settings');
+  const { hub, ep } = await sharedHub(dir);
+  const app = await startHub({ uiDir, bridgePath: 'x', dataDir: dir, hooks: { host: 'desktop' } });
+  // What each hub does besides telling its page.
+  const did = { vscode: [], app: [] };
+  for (const [name, { orchestrator: o }] of [['vscode', hub], ['app', app]]) {
+    const idle = o.setCliIdleMinutes.bind(o);
+    o.setCliIdleMinutes = (m) => (did[name].push(`idle ${m}`), idle(m));
+    o.d.registry.checkAll = async () => void did[name].push('check');
+  }
+  try {
+    const a = await windowOf(ep, 'win-a', path.join(dir, 'projA'));
+    const va = new View(ep, a.id);
+    const vapp = new View({ port: app.port, token: app.token }, 'app');
+    assert.equal((await va.call('settings.get')).theme, 'system');
+    await vapp.call('settings.set', { patch: { theme: 'dark', accent: '#123456' } });
+    await until(() => va.last('settings')?.theme === 'dark', "VS Code's page to take the app's theme", 8000);
+    assert.equal(va.last('settings').accent, '#123456');
+    assert.deepEqual(did, { vscode: [], app: [] }, 'nothing else goes by a color');
+    // The other way round: how long kept CLIs stay, and the language (the providers' texts come from the hub).
+    await va.call('settings.set', { patch: { cliIdleMinutes: 30, locale: 'en' } });
+    await until(() => vapp.last('settings')?.locale === 'en', "the app's page to take the language", 8000);
+    assert.equal(vapp.last('settings').cliIdleMinutes, 30);
+    assert.deepEqual(did, { vscode: ['idle 30', 'check'], app: ['idle 30', 'check'] });
+    // One's own change is told once, not again as the other's.
+    va.pushes.length = 0;
+    await va.call('settings.set', { patch: { locale: 'zh-TW' } });
+    await sleep(3500);
+    assert.equal(va.pushes.filter((p) => p.topic === 'settings').length, 1);
+    assert.deepEqual(did, { vscode: ['idle 30', 'check', 'check'], app: ['idle 30', 'check', 'check'] });
+  } finally {
+    await app.close();
+    await hub.close();
+  }
+});
+
 test('hub 關閉時，還沒存的用量一起寫進去（平常每秒存一次，VS Code 的背景服務關閉後立刻結束）', async () => {
   const dir = tmp('usage-close');
   const { hub, ep } = await sharedHub(dir);

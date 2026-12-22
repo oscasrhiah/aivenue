@@ -237,9 +237,20 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
   // Workflows an update or a restart cut off go on by themselves (Settings → General can turn it off).
   if (settings.get().autoResume !== false) setTimeout(() => orchestrator.autoResume(), 3000);
   void registry.checkAll();
+  /** The settings changed, on this side or the other: the page, and what else goes by them. */
+  const settingsChanged = (before: AppSettings) => {
+    const v = settings.get();
+    setLocale(v.locale);
+    if (v.cliIdleMinutes !== before.cliIdleMinutes) orchestrator.setCliIdleMinutes(v.cliIdleMinutes ?? 5);
+    push({ topic: 'settings', data: v });
+    if (v.locale !== before.locale) void registry.checkAll();
+    return v;
+  };
   // The app and VS Code run side by side on these files: what the other one changed shows here within seconds.
   const followTimer = setInterval(() => {
     try {
+      const was = settings.follow();
+      if (was) settingsChanged(was);
       if (registry.follow()) push({ topic: 'providers', data: registry.list() });
       if (capabilities.follow()) {
         extensions.follow();
@@ -284,12 +295,9 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     },
     'settings.get': () => settings.get(),
     'settings.set': (p: { patch: Partial<AppSettings> }) => {
-      const v = settings.set(p.patch);
-      setLocale(v.locale);
-      if (p.patch.cliIdleMinutes !== undefined) orchestrator.setCliIdleMinutes(v.cliIdleMinutes ?? 5);
-      push({ topic: 'settings', data: v });
-      if (p.patch.locale) void registry.checkAll();
-      return v;
+      const was = settings.get();
+      settings.set(p.patch);
+      return settingsChanged(was);
     },
     'usage.get': (p?: { refresh?: boolean; last?: boolean }) => usage.summary(registry.specs(), { refresh: p?.refresh, last: p?.last }),
     // Antigravity's quota needs a Google sign-in of its own (the CLI's stays in the OS keyring).
