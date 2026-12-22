@@ -1441,7 +1441,7 @@ export function Chat({ id }: { id?: string }) {
   );
   // What a workflow keeps as it started: while it is at work the controls show its own. What was chosen here instead waits
   // for the next message (`shown` has it, so nothing of it is lost), and is said.
-  const own: Started | undefined = run ? { cwd: origCwd ?? run.config.cwd, isolation: run.config.isolation, securityReview: run.config.securityReview } : undefined;
+  const own: (Started & Pick<WorkflowConfig, 'review'>) | undefined = run ? { cwd: origCwd ?? run.config.cwd, isolation: run.config.isolation, securityReview: run.config.securityReview, review: run.config.review } : undefined;
   const started = active ? own : undefined;
   const apart = shown?.isolation === 'worktree';
   const waits =
@@ -1449,6 +1449,7 @@ export function Chat({ id }: { id?: string }) {
       ? [
           apart !== (own.isolation === 'worktree') && (apart ? t('改用隔離模式', 'isolation on') : t('不用隔離模式', 'isolation off')),
           shown.cwd !== own.cwd && t(`工作資料夾改成 ${folderName(shown.cwd)}`, `working folder ${folderName(shown.cwd)}`),
+          !shown.review !== !own.review && (shown.review ? t('改成獨立審查', 'review only') : t('不再是獨立審查', 'no longer a review only')),
           !shown.securityReview !== !own.securityReview && (shown.securityReview ? t('開啟安全檢查', 'security check on') : t('關閉安全檢查', 'security check off')),
         ]
           .filter(Boolean)

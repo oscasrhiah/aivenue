@@ -408,9 +408,9 @@ export function WorktreeCard({ run }: { run: WorkflowRun }) {
   if (!wt) return null;
   const finished = run.status !== 'running' && run.status !== 'waiting_human';
   if (wt.state !== 'active') {
-    // (Applied, and every file taken back with 還原 since: until that is undone, nothing of it is in the project.)
+    // (Applied, and every file of the list taken back with 還原 since, until that is undone. Files outside the working folder stay.)
     const back = wt.state === 'applied' && !!run.outputs?.length && run.outputs.every((o) => o.restore === 'done');
-    return <div className="note"><Ico i={GitBranch} /> {back ? t('已套用，之後全部還原了', 'Applied, then everything was restored') : wt.note}</div>;
+    return <div className="note"><Ico i={GitBranch} /> {back ? t('已套用，之後清單裡的檔案都還原了', 'Applied, then every file in the list was restored') : wt.note}</div>;
   }
   if (!finished) return null;
   const act = async (action: 'apply' | 'keep' | 'discard') => {

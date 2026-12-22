@@ -2756,6 +2756,10 @@ test('為下一則訊息改的設定和文字一起留著：離開再回來時�
   // Chosen while it was over; then its next message was started in another window, with other roles, and is running now:
   // it is shown as it runs, and the roles chosen here are not pushed into it by the next small change.
   const before = { ...heavyDraft(), permission: 'auto' };
+  // The mode of the project memory goes to a running workflow at once: what it has then is what the page shows.
+  const off = { ...config, memory: { mode: 'off' } };
+  assert.equal(back({ ...config, memory: { mode: 'full' } }, true, off).memory.mode, 'off');
+  assert.equal(back({ ...config, memory: { mode: 'full' } }, false, off).memory.mode, 'full');
   const kept = W.forNextMessage(W.applyStandard(before), before, false);
   const elsewhere = { ...heavyDraft(), title: 't', goal: 'g', permission: 'ask' };
   assert.deepEqual(W.withKept(elsewhere, kept, true).plan, heavyDraft().plan);

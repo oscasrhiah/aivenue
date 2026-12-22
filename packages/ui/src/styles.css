@@ -3315,6 +3315,8 @@ textarea.code {
 }
 
 .note {
+  /* (It may name a folder: longer than a narrow column.) */
+  overflow-wrap: anywhere;
   font-size: var(--fs-13);
   padding: var(--sp-2) var(--sp-3);
   border-radius: var(--r-md);
@@ -6573,7 +6575,7 @@ label > input[type="radio"] {
 /* The question before sending, and the note of a message held back: many of them scroll, so that the buttons and the
    message box stay in view. */
 .note[role='alert'] .preflight {
-  max-height: 25vh;
+  max-height: clamp(2lh, 100vh - 385px, 25vh);
   overflow-y: auto;
 }
 .pf-item {

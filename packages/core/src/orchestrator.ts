@@ -1412,6 +1412,7 @@ export class Orchestrator {
   async setMemoryMode(id: string, mode: MemoryMode) {
     const run = this.runs.get(id);
     if (!run) throw new Error('workflow not found');
+    const now = () => void (run.config.memory = { ...run.config.memory, mode });
     const mem = (run.projectMemory ??= { mode: 'full', picks: [], given: {}, injectedTokens: 0, queued: 0 });
     const was = mem.mode;
     if (mode === 'full' && was !== 'full') {
@@ -1420,6 +1421,7 @@ export class Orchestrator {
       const store = await this.memoryOpen(run, 'full');
       if (store && !mem.picks.length && was === 'off') mem.picks = pickMemories(store.list(), run.config.goal);
       mem.mode = 'full';
+      now();
       this.log(run, L('記憶模式改為「完整」：之後的對話會帶入記憶，並寫入新的候選', 'Memory mode set to full: later conversations get the memory and new candidates are written'), 'info', true);
       this.touch(run);
       return mem;
@@ -1429,6 +1431,7 @@ export class Orchestrator {
       if (store && !mem.picks.length) mem.picks = pickMemories(store.list(), run.config.goal);
     }
     mem.mode = mode;
+    now();
     if (was === 'full' && mode !== 'full' && mem.projectId) {
       await (this.memChains.get(run.id) ?? Promise.resolve());
       const dropped = await this.memStore(mem.projectId).dropQueued(run.id);
@@ -4036,7 +4039,10 @@ export class Orchestrator {
     let after: ((rows: OutputFile[]) => Promise<void>) | undefined;
     // (Not kept: it is applied all the same, only without 還原.)
     const before = async () => void (after = files && (await aroundApply(dir, cwd, [...new Set(files)].map((p) => p.slice(below.length))).catch(() => undefined)));
-    return applyWorktree(wt, async (note) => {
+    return applyWorktree(wt, async (note, kept) => {
+      // (There stands the user's own file, which the agents did not change.)
+      const own = new Set(kept);
+      run.outputs = run.outputs?.filter((o) => !own.has(below + o.path.replace(/\\/g, '/')));
       for (const o of run.outputs ?? []) delete o.restore;
       // (Until the files are kept as they are now, there is nothing 還原 could go by.)
       if (after) run.changes = { why: L('套用時沒有留下可以還原的內容', 'Nothing that could be brought back was kept when it was applied') };

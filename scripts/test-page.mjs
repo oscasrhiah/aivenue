@@ -1244,6 +1244,26 @@ test('同一個資料夾有好幾段對話在工作時，290 px 的矮側欄裡�
   }
 });
 
+test('又窄又矮的側欄裡，停下的對話有一則還沒送出的訊息：寫出原因的說明自己捲動，送出按鈕還在視窗裡，中文和英文都一樣', onPage, async () => {
+  const checks = [1, 2].map((n) => ({ level: 'warn', area: 'path', ask: true, workflowId: 'a', message: `Another chat, "turn the list of providers into a table ${n}", is working in this folder too: both may change the same file` }));
+  const stopped = Object.assign(working(), { status: 'cancelled', endedAt: NOW, stages: { plan: { status: 'approved', rounds: [] }, implement: { status: 'cancelled', rounds: [] } } });
+  for (const locale of ['zh-TW', 'en']) {
+    const p = await open({ vscode: true, runs: [structuredClone(stopped)], providers: PROVIDERS, checks, settings: { locale, theme: 'light', accent: '#3156c6' } }, { width: 290, hash: '#/run/a' });
+    await p.width(290, 420);
+    await p.until(`!!${BOX}`);
+    await p.at(`${BOX}.focus()`);
+    await p.type('go on');
+    await p.press('Enter');
+    await p.until("document.querySelectorAll('.note .pf-item').length === 2");
+    await p.at("location.hash = '#/settings/general'");
+    await p.until("!document.querySelector('.composer')");
+    await p.at("location.hash = '#/run/a'");
+    await p.until("document.querySelectorAll('.note.closable .pf-item').length === 2");
+    const [bottom, high] = await p.at("[document.querySelector('.composer .send').getBoundingClientRect().bottom, innerHeight]");
+    assert.ok(bottom <= high, `${locale}: ${bottom} of ${high}`);
+  }
+});
+
 const file = (path, status, o) => ({ path, abs: `/work/app/${path}`, status, size: 9, mtime: 5, restore: 'can', ...o });
 /** The files a message changed go back to how they were before it (or, with `restore` 'can', to how it left them). */
 const goBack = (p, restore, files) => p.at(`(() => { const r = window.hub.runs[0]; window.hub.files = ${JSON.stringify(files)}; window.show(r.id, { outputs: r.outputs.map((o) => ({ ...o, restore: '${restore}' })), changes: { undo: r.outputs.length } }); })()`);
@@ -1268,6 +1288,15 @@ test('檔案還原後，開著的視窗的「內容」、展開的「預覽」�
   assert.notEqual(await p.at(picture), shown, 'the picture is loaded anew');
   await press('notes.txt', '預覽');
   await p.until(`${previews} === 'as before'`);
+  await goBack(p, 'can', agent);
+  await p.until(`${previews} === '' && ${picture} === ${JSON.stringify(shown)}`);
+
+  // A file that is gone has no content to show, only its changes; none of the program's own words for it.
+  await goBack(p, 'done', before);
+  await press('new.txt', '看差異');
+  await p.until("!!document.querySelector('.dialog .diff-note')");
+  assert.deepEqual(await p.at("[document.querySelectorAll('.dialog [role=radio]').length, document.querySelectorAll('.dialog .out-preview').length, /not an output|讀取中/.test(document.querySelector('.dialog').textContent)]"), [0, 0, false]);
+  await p.press('Escape');
   await goBack(p, 'can', agent);
   await p.until(`${previews} === '' && ${picture} === ${JSON.stringify(shown)}`);
 
@@ -1307,10 +1336,11 @@ test('290 px 的側欄裡，檔案清單和檔案視窗的標題都寫出整個�
   assert.deepEqual(await p.at("(() => { const h = document.querySelector('.dialog-title'); const box = h.getBoundingClientRect(); const text = document.createRange(); text.selectNodeContents(h); return [h.textContent, [...text.getClientRects()].every((r) => r.right <= box.right + 0.5 && r.bottom <= box.bottom + 0.5), box.right <= document.querySelector('.dialog-head .icon-btn').getBoundingClientRect().left]; })()"), [name, true, true]);
 });
 
-test('290 px 的側欄裡，對話紀錄的一行有很長、沒有空格的名稱（另一段對話的標題、路徑），對話也不會左右捲動', onPage, async () => {
+test('290 px 的側欄裡，對話紀錄的一行、隔離副本處理後的說明有很長、沒有空格的名稱（另一段對話的標題、路徑），對話也不會左右捲動', onPage, async () => {
   const log = ['info', 'warn', 'error'].map((level) => ({ ts: NOW, level, chat: true, text: `Preflight: the workflow of another chat, "packages_core_src_orchestrator_ts_resumeInterrupted_fails", is running in this folder` }));
-  const p = await open({ vscode: true, runs: [chat('a', 'a', { run: { log } })] }, { width: 290, hash: '#/run/a' });
-  await p.until("document.querySelectorAll('.divider.event').length === 3");
+  const worktree = { state: 'kept', origCwd: '/work/app', cwd: '/c', path: '/c', branch: 'aivenue/a', baseCommit: 'x', repo: '/work/app', note: '這些放在 C:\\Users\\someone\\.aivenue\\runs\\20261223064512-0a1b2c\\left-in-copy\\20261223064512-0a1b2c，刪除這段對話時一起刪除' };
+  const p = await open({ vscode: true, runs: [chat('a', 'a', { run: { log, worktree } })] }, { width: 290, hash: '#/run/a' });
+  await p.until("document.querySelectorAll('.divider.event').length === 3 && [...document.querySelectorAll('.chat .note')].some((e) => /left-in-copy/.test(e.textContent))");
   assert.deepEqual(await p.at("((e) => [e.scrollWidth - e.clientWidth, document.documentElement.scrollWidth])(document.querySelector('.thread'))"), [0, 290]);
 });
 

@@ -126,6 +126,9 @@ export function runChange(before: Settings, d: Settings, running: WorkflowConfig
   return out;
 }
 
+/** What a running workflow takes over at once: its roles and the like (runPatch), and the mode of the project memory (setMemoryMode). */
+const takesOver = (d: Settings, config: WorkflowConfig) => [...Object.keys(runPatch(d, config)), 'memory'];
+
 /**
  * The settings chosen for a conversation's next message (`d`), kept with its text to be laid over its workflow's own
  * (`config`) when the page is opened again: those that differ from them, so that the rest stays that workflow's. One that
@@ -133,13 +136,13 @@ export function runChange(before: Settings, d: Settings, running: WorkflowConfig
  * whole-computer access (see onceOnly).
  */
 export function forNextMessage(d: Settings, config: WorkflowConfig, running: boolean): Partial<WorkflowConfig> {
-  const taken = running ? Object.keys(runPatch(d, config)) : [];
+  const taken = running ? takesOver(d, config) : [];
   const keys = (Object.keys({ ...settingsOf(config), ...settingsOf(d) }) as (keyof Settings)[]).filter((k) => !taken.includes(k) && !(k === 'permission' && d.permission === 'full') && differs(d[k], config[k]));
   return Object.fromEntries(keys.map((k) => [k, d[k]]));
 }
 
 /** A workflow's settings with those kept laid over them. While it runs, what it takes over at once is read from it. */
 export function withKept(config: WorkflowConfig, kept: Partial<WorkflowConfig>, running: boolean): WorkflowConfig {
-  const taken = running ? Object.keys(runPatch({ ...config, ...kept }, config)) : [];
+  const taken = running ? takesOver({ ...config, ...kept }, config) : [];
   return { ...config, ...Object.fromEntries(Object.entries(kept).filter(([k]) => !taken.includes(k))) };
 }

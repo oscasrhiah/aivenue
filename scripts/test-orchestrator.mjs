@@ -5035,6 +5035,7 @@ test('記憶：同一專案兩個工作流並行，別人不會提前套用執�
 
   await orch.setMemoryMode(a, 'readonly');
   assert.ok(orch.runs.get(a).log.some((l) => /取回 2 筆/.test(l.text)), orch.runs.get(a).log.map((l) => l.text).join('\n'));
+  assert.equal(orch.runs.get(a).config.memory.mode, 'readonly', 'the settings of the workflow say so too');
   open();
   const ra = await finished(orch, a);
   assert.equal(ra.status, 'completed', ra.error);
@@ -9741,21 +9742,23 @@ test('還原這則訊息的檔案：清單標出已還原，對話記一行；�
   assert.deepEqual([again.runs.get(r.id).outputs.map((f) => f.restore), again.runs.get(r.id).changes], [['can', 'can', 'can'], {}]);
 });
 
-test('隔離副本：處理之前沒有還原（有捨棄）；套用後看得到專案裡改了哪幾行，還原會回到套用之前，你在這段時間自己改的都在，換行字元也一樣', async () => {
+test('隔離副本：處理之前沒有還原（有捨棄）；套用後看得到專案裡改了哪幾行，還原會回到套用之前，你在這段時間自己改的都在，換行字元也一樣；你自己的同名檔案沒有被蓋掉，也不列進清單', async () => {
   const { orch, cwd } = setup();
-  const git = gitFolder(cwd, { 'a.txt': 'a\r\nb\r\nc\r\n', 'mine.txt': 'm\n', 'old.txt': 'o\n' });
+  const git = gitFolder(cwd, { 'a.txt': 'a\r\nb\r\nc\r\n', 'mine.txt': 'm\n', 'old.txt': 'o\n', '.gitignore': '.env\n' });
+  fs.writeFileSync(path.join(cwd, '.env'), 'KEY=mine\n');
   const isolated = { isolation: 'worktree', plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } };
   const change = async (_o, secret, a) => {
     fs.writeFileSync(path.join(a.cwd, 'a.txt'), 'a\r\nB\r\nc\r\n');
     fs.mkdirSync(path.join(a.cwd, 'new'), { recursive: true });
     fs.writeFileSync(path.join(a.cwd, 'new', 'n.txt'), 'n\n');
     fs.renameSync(path.join(a.cwd, 'old.txt'), path.join(a.cwd, 'moved.txt'));
+    fs.writeFileSync(path.join(a.cwd, '.env'), 'KEY=agent\n');
     await _o.callTool(secret, 'submit_work', { summary: 'done' });
   };
   fakeAgents(orch, { executor: [change] });
   const all = () => Object.fromEntries(fs.readdirSync(cwd, { recursive: true }).map(String).filter((f) => !f.startsWith('.git') && fs.statSync(path.join(cwd, f)).isFile()).map((f) => [f.replace(/\\/g, '/'), fs.readFileSync(path.join(cwd, f), 'utf8')]));
   const r = await finished(orch, orch.start(config(cwd, isolated)).id);
-  assert.deepEqual((await orch.copyChanges(r.id)).map((f) => [f.status, f.path, f.from]), [['modified', 'a.txt', undefined], ['renamed', 'moved.txt', 'old.txt'], ['added', 'new/n.txt', undefined]]);
+  assert.deepEqual((await orch.copyChanges(r.id)).filter((f) => f.path !== '.env').map((f) => [f.status, f.path, f.from]), [['modified', 'a.txt', undefined], ['renamed', 'moved.txt', 'old.txt'], ['added', 'new/n.txt', undefined]]);
   assert.deepEqual(linesOf(await orch.copyFileChange(r.id, 'a.txt')), ['-b', '+B']);
   assert.deepEqual(linesOf(await orch.fileChange(r.id, 'a.txt')), ['-b', '+B']);
   await assert.rejects(orch.restoreFiles(r.id), /不在你的專案裡/);

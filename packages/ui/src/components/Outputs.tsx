@@ -52,6 +52,9 @@ export function FileWindow({ run, path, abs, onClose, returnFocus }: { run: Work
     };
   }, [run.id, path, abs, row?.restore]);
   const compared = !!change && !change.none;
+  // (Deleted, or a new one that was taken back: there is no content to show or to open.)
+  const gone = !!row && isGone(row);
+  const changes = gone || view === 'change';
   const r = useRestore(run);
   const [error, setError] = useState<string>();
   const restored = t('這個檔案已還原，下面是當時的改動。', 'This file was restored; below is what had been changed.');
@@ -71,7 +74,7 @@ export function FileWindow({ run, path, abs, onClose, returnFocus }: { run: Work
               {t('還原', 'Restore')}
             </button>
           )}
-          {!(row && isGone(row)) && (
+          {!gone && (
             <>
               <button type="button" className="btn" onClick={() => open(true)}>
                 {t('所在資料夾', 'Folder')}
@@ -98,21 +101,23 @@ export function FileWindow({ run, path, abs, onClose, returnFocus }: { run: Work
       {error && <div className="note err">{error}</div>}
       {compared && (
         <div className="diff-head">
-          <Seg
-            label={t('顯示', 'Show')}
-            value={view}
-            onChange={setView}
-            choices={[
-              { value: 'change', label: t('變更', 'Changes') },
-              { value: 'content', label: t('內容', 'Content') },
-            ]}
-          />
-          {view === 'change' && <LineCount add={change.add} del={change.del} />}
+          {!gone && (
+            <Seg
+              label={t('顯示', 'Show')}
+              value={view}
+              onChange={setView}
+              choices={[
+                { value: 'change', label: t('變更', 'Changes') },
+                { value: 'content', label: t('內容', 'Content') },
+              ]}
+            />
+          )}
+          {changes && <LineCount add={change.add} del={change.del} />}
         </div>
       )}
       {!change ? (
         <span className="muted small">{t('讀取中…', 'Reading…')}</span>
-      ) : compared && view === 'change' ? (
+      ) : compared && changes ? (
         <>
           <p className="diff-note muted small">
             {run.worktree?.state === 'applied' ? t('和套用到你的專案之前比較。', 'Compared with your project before the copy was applied.') : t(`和這則訊息的工作流開始時比較，也就是 ${msgTime(run.createdAt)}。`, `Compared with when this message's workflow started, ${msgTime(run.createdAt)}.`)}
@@ -124,7 +129,7 @@ export function FileWindow({ run, path, abs, onClose, returnFocus }: { run: Work
       ) : (
         <>
           {change.none && <p className="diff-note muted small">{change.note}</p>}
-          {data ? <Content path={path} data={data} /> : <span className="muted small">{t('讀取中…', 'Reading…')}</span>}
+          {!gone && (data ? <Content path={path} data={data} /> : <span className="muted small">{t('讀取中…', 'Reading…')}</span>)}
         </>
       )}
     </Dialog>
