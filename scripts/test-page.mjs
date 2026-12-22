@@ -200,7 +200,16 @@ async function open(data, { width = 1300, hash = '#/new', rows = data.runs.lengt
     compose: (text) => cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length }),
     /** `nth`: which click of a double click this is. */
     async click(selector, nth = 1) {
-      const [x, y] = await p.until(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); e?.scrollIntoView({ block: 'nearest' }); const r = e?.getBoundingClientRect(); return r?.width && [r.x + r.width / 2, r.y + r.height / 2]; })()`);
+      // (Where it stands still: the list of chats slides in, for one.)
+      const [x, y] = await p.until(`(async () => {
+        const e = document.querySelector(${JSON.stringify(selector)});
+        e?.scrollIntoView({ block: 'nearest' });
+        const at = () => { const r = e?.getBoundingClientRect(); return r?.width && [r.x + r.width / 2, r.y + r.height / 2]; };
+        const was = at();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const is = at();
+        return !!was && String(was) === String(is) && is;
+      })()`);
       for (const type of ['mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: nth });
     },
   };

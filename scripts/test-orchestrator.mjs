@@ -122,6 +122,8 @@ function fakeAgents(orch, script) {
   const used = {};
   const calls = [];
   globalThis.__fakeAgent = async (o) => {
+    // (Of a workflow an earlier test left behind: not this test's.)
+    if (path.dirname(o.tmpDir) !== orch.d.dataDir) return new Promise(() => {});
     const r = role(o.prompt);
     calls.push(r);
     const list = script[r] ?? [defaults[r]];
@@ -836,6 +838,8 @@ test('等一個子 agent 或等條件時，有通知就馬上結束等待：別�
   const { orch, cwd } = setup();
   const got = {};
   let id;
+  let job;
+  const train = () => (job = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })).pid;
   fakeAgents(orch, {
     subagent: [
       (_o, _s, opts) => whenCut(opts),
@@ -856,7 +860,7 @@ test('等一個子 agent 或等條件時，有通知就馬上結束等待：別�
         };
         got.failed = await during('wait_subagent', { subagent_id: long });
         got.stopped = await during('wait_for', never, () => o.stopAgent(id, other));
-        await o.callTool(secret, 'track_process', { pid: process.pid, purpose: 'training', cleanup: 'keep', notify_when_done: true });
+        await o.callTool(secret, 'track_process', { pid: train(), purpose: 'training', cleanup: 'keep', notify_when_done: true });
         got.job = await during('wait_subagent', { subagent_id: long }, () => o.processEnded(r, r.processes[0]));
         const me = Object.values(r.agents).find((a) => a.role === 'executor').id;
         got.allowed = await during('wait_for', never, () => o.lateNews.set(me, new Map([['x', 'The user has now allowed it']])));
@@ -868,6 +872,7 @@ test('等一個子 agent 或等條件時，有通知就馬上結束等待：別�
   });
   id = orch.start(config(cwd, { ...onlyWork, subagents: { enabled: true, allowed: ['fake2'], maxDepth: 1, maxConcurrent: 3 } })).id;
   const r = await settle(orch, id, 40000);
+  job?.kill();
   assert.match(got.failed, /"status":"running"[\s\S]*AIVENUE NOTICE[\s\S]*FAILED[\s\S]*the build tool is missing/);
   assert.match(got.stopped, /"status":"waiting"[\s\S]*AIVENUE NOTICE[\s\S]*STOPPED/);
   assert.match(got.job, /AIVENUE NOTICE[\s\S]*training/);
@@ -2467,7 +2472,10 @@ test('按了「停止」、agent 還沒停好就關閉 Aivenue：重新開啟後
   // Closed while it works, not stopped: it goes on by itself as before.
   const left = await working();
   left.orch.suspendAll();
-  assert.deepEqual(setup({ dir: left.dir }).orch.autoResume(), [left.id]);
+  const { orch } = setup({ dir: left.dir });
+  assert.deepEqual(orch.autoResume(), [left.id]);
+  orch.cancel(left.id);
+  await orch.executions.get(left.id);
 });
 
 test('隔幾天重開：三天前中斷的工作流不會自己接續，兩小時前中斷的會；中斷時間是真的中斷的時候，不是重新開啟的時候', async () => {
