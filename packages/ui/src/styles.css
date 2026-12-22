@@ -2807,6 +2807,11 @@ details[open] > summary .fold-chev {
   margin: auto;
 }
 
+/* A conversation being read: said only when it takes a moment, so going through the list does not flash. */
+.center-fill.loading {
+  animation: fade var(--dur-1) 0.3s both;
+}
+
 /* ============ controls ============ */
 .btn {
   border: 1px solid var(--line);

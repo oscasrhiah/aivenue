@@ -23,6 +23,8 @@ export interface Unsent {
   settings?: Partial<WorkflowConfig>;
   /** The user's own setup before another flow was picked in this conversation. Stays when the message is sent. */
   own?: Setup;
+  /** What the edit box of a message already sent holds, while it is open: kept under that message's own id. */
+  edit?: string;
 }
 
 /** The new-chat page's place; a conversation's is its thread id, the same for each of its messages. */

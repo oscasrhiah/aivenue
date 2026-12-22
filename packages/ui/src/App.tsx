@@ -36,6 +36,21 @@ export function navigate(path: string) {
   location.hash = '#/' + path;
 }
 
+/** The address of the page shown (the app's first page, the new chat's, has none of its own). */
+export const pageNow = () => location.hash || '#/new';
+
+/** Where 「返回對話」 in Settings leads: set by the app while it is shown. */
+let wayBack: ((from: string, to: string) => void) | undefined;
+
+/**
+ * On to the workflow `id` that was started from the page `from` (pageNow() as it was sent; the answer can take a while).
+ * A page the user opened meanwhile stays; then only the way back to `from` leads to that workflow.
+ */
+export function goOn(from: string, id: string) {
+  if (pageNow() === from) navigate(`run/${id}`);
+  else wayBack?.(from, `#/run/${id}`);
+}
+
 /**
  * Wide layouts show the chat list beside the chat; narrower ones keep it in a drawer. The same query as styles.css
  * (max-width: 1100px), negated: a width between 1100 and 1101 (a scaled display) is not "neither".
@@ -366,6 +381,12 @@ export function App() {
     if (route.page === 'run') setLastChat(`#/run/${route.id}`);
     if (route.page === 'new') setLastChat('#/new');
   }, [route]);
+  useEffect(() => {
+    wayBack = (from, to) => setLastChat((now) => (now === from ? to : now));
+    return () => {
+      wayBack = undefined;
+    };
+  }, []);
   useEffect(() => {
     const on = () => {
       setRoute(parseHash());

@@ -113,6 +113,20 @@ test('另一個視窗刪除對話：已開著這段對話的頁面清掉它並�
   assert.deepEqual(globalThis.hookStates[2], []);
 });
 
+test('開啟對話時分得出還在載入和找不到：載入中是 undefined，沒有這段對話是 null；連線斷掉再連上時重新讀，讀到了就有', async () => {
+  const runs = {};
+  const { api, sockets } = standInHub(runs);
+  api.useWorkflow('r9');
+  for (const f of globalThis.hookEffects.splice(0)) f();
+  assert.equal(globalThis.hookStates[0], undefined);
+  await tick();
+  assert.equal(globalThis.hookStates[0], null);
+  runs.r9 = { id: 'r9', config: { title: 'back' } };
+  sockets.at(-1).onopen();
+  await tick();
+  assert.equal(globalThis.hookStates[0]?.id, 'r9');
+});
+
 test('對話第一則的紀錄讀不出來：清單的標題用讀得到的那一則；整段都讀不出來才寫紀錄損壞', () => {
   const { api } = standInHub({});
   const w = (id, over) => ({ id, threadId: 'a', title: id, status: 'completed', createdAt: 1, updatedAt: 1, cwd: '', ...over });

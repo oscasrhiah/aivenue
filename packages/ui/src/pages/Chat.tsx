@@ -7,7 +7,7 @@ import { QuotaLine, SwitchChoices } from '../components/AccountSwitch';
 import { quotaLeft, quotaText, quotaUsers } from '../quota';
 import { profileForInputs, readability, type Reason } from '../../../core/src/readability';
 import { decideProblemText, decideProblems } from '../../../core/src/reviewDecide';
-import { navigate, useWide } from '../App';
+import { goOn, navigate, pageNow, useWide } from '../App';
 import { AgentMap } from '../components/AgentMap';
 import { WorkDetailWindow, WorkPanel, type WorkDetail } from '../components/WorkPanel';
 import { GraphWindow, useGraphViews } from '../components/GraphWindow';
@@ -858,20 +858,35 @@ export function Composer({
 
 /**
  * The user's message, editable: saving stops this workflow if it still runs and re-sends the edited text
- * (same settings) as a new one; this one stays in history, linked to the new version.
+ * (same settings) as a new one; this one stays in history, linked to the new version. What is written in the edit box, and
+ * that it is on its way, is kept while other pages are looked at (unsent.ts), until it was sent or cancelled.
  */
 function UserMessage({ run, text, active, config }: { run: WorkflowRun; text: string; active: boolean; config: WorkflowConfig }) {
   const t = useT();
-  const [editing, setEditing] = useState(false);
-  const [value, setValue] = useState(text);
-  const [busy, setBusy] = useState(false);
+  const value = useUnsent(run.id, (u) => u.edit);
+  const setValue = (edit?: string) => keepUnsent(run.id, () => ({ edit }));
+  // The cursor goes into the box when it is opened, not when the page is opened again with it.
+  const [opened, setOpened] = useState(false);
+  const busy = useUnsent(run.id, (u) => !!u.sending);
   const [error, setError] = useState<string>();
-  // The settings chosen for the next message went with it (`config`).
-  const resent = (id: string) => {
-    keepUnsent(threadOf(run), () => ({ settings: undefined }));
-    navigate(`run/${id}`);
+  /** Sends it again as `goal`; the reason when that did not work. */
+  const resend = async (goal: string): Promise<string | undefined> => {
+    const from = pageNow();
+    keepUnsent(run.id, () => ({ sending: true }));
+    try {
+      const id = await hub.call<string>('workflows.edit', { id: run.id, goal, config });
+      // The settings chosen for the next message went with it (`config`).
+      keepUnsent(threadOf(run), () => ({ settings: undefined }));
+      setValue(undefined);
+      goOn(from, id);
+      return undefined;
+    } catch (e) {
+      return (e as Error).message;
+    } finally {
+      keepUnsent(run.id, () => ({ sending: false }));
+    }
   };
-  if (!editing)
+  if (value === undefined)
     return (
       <div className="user-msg-wrap">
         <div className="user-msg">{text}</div>
@@ -884,8 +899,8 @@ function UserMessage({ run, text, active, config }: { run: WorkflowRun; text: st
               className="link tiny user-edit"
               title={active ? t('編輯後會停止目前的工作流，用新內容重新執行', 'Editing stops the current workflow and runs the new text') : t('編輯並重新送出', 'Edit and re-send')}
               onClick={() => {
+                setOpened(true);
                 setValue(text);
-                setEditing(true);
               }}
             >
               <Ico i={Pencil} size={13} /> {t('編輯', 'Edit')}
@@ -898,13 +913,8 @@ function UserMessage({ run, text, active, config }: { run: WorkflowRun; text: st
               title={active ? t('停止目前的工作流，用同一則訊息重新執行', 'Stop the current workflow and run the same message again') : t('用同一則訊息和設定重新執行一次', 'Run the same message with the same settings again')}
               onClick={async () => {
                 if (active && !(await ask(t('重新送出會停止目前的工作流，用同一則訊息重新執行。要繼續嗎？', 'Re-sending stops the current workflow and runs the same message again. Continue?')))) return;
-                setBusy(true);
-                try {
-                  resent(await hub.call<string>('workflows.edit', { id: run.id, goal: text, config }));
-                } catch (e) {
-                  setBusy(false);
-                  await ask((e as Error).message, { ok: t('知道了', 'OK'), cancel: false });
-                }
+                const failed = await resend(text);
+                if (failed) await ask(failed, { ok: t('知道了', 'OK'), cancel: false });
               }}
             >
               <Ico i={RefreshCw} size={13} /> {t('重新送出', 'Re-send')}
@@ -913,25 +923,22 @@ function UserMessage({ run, text, active, config }: { run: WorkflowRun; text: st
         </div>
       </div>
     );
+  // (Sent again in another window meanwhile: this version has its successor, the note below says so.)
+  const ready = !busy && !run.replacedBy && !!value.trim() && value.trim() !== text.trim();
   const submit = async () => {
-    setBusy(true);
+    if (!ready) return;
     setError(undefined);
-    try {
-      resent(await hub.call<string>('workflows.edit', { id: run.id, goal: value, config }));
-    } catch (e) {
-      setError((e as Error).message);
-      setBusy(false);
-    }
+    setError(await resend(value));
   };
   return (
     <div className="user-edit-box">
       <textarea
         value={value}
-        autoFocus
+        autoFocus={opened}
         rows={Math.min(12, Math.max(3, value.split('\n').length + 1))}
         onChange={(e) => setValue(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === 'Escape') setEditing(false);
+          if (e.key === 'Escape') setValue(undefined);
           if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) void submit();
         }}
       />
@@ -939,10 +946,10 @@ function UserMessage({ run, text, active, config }: { run: WorkflowRun; text: st
       {error && <div className="note err small">{error}</div>}
       <div className="row gap">
         <span className="grow muted tiny">{t('Ctrl+Enter 送出，Esc 取消', 'Ctrl+Enter to send, Esc to cancel')}</span>
-        <button className="btn" disabled={busy} onClick={() => setEditing(false)}>
+        <button className="btn" disabled={busy} onClick={() => setValue(undefined)}>
           {t('取消', 'Cancel')}
         </button>
-        <button className="btn primary" disabled={busy || !value.trim() || value.trim() === text.trim()} onClick={() => void submit()}>
+        <button className="btn primary" disabled={!ready} onClick={() => void submit()}>
           {busy ? t('處理中…', 'Working…') : active ? t('停止並重新執行', 'Stop and re-run') : t('重新送出', 'Re-send')}
         </button>
       </div>
@@ -1435,10 +1442,11 @@ export function Chat({ id }: { id?: string }) {
   }, []);
   const dryRun = async () => {
     if (!draft?.cwd) return;
+    const from = pageNow();
     setRolesOpen(false);
     try {
       const newId = await hub.call<string>('workflows.start', { config: { ...draft, dryRun: true, title: t('試跑', 'Dry run'), goal: t('試跑：只檢查環境、路徑、資源與恢復，不執行 agent', 'Dry run: check environment, paths, resources and recovery; no agent runs') } });
-      navigate(`run/${newId}`);
+      goOn(from, newId);
     } catch (e) {
       setError((e as Error).message);
     }
@@ -1446,6 +1454,7 @@ export function Chat({ id }: { id?: string }) {
 
   const send = async (goal: string, attachments: Attachment[]): Promise<boolean> => {
     if (!draft) return false;
+    const from = pageNow();
     setError(undefined);
     let config: WorkflowConfig;
     if (run) {
@@ -1507,7 +1516,7 @@ export function Chat({ id }: { id?: string }) {
       follow.current = true;
       // The next new conversation starts at Full auto again; this one keeps whole-computer access in its own config.
       if (draft?.permission === 'full') setDraft({ ...draft, permission: 'auto' });
-      navigate(`run/${newId}`);
+      goOn(from, newId);
       return true;
     } catch (e) {
       setError((e as Error).message);
@@ -1705,6 +1714,23 @@ export function Chat({ id }: { id?: string }) {
               {t('刪除對話…', 'Delete chat…')}
             </button>
           </div>
+        </div>
+      </div>
+    );
+
+  // An existing conversation's page is never the new chat's: what is written there would start another one.
+  if (id && !run)
+    return run === undefined ? (
+      <div className="center-fill muted loading">{t('載入中…', 'Loading…')}</div>
+    ) : (
+      <div className="chat">
+        <div className="chat-deleted">
+          <div className="note warn" role="status">
+            {t('找不到這段對話，可能已經刪除，或這是舊的連結。', 'This chat is not here: it may have been deleted, or the link is an old one.')}
+          </div>
+          <button className="btn primary" onClick={() => navigate('new')}>
+            {t('開新對話', 'Start a new chat')}
+          </button>
         </div>
       </div>
     );

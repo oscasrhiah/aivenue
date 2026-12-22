@@ -66,6 +66,10 @@ function standInHub(data) {
       window.push('workflows', lists());
       return data.next.id;
     },
+    'workflows.edit': ({ id, goal, config }) => {
+      data.runs.find((r) => r.id === id).replacedBy = data.next.id;
+      return methods['workflows.start']({ config: { ...config, goal, title: goal, replaces: id } });
+    },
     // As the hub does it: a stage's fields are put into the ones it has, and the page hears of it a moment later.
     'workflows.updateConfig': ({ id, patch }) => {
       const { config } = data.runs.find((r) => r.id === id);
@@ -164,8 +168,8 @@ async function open(data, { width = 1300, hash = '#/new', rows = data.runs.lengt
     },
     async press(...keys) {
       for (const k of keys) {
-        const key = k.replace('Shift+', '');
-        for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode: KEYS[key], modifiers: k === key ? 0 : 8, ...(type === 'keyDown' && key === 'Enter' ? { text: '\r' } : {}) });
+        const key = k.replace(/^(Shift|Ctrl)\+/, '');
+        for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode: KEYS[key], modifiers: k === key ? 0 : k.startsWith('Ctrl') ? 2 : 8, ...(type === 'keyDown' && key === 'Enter' ? { text: '\r' } : {}) });
       }
     },
     type: (text) => cdp.send('Input.insertText', { text }),
@@ -426,6 +430,132 @@ test('核准沒有生效時，原因留在卡片那裡，卡片收掉後也看�
   assert.match(await p.until("!document.querySelector('.approval') && document.querySelector('.approvals .note.err')?.textContent"), /推送：origin main[\s\S]*這個核准請求已經失效/);
   await p.click('.approvals .note.err button');
   await p.until("!document.querySelector('.approvals')");
+});
+
+test('送出後先去別的頁面，開始後留在那裡，不會被帶到新的對話；設定頁的「返回對話」則到剛送出的那一則；還沒開始就回來的，照樣接著顯示；編輯後重新送出也一樣', onPage, async () => {
+  const over = chat('b', 'b', { run: { config: { ...chat('b', 'b').config, threadId: 'b' } } });
+  const p = await open({ runs: [over, chat('c', 'c')], providers: PROVIDERS, next: chat('n1', 'n1', { run: LIVE }) }, { hash: '#/new' });
+  const started = async (id) => {
+    await p.at('window.go()');
+    await p.until(`window.hub.runs.some((r) => r.id === '${id}')`);
+    await new Promise((r) => setTimeout(r, 200));
+    return p.at('location.hash');
+  };
+  const send = async (text, id, thread) => {
+    await p.at(`window.hub.next = { ...window.hub.next, id: '${id}' }; window.hold = ['workflows.start', 'workflows.edit']`);
+    await p.click('.composer textarea');
+    await p.type(text);
+    await p.press('Enter');
+    await p.until(`window.calls.filter((c) => c.method === 'workflows.start' && c.params.config.userText === '${text}').length === 1`);
+  };
+  const go = async (hash, shown) => {
+    await p.at(`location.hash = '${hash}'`);
+    await p.until(shown);
+  };
+  const title = (s) => `document.querySelector('.title-text')?.textContent === '${s}'`;
+  const back = "document.querySelector('.settings-back')?.getAttribute('href')";
+  await send('新的任務', 'n1');
+  await go('#/run/c', title('c'));
+  assert.equal(await started('n1'), '#/run/c');
+  await go('#/new', `!!${BOX}`);
+  assert.equal(await p.at(`${BOX}.value`), '', 'sent');
+  // A follow-up; its answer comes while the settings are open: the way back is not the page from before it.
+  await go('#/run/b', title('b'));
+  await send('接著做', 'n2');
+  await go('#/settings/general', back);
+  assert.equal(await p.at(back), '#/run/b');
+  assert.equal(await started('n2'), '#/settings/general');
+  assert.equal(await p.until(`${back} !== '#/run/b' && ${back}`), '#/run/n2');
+  // Away and back again before it started: it goes on as if one had stayed.
+  await go('#/run/b', title('b'));
+  await send('再接著做', 'n3');
+  await go('#/run/c', title('c'));
+  await go('#/run/b', title('b'));
+  assert.equal(await started('n3'), '#/run/n3');
+  // The app's first page has no address of its own; the new chat one comes back to has.
+  await p.at("history.replaceState(null, '', location.pathname); dispatchEvent(new HashChangeEvent('hashchange'))");
+  await p.until(`!!${BOX} && !document.querySelector('.topbar')`);
+  await send('第一則', 'n5');
+  await go('#/settings/general', back);
+  await go('#/new', `!!${BOX}`);
+  assert.equal(await started('n5'), '#/run/n5');
+  // Edited and sent again: stopping the one at work can take a while.
+  await go('#/run/c', title('c'));
+  await p.at("window.hub.next = { ...window.hub.next, id: 'n4' }");
+  await p.at("[...document.querySelectorAll('.user-actions button')].find((b) => b.textContent.trim() === '重新送出').click()");
+  await go('#/run/b', title('b'));
+  assert.equal(await started('n4'), '#/run/b');
+});
+
+test('改到一半的已送出訊息，看完別的頁面回來還在；取消或送出後才清掉，送不出去時留著；還在重新送出時回來，不能再送一次；別的視窗已經重新送出的，不能再送', onPage, async () => {
+  const p = await open({ runs: [chat('a', '第一版'), chat('b', 'b')], providers: PROVIDERS, next: chat('a2', '第二版') }, { hash: '#/run/a' });
+  const edit = "document.querySelector('.user-edit-box textarea')";
+  const start = async () => {
+    await p.at("[...document.querySelectorAll('.user-actions button')].find((b) => b.textContent.trim() === '編輯').click()");
+    await p.until(`${edit} && document.activeElement === ${edit}`);
+    await p.at(`${edit}.setSelectionRange(99, 99)`);
+  };
+  const away = async () => {
+    await p.at("location.hash = '#/run/b'");
+    await p.until("document.querySelector('.title-text')?.textContent === 'b'");
+    await p.at("location.hash = '#/run/a'");
+    await p.until("document.querySelector('.title-text')?.textContent === '第一版'");
+  };
+  const buttons = "[...document.querySelectorAll('.user-edit-box button')].map((b) => b.textContent + (b.disabled ? '-' : ''))";
+  await start();
+  await p.type('，加上表格');
+  await away();
+  assert.equal(await p.at(`${edit}?.value`), '第一版，加上表格');
+  assert.equal(await p.at(`document.activeElement === ${edit}`), false, 'coming back does not take the focus');
+  await p.at("document.querySelector('.user-edit-box .btn').click()");
+  await away();
+  assert.equal(await p.at(edit), null, 'cancelled');
+  // Refused: kept, with the reason; then on its way while another page is looked at.
+  await start();
+  // (As it was: nothing to send again.)
+  await p.press('Ctrl+Enter');
+  await p.type('，加上圖');
+  await p.at("window.refused['workflows.edit'] = 'no such folder'");
+  await p.click('.user-edit-box .btn.primary');
+  assert.equal(await p.until("document.querySelector('.user-edit-box .note.err')?.textContent"), 'no such folder');
+  await p.at("window.refused = {}; window.hold = ['workflows.edit']");
+  await p.at(`${edit}.focus()`);
+  await p.press('Ctrl+Enter', 'Ctrl+Enter');
+  await away();
+  assert.deepEqual(await p.at(buttons), ['取消-', '處理中…-']);
+  await p.at('window.go()');
+  await p.until("location.hash === '#/run/a2' && document.querySelector('.title-text')?.textContent === '第一版，加上圖'");
+  assert.equal(await p.at(asked('workflows.edit', 'c.goal')), '["第一版，加上圖","第一版，加上圖"]');
+  await p.at("location.hash = '#/run/a'");
+  await p.until("document.querySelector('.title-text')?.textContent === '第一版'");
+  assert.equal(await p.at(edit), null, 'sent');
+  // Sent again in another window while it is written here.
+  await p.at("location.hash = '#/run/b'");
+  await p.until("document.querySelector('.title-text')?.textContent === 'b'");
+  await start();
+  await p.type('！');
+  assert.deepEqual(await p.at(buttons), ['取消', '重新送出']);
+  await p.at("window.show('b', { replacedBy: 'x' })");
+  await p.until(`${buttons}[1] === '重新送出-'`);
+  await p.press('Ctrl+Enter');
+  assert.equal(await p.at(`JSON.parse(${asked('workflows.edit', 'c.id')}).includes('b')`), false);
+  assert.equal(await p.at(`${edit}.value`), 'b！');
+});
+
+test('對話載入時寫「載入中…」，找不到的寫明並可以開新對話，都不是新對話的首頁：那裡打的字不會變成新的任務', onPage, async () => {
+  const p = await open({ runs: [chat('a', 'a')], providers: PROVIDERS });
+  const main = "document.querySelector('.main').innerText.trim()";
+  await p.at("window.hold = ['workflows.get']; location.hash = '#/run/a'");
+  assert.equal(await p.until(`!document.querySelector('.home') && ${main}`), '載入中…');
+  assert.equal(await p.at(BOX), null);
+  await p.at('window.go()');
+  await p.until("document.querySelector('.title-text')?.textContent === 'a'");
+  // An old link, or a conversation deleted while this window was closed.
+  await p.at("window.hold = []; location.hash = '#/run/gone'");
+  assert.match(await p.until(`document.querySelector('.chat-deleted') && ${main}`), /^找不到這段對話，可能已經刪除，或這是舊的連結。\s+開新對話$/);
+  assert.equal(await p.at(BOX), null);
+  await p.click('.chat-deleted .btn');
+  await p.until(`location.hash === '#/new' && !!${BOX}`);
 });
 
 /** Deletes the conversation of a row through its ⋯ menu, by keyboard, up to the question (then `yes`). */
