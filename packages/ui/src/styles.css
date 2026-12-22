@@ -3001,11 +3001,12 @@ details[open] > summary .fold-chev {
   transition: background var(--dur-1), border-color var(--dur-1);
 }
 
-.btn:hover:not(:disabled) {
+.btn:hover:not(:disabled, [aria-disabled]) {
   background: var(--hover-bg);
 }
 
-.btn:disabled {
+/* (aria-disabled: off while what was pressed is on its way, with the focus still on it.) */
+.btn:is(:disabled, [aria-disabled]) {
   opacity: 0.45;
   cursor: default;
 }
@@ -3016,7 +3017,7 @@ details[open] > summary .fold-chev {
   color: var(--primary-fg);
 }
 
-.btn.primary:hover:not(:disabled) {
+.btn.primary:hover:not(:disabled, [aria-disabled]) {
   background: color-mix(in srgb, var(--primary-bg) 85%, var(--bg));
 }
 

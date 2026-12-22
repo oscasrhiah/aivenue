@@ -850,32 +850,45 @@ test('核准沒有生效時，原因留在卡片那裡，卡片收掉後也看�
   assert.equal(await p.at("document.querySelector('.approvals .note.err')"), null);
   // Answered in another window: the reason stands at the card, and stays once the card is gone.
   await p.at("window.refused['workflows.approve'] = '這個核准請求已經失效'");
-  await p.click(button(1, 2));
+  await p.at(`document.querySelector('${button(1, 2)}').focus()`);
+  await p.press('Enter');
   assert.match(await p.until("document.querySelector('.approval:nth-child(1) .note.err')?.textContent"), /沒有生效：這個核准請求已經失效/);
-  assert.equal(await p.at(`document.querySelector('${button(1, 2)}').disabled`), false, 'it can be tried again');
+  assert.deepEqual(await p.at(`((b) => [b.ariaDisabled, document.activeElement === b])(document.querySelector('${button(1, 2)}'))`), [null, true], 'it can be tried again, and has the focus');
   await p.at("window.show('a', { approvals: [] })");
   assert.match(await p.until("!document.querySelector('.approval') && document.querySelector('.approvals .note.err')?.textContent"), /推送：origin main[\s\S]*這個核准請求已經失效/);
   await p.click('.approvals .note.err button');
   await p.until("!document.querySelector('.approvals')");
 });
 
-test('決定卡連按兩下只送出一次，不會變成「這個決定已經失效」；沒有生效時寫出原因，可以再按', onPage, async () => {
+test('決定卡連按兩下只送出一次，不會變成「這個決定已經失效」；沒有生效時寫出原因，可以再按，用鍵盤按的焦點還在那顆按鈕上；問題卡也一樣', onPage, async () => {
   const options = [{ id: 'more', label: '再審一輪' }, { id: 'switch:claude', label: '改用 Claude Code' }, { id: 'raise', label: '調整上限', input: { min: 1, max: 100, value: 95 } }, { id: 'abort', label: '停止工作流' }];
-  const p = await open({ runs: [chat('a', 'a', { run: { ...LIVE, status: 'waiting_human', pending: { id: 'd1', stage: 'implement', message: '怎麼辦？', allowText: true, options } } })], providers: PROVIDERS }, { hash: '#/run/a' });
+  const waits = (id, pending) => chat(id, id, { run: { ...LIVE, status: 'waiting_human', pending: { id: 'd1', stage: 'implement', message: '怎麼辦？', allowText: true, ...pending } } });
+  const p = await open({ runs: [waits('a', { options }), waits('q', { question: true, options: [{ id: 'answer:0', label: '要' }, { id: 'abort', label: '停止工作流' }] })], providers: PROVIDERS }, { hash: '#/run/a' });
   const decided = asked('workflows.decide', 'c.optionId');
-  const off = "[...document.querySelectorAll('.decision .btn')].map((b) => (b.disabled ? 1 : 0)).join('')";
+  const off = "[...document.querySelectorAll('.decision .btn')].map((b) => (b.disabled || b.ariaDisabled ? 1 : 0)).join('')";
   const press = (label) => `[...document.querySelectorAll('.decision .btn')].find((b) => b.textContent.startsWith('${label}')).click()`;
   await p.until("!!document.querySelector('.decision')");
-  await p.at("window.refused['workflows.decide'] = '連線中斷'");
-  await p.click('.decision .btn');
-  assert.equal(await p.until("document.querySelector('.decision .note.err')?.textContent"), '連線中斷');
-  assert.equal(await p.at(off), '0000', 'it can be tried again');
-  await p.at('window.refused = {}');
+  /** Pressed by keyboard and refused: where the focus is meanwhile, and then. */
+  const refused = async (button) => {
+    await p.at(`window.refused['workflows.decide'] = '連線中斷'; window.hold = ['workflows.decide']; ${button}.focus()`);
+    await p.press('Enter');
+    const on = `document.activeElement === ${button}`;
+    const meanwhile = [await p.until(`${off}.includes('1') && ${off}`), await p.at(on)];
+    await p.at('window.hold = []; window.go()');
+    assert.equal(await p.until("document.querySelector('.decision .note.err')?.textContent"), '連線中斷');
+    return [...meanwhile, await p.at(off), await p.at(on)];
+  };
+  assert.deepEqual(await refused("document.querySelector('.decision .btn')"), ['1111', true, '0000', true], 'it can be tried again');
+  await p.at("location.hash = '#/run/q'");
+  await p.until("((r) => r && (r.checked || void r.click()))(document.querySelector('.decision input[type=radio]'))");
+  for (const n of [0, 1]) assert.deepEqual(await refused(`document.querySelectorAll('.decision .btn')[${n}]`), ['11', true, '00', true], 'a question');
+  await p.at("location.hash = '#/run/a'; window.calls = []; window.refused = {}");
+  await p.until(`${off} === '0000'`);
   await p.click('.decision .btn');
   await p.click('.decision .btn', 2);
   for (const label of ['改用', '停止工作流']) await p.at(press(label));
   await new Promise((r) => setTimeout(r, 100));
-  assert.equal(await p.at(decided), '["more","more"]');
+  assert.equal(await p.at(decided), '["more"]');
   assert.equal(await p.at(off), '1111');
   assert.equal(await p.at("document.querySelector('.decision .note.err')"), null);
 });

@@ -349,6 +349,7 @@ export function Approvals({ run, providers, from }: { run: WorkflowRun; provider
   const list = (run.approvals ?? []).filter((a) => from(a.agentId));
   if (!list.length && !refused) return null;
   const decide = (card: ApprovalRequest, decision: 'allow' | 'always' | 'deny') => {
+    if (decided.includes(card.id)) return;
     setRefused(undefined);
     setDecided((ids) => [...ids, card.id]);
     hub.call('workflows.approve', { id: run.id, approvalId: card.id, decision }).catch((e) => {
@@ -379,13 +380,13 @@ export function Approvals({ run, providers, from }: { run: WorkflowRun; provider
           {open === a.id && <pre className="approval-input">{a.input}</pre>}
           {a.abandoned && <div className="small">{t('agent 已經沒有在等這個回覆。允許之後，下次要求同一個動作時會直接通過。', 'The agent no longer waits for this answer. If you allow it, the next request for the same action goes through without asking.')}</div>}
           <div className="row gap wrap">
-            <button className="btn primary" disabled={decided.includes(a.id)} onClick={() => decide(a, 'allow')}>
+            <button className="btn primary" aria-disabled={decided.includes(a.id) || undefined} onClick={() => decide(a, 'allow')}>
               {t('允許', 'Allow')}
             </button>
-            <button className="btn" disabled={decided.includes(a.id)} onClick={() => decide(a, 'always')}>
+            <button className="btn" aria-disabled={decided.includes(a.id) || undefined} onClick={() => decide(a, 'always')}>
               {t(`這則訊息都允許「${a.always ?? a.tool}」`, `Allow "${a.always ?? a.tool}" for this message`)}
             </button>
-            <button className="btn danger" disabled={decided.includes(a.id)} onClick={() => decide(a, 'deny')}>
+            <button className="btn danger" aria-disabled={decided.includes(a.id) || undefined} onClick={() => decide(a, 'deny')}>
               {t('拒絕', 'Deny')}
             </button>
           </div>

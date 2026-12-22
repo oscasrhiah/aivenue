@@ -340,6 +340,7 @@ export function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   const own = picked === 'answer';
   const ready = !!picked && (!own || !!text.trim()) && !sending;
   const send = (optionId: string, value: string) => {
+    if (sending) return;
     setSending(true);
     setError(undefined);
     hub.call('workflows.decide', { id: run.id, decisionId: d.id, optionId, text: value }).then(
@@ -384,11 +385,12 @@ export function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
         }}
       />
       <div className="row gap wrap">
-        <button className="btn primary" disabled={!ready} onClick={submit}>
+        {/* (On its way: off, but not disabled, which would take the focus from it; so on every card that asks.) */}
+        <button className="btn primary" disabled={!ready && !sending} aria-disabled={sending || undefined} onClick={submit}>
           {t('送出回答', 'Send the answer')}
         </button>
         {actions.map((o) => (
-          <button key={o.id} className={cx('btn', o.id === 'abort' && 'danger')} disabled={sending} onClick={() => send(o.id, text)}>
+          <button key={o.id} className={cx('btn', o.id === 'abort' && 'danger')} aria-disabled={sending || undefined} onClick={() => send(o.id, text)}>
             {o.label}
           </button>
         ))}
@@ -457,8 +459,9 @@ export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
             <span key={o.id} className={cx('choice-input', entering === o.id && 'open')}>
               <button
                 className={cx('btn', i === 0 && !d.auto && 'primary', entering === o.id && 'active')}
-                disabled={sending}
+                aria-disabled={sending || undefined}
                 onClick={() => {
+                  if (sending) return;
                   setOpened(true);
                   keep({ picked: entering === o.id ? undefined : o.id, num: String(o.input!.value ?? '') });
                 }}
@@ -477,14 +480,14 @@ export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
                 >
                   <input type="number" className="choice-num" autoFocus={opened} min={o.input.min} max={o.input.max} value={num} onChange={(e) => keep({ num: e.target.value })} aria-label={o.label} />
                   {o.input.suffix && <span className="muted">{o.input.suffix}</span>}
-                  <button type="submit" className="btn primary" disabled={sending}>
+                  <button type="submit" className="btn primary" aria-disabled={sending || undefined}>
                     {t('確定', 'OK')}
                   </button>
                 </form>
               )}
             </span>
           ) : (
-            <button key={o.id} className={cx('btn', i === 0 && !d.auto && 'primary', o.id === 'abort' && 'danger')} disabled={sending} onClick={() => choose(o.id)}>
+            <button key={o.id} className={cx('btn', i === 0 && !d.auto && 'primary', o.id === 'abort' && 'danger')} aria-disabled={sending || undefined} onClick={() => choose(o.id)}>
               {o.label}
             </button>
           ),
