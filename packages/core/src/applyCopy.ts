@@ -129,7 +129,7 @@ export async function applyWorktree(wt: Worktree, done?: (note: string) => void 
             lost.length && L(`你還沒加進 git 的檔案也刪除了：${named(lost)}。用「全部還原」拿得回來`, `Files of yours that are not in git were deleted too: ${named(lost)}. "Restore all" brings them back`),
             outside.length && L(`工作資料夾外面的 ${outside.length} 個檔案也改了，不在這份清單裡，「還原」不會動到：${named(outside.map((s) => s.path))}`, `${outside.length} file(s) outside the working folder changed too; they are not in this list, and restoring leaves them alone: ${named(outside.map((s) => s.path))}`),
             outside.some((s) => s.mine) && L(`它們原本的內容放在 ${was}，刪除這段對話時一起刪除`, `What they held before is in ${was} until this chat is deleted`),
-            kept.length && L(`你的專案已經有同名的檔案，被 .gitignore 排除，所以沒有蓋掉：${named(kept)}`, `Your project has files of these names that .gitignore leaves out, so they were not replaced: ${named(kept)}`),
+            kept.length && L(`被 .gitignore 排除的這些檔案，你的專案在那裡已經有自己的，所以沒有蓋掉：${named(kept)}`, `Of the files .gitignore leaves out, your project has its own in the place of these, so they were not replaced: ${named(kept)}`),
             ...leftNote(staged, caches),
             aside.length && L(`agent 的那一份放在 ${left}，刪除這段對話時一起刪除`, `What the agents had there is in ${left} until this chat is deleted`),
           ]
