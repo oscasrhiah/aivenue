@@ -2539,8 +2539,8 @@ export class Orchestrator {
     return now;
   }
 
-  /** Folders whose start took too long to keep, and why: the next workflows there do not wait for it again (until Aivenue restarts). */
-  private tooBig = new Map<string, string>();
+  /** Folders whose start took too long to keep, why and when: workflows that start there in the next ten minutes do not wait for it again. */
+  private tooBig = new Map<string, { why: string; at: number }>();
 
   /** Before any agent works in the folder: keep what it holds, to show line by line what changes (changes.ts). */
   private async recordStart(run: WorkflowRun, goesOn: boolean): Promise<void> {
@@ -2553,15 +2553,15 @@ export class Orchestrator {
     const key = folderKey(run.config.cwd);
     const at = now();
     // (It never stops a workflow: without it there is only no comparison.)
-    const known = this.tooBig.get(key);
-    const { why, left }: { why?: string; left?: number } = known
-      ? { why: known }
+    const slow = this.tooBig.get(key);
+    const { why, left }: { why?: string; left?: number } = slow && at - slow.at < 600_000
+      ? { why: slow.why }
       : await within(
           START_MS + 2000,
           recordStart(this.changesDir(run), run.config.cwd, { goesOn: began }).catch((e: Error) => ({ why: e.message })),
           () => ({ why: L('開始前來不及讀完這個資料夾，沒有留下開始時的內容，所以沒有比較。', 'The folder could not be read in time before the start: its content was not kept, so there is no comparison.') }),
         );
-    if (why && now() - at >= START_MS) this.tooBig.set(key, why);
+    if (why && now() - at >= START_MS) this.tooBig.set(key, { why, at });
     run.changes = why ? { why } : {};
     if (left) this.log(run, L(`有 ${left.toLocaleString()} 個檔案太大、太多或讀不到，沒有留下開始時的內容：之後看不到它們改了哪幾行`, `${left.toLocaleString()} file(s) were too big, too many or not readable: their content at the start was not kept, so their changed lines cannot be shown`));
     this.touch(run);
