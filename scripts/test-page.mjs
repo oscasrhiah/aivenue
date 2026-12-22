@@ -18,13 +18,22 @@ const { Cdp, findBrowser, readPort } = mod.exports;
 const browser = findBrowser();
 const onPage = { skip: !browser && 'no Chromium-based browser' };
 
-/** The hub in the page (this function's text runs there). `window.saved`: every settings change asked for. */
+/**
+ * The hub in the page (this function's text runs there). `window.saved`: every settings change asked for;
+ * `window.calls`: every call; `window.refused`: the reason, for a method it refuses; `window.hold`: methods it only
+ * gets to once `window.go()` is called.
+ */
 function standInHub(data) {
   let socket;
   window.hub = data;
   window.saved = [];
+  window.calls = [];
+  window.refused = {};
+  window.hold = [];
+  const held = [];
+  window.go = () => held.splice(0).forEach((f) => f());
   window.push = (topic, d) => setTimeout(() => socket.onmessage({ data: JSON.stringify({ push: { topic, data: d } }) }));
-  const lists = () => data.runs.map((r) => ({ id: r.id, threadId: r.id, title: r.config.title, status: r.status, waiting: r.waiting, createdAt: r.createdAt, updatedAt: r.updatedAt, cwd: r.config.cwd }));
+  const lists = () => data.runs.map((r) => ({ id: r.id, threadId: r.config.threadId ?? r.id, title: r.config.title, status: r.status, waiting: r.waiting, createdAt: r.createdAt, updatedAt: r.updatedAt, cwd: r.config.cwd, ...r.summary }));
   const methods = {
     'host.info': () => ({ host: data.vscode ? 'vscode' : 'desktop', defaultCwd: '/work/app' }),
     'settings.get': () => data.settings,
@@ -47,9 +56,26 @@ function standInHub(data) {
     },
     'workflows.delete': ({ id }) => {
       data.runs = data.runs.filter((r) => r.id !== id);
+      window.push('deleted', { id });
       window.push('workflows', lists());
     },
+    'attachments.upload': ({ name }) => ({ name, path: `/up/${name}`, size: 1 }),
+    // A message starts the workflow the test has ready (`next`).
+    'workflows.start': ({ config }) => {
+      data.runs.push({ ...data.next, config });
+      window.push('workflows', lists());
+      return data.next.id;
+    },
+    // As the hub does it: a stage's fields are put into the ones it has, and the page hears of it a moment later.
+    'workflows.updateConfig': ({ id, patch }) => {
+      const { config } = data.runs.find((r) => r.id === id);
+      for (const [k, v] of Object.entries(patch)) config[k] = ['plan', 'implement', 'subagents'].includes(k) ? { ...config[k], ...v } : (v ?? undefined);
+      setTimeout(() => window.show(id), 250);
+      return true;
+    },
   };
+  /** The workflow as it is now, pushed to the page (`change`: what became of it meanwhile). */
+  window.show = (id, change) => window.push('workflow', Object.assign(data.runs.find((r) => r.id === id), change));
   window.WebSocket = class {
     static OPEN = 1;
     readyState = 1;
@@ -59,13 +85,19 @@ function standInHub(data) {
     }
     send(text) {
       const { id, method, params } = JSON.parse(text);
-      let answer;
-      try {
-        answer = { id, result: methods[method]?.(params) ?? null };
-      } catch (e) {
-        answer = { id, error: e.message };
-      }
-      setTimeout(() => this.onmessage({ data: JSON.stringify(answer) }));
+      window.calls.push({ method, params });
+      const run = () => {
+        let answer;
+        try {
+          if (window.refused[method]) throw new Error(window.refused[method]);
+          answer = { id, result: methods[method]?.(params) ?? null };
+        } catch (e) {
+          answer = { id, error: e.message };
+        }
+        setTimeout(() => this.onmessage({ data: JSON.stringify(answer) }));
+      };
+      if (window.hold.includes(method)) held.push(run);
+      else run();
     }
     close() {}
   };
@@ -107,8 +139,8 @@ test.after(async () => {
 
 const KEYS = { Tab: 9, Enter: 13, Escape: 27, ArrowDown: 40, F2: 113 };
 let pages = 0;
-/** The page at `hash` in a window `width` wide, on a stand-in hub with `data`. */
-async function open(data, { width = 1300, hash = '#/new' } = {}) {
+/** The page at `hash` in a window `width` wide, on a stand-in hub with `data`. `rows`: the conversations in the list. */
+async function open(data, { width = 1300, hash = '#/new', rows = data.runs.length } = {}) {
   const { cdp } = await start();
   const file = path.join(dir, `page-${++pages}.html`);
   const json = JSON.stringify({ settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6' }, ...data }).replace(/</g, '\\u003c');
@@ -139,12 +171,13 @@ async function open(data, { width = 1300, hash = '#/new' } = {}) {
     type: (text) => cdp.send('Input.insertText', { text }),
     /** Text an input method still composes (type() then ends it). */
     compose: (text) => cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length }),
-    async click(selector) {
+    /** `nth`: which click of a double click this is. */
+    async click(selector, nth = 1) {
       const [x, y] = await p.until(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); e?.scrollIntoView({ block: 'nearest' }); const r = e?.getBoundingClientRect(); return r?.width && [r.x + r.width / 2, r.y + r.height / 2]; })()`);
-      for (const type of ['mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+      for (const type of ['mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: nth });
     },
   };
-  await p.until(`document.querySelectorAll('.side-row').length === ${data.runs.length} && ${hash.startsWith('#/run/')} === !!document.querySelector('.topbar')`);
+  await p.until(`document.querySelectorAll('.side-row').length === ${rows} && ${hash.startsWith('#/run/')} === !!document.querySelector('.topbar')`);
   return p;
 }
 
@@ -238,6 +271,86 @@ test('進度面板記得上次的開合（桌面版和 VS Code 各自一份）�
   await p.click('.pp-head');
   await p.until('window.saved.length');
   assert.deepEqual(await p.at('window.saved'), [{ progressPanel: { vscode: false } }]);
+});
+
+/** What makes a conversation of chat() one whose workflow still works. */
+const LIVE = { status: 'running', endedAt: undefined, stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'running', rounds: [] } } };
+/** What was asked of the hub with one method, `what` taken from each call's params (`c`). */
+const asked = (method, what) => `JSON.stringify(window.calls.filter((c) => c.method === '${method}').map(({ params: c }) => ${what}))`;
+const BOX = "document.querySelector('.composer textarea')";
+const SEND = "document.querySelector('.composer .send').getAttribute('aria-label')";
+const NOTE = "document.querySelector('.dock .note.err')?.textContent";
+
+test('連按兩次 Enter，執行中的工作流只收到一次：還在送的時候輸入框照常能用，改寫過的和後來附的檔案照樣送得出去，離開再回來也不會重送；沒送成時文字留著，可以再送', onPage, async () => {
+  const p = await open({ runs: [chat('a', 'a', { run: LIVE }), chat('b', 'b')] }, { hash: '#/run/a' });
+  const said = asked('workflows.say', "[c.text, ...c.attachments.map((a) => a.name)].join(' + ')");
+  await p.at("window.hold = ['workflows.say']");
+  await p.click('.composer textarea');
+  await p.type('先看 README');
+  await p.press('Enter', 'Enter');
+  assert.equal(await p.at(said), '["先看 README"]');
+  // Attached since: it goes, without the text that is on its way. Written on: the whole of it goes, without that file.
+  await p.at("(() => { const files = new DataTransfer(); files.items.add(new File(['x'], 'b.txt')); const i = document.querySelector('.composer input[type=file]'); i.files = files.files; i.dispatchEvent(new Event('change', { bubbles: true })); })()");
+  await p.until("document.querySelector('.composer .att-size')?.textContent === '1 KB'");
+  await p.press('Enter', 'Enter');
+  await p.type('，再看 docs');
+  await p.press('Enter', 'Enter');
+  assert.equal(await p.at(said), '["先看 README"," + b.txt","先看 README，再看 docs"]');
+  // Another page looked at meanwhile: what is on its way still shows, and is still not sent again.
+  await p.at("location.hash = '#/run/b'");
+  await p.until("document.querySelector('.title-text')?.textContent === 'b'");
+  await p.at("location.hash = '#/run/a'");
+  assert.equal(await p.until(`document.querySelector('.title-text')?.textContent === 'a' && ${BOX}.value`), '先看 README，再看 docs');
+  await p.at(`${BOX}.focus()`);
+  await p.press('Enter');
+  assert.equal(await p.at(`JSON.parse(${said}).length`), 3);
+  await p.at('window.go()');
+  await p.until(`${BOX}.value === '' && !document.querySelector('.composer .att')`);
+  // Refused: the text stays, with the reason, and can be sent again.
+  await p.at("window.hold = []; window.refused['workflows.say'] = 'too late'");
+  await p.type('還有一件事');
+  await p.press('Enter');
+  assert.equal(await p.until(NOTE), 'too late');
+  await p.at("window.refused = {}");
+  await p.press('Enter');
+  await p.until(`${BOX}.value === ''`);
+  assert.deepEqual(JSON.parse(await p.at(said)).slice(3), ['還有一件事', '還有一件事']);
+});
+
+test('暫停後帶著一句話繼續也只送一次；同一顆按鈕按下去就換成別的動作，連按兩下的第二下不會按到新的那個', onPage, async () => {
+  const p = await open({ runs: [chat('a', 'a', { run: { ...LIVE, status: 'paused' } })] }, { hash: '#/run/a' });
+  const notes = asked('workflows.resume', 'c.note');
+  await p.at("window.hold = ['workflows.resume']");
+  await p.click('.composer textarea');
+  await p.type('改用表格');
+  await p.press('Enter', 'Enter');
+  await p.click('.send');
+  assert.equal(await p.at(notes), '["改用表格"]');
+  await p.at('window.go()');
+  await p.until(`${BOX}.value === ''`);
+  // It goes on, and the page has not heard of it yet: pressed again, no second call (which the hub would refuse).
+  await p.click('.send');
+  assert.equal(await p.at(`${notes} + (${NOTE} ?? '')`), '["改用表格"]');
+  await p.at("window.show('a', { status: 'running' })");
+  await p.until(`${SEND} === '暫停'`);
+  await p.click('.send', 2);
+  await p.click('.composer textarea');
+  await p.type('快一點');
+  await p.click('.send');
+  await p.until(`${SEND} === '暫停'`);
+  await p.click('.send', 2);
+  // By keyboard on the button: the cursor goes back into the box, and a second Enter there has nothing to send.
+  await p.click('.composer textarea');
+  await p.type('再快一點');
+  await p.at("document.querySelector('.send').focus()");
+  await p.press('Enter');
+  await p.until(`${BOX}.value === ''`);
+  await p.press('Enter');
+  assert.equal(await p.at(`document.activeElement === ${BOX}`), true);
+  assert.equal(await p.at(asked('workflows.say', 'c.text')), '["快一點","再快一點"]');
+  assert.equal(await p.at(asked('workflows.pause', 'c.id')), '[]');
+  await p.click('.send');
+  assert.equal(await p.until(asked('workflows.pause', 'c.id')), '["a"]', 'pressed once, it pauses');
 });
 
 const provider = (id, name, spec) => ({ spec: { id, name, ...spec }, installed: true, auth: { state: 'logged_in' } });

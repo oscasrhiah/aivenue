@@ -33,7 +33,7 @@ import { cx, duration, folderName, fullTime, modelLabel, msgTime, providerName, 
 import { Markdown } from '../components/Markdown';
 import { CopyButton } from '../components/CopyButton';
 import { headClickToggles, isFolded, previewLine, setFolded } from '../finalFold';
-import { answered, attach, dropUnsent, keepAnswer, keepUnsent, NEW_CHAT, sent, takeOut, unsentOf, useUnsent, type Pending } from '../unsent';
+import { allOnWay, answered, attach, dropUnsent, handOver, keepAnswer, keepUnsent, NEW_CHAT, sent, takeOut, unsentOf, useUnsent, type Pending } from '../unsent';
 import { ask } from '../components/Ask';
 import { RememberButton } from '../components/Memory';
 import { MsgTime } from '../components/MsgTime';
@@ -619,6 +619,7 @@ export function Composer({
   const t = useT();
   const text = useUnsent(draftKey, (u) => u.text);
   const files = useUnsent(draftKey, (u) => u.files);
+  const onWay = useUnsent(draftKey, allOnWay);
   const [dragging, setDragging] = useState(false);
   // The send button's right-click menu (a shortcut to stopping the workflow), above the button: a menu by the keyboard
   // too (Esc or Tab closes it and the focus goes back to the button); a click outside closes it.
@@ -694,8 +695,7 @@ export function Composer({
   const send = async () => {
     const ready = files.filter((f) => f.status === 'ready' && f.att).map((f) => f.att!);
     if (runState === 'running' && onSay) {
-      if (uploading || (!text.trim() && !ready.length)) return;
-      if (await onSay(text.trim(), ready)) sent(draftKey, text, files);
+      if (!uploading) await handOver(draftKey, onSay);
       return;
     }
     // Paused: Enter does what the ▶ button does (resume, with what was typed), not start a second message on this chat.
@@ -796,9 +796,22 @@ export function Composer({
             sendBtn.current = sendWrap.current?.querySelector<HTMLElement>('button.send') ?? null;
             setStopMenu(true);
           }}
+          // One button that is another one as soon as it was pressed (send, pause, resume): the second click of a double
+          // click must not press that one.
+          onClickCapture={(e) => e.detail > 1 && e.stopPropagation()}
         >
         {runState === 'running' && (text.trim() || files.some((f) => f.status === 'ready')) ? (
-          <button className="send" onClick={send} title={t('交給正在工作的 agent：它們會停下來看這則訊息，再接著做', 'Hand it to the working agents: they stop, read it and carry on')} aria-label={t('送出', 'Send')}>
+          <button
+            className="send"
+            disabled={onWay}
+            onClick={(e) => {
+              // (By keyboard: back into the box, as this button is about to be 暫停.)
+              if (!e.detail) ref.current?.focus();
+              void send();
+            }}
+            title={t('交給正在工作的 agent：它們會停下來看這則訊息，再接著做', 'Hand it to the working agents: they stop, read it and carry on')}
+            aria-label={t('送出', 'Send')}
+          >
             <Ico i={ArrowUp} size={16} />
           </button>
         ) : runState === 'running' ? (
@@ -1369,6 +1382,21 @@ export function Chat({ id }: { id?: string }) {
       hub.call('workflows.updateConfig', { id: run.id, patch: runPatch(d, run.config) }).catch((e) => setError((e as Error).message));
     }
   };
+  // Pressed again before the page shows that it goes on (a moment after the answer), it is not resumed a second time.
+  const resuming = useRef(false);
+  const resume = async (note: string): Promise<boolean> => {
+    if (!run || resuming.current) return false;
+    resuming.current = true;
+    try {
+      await hub.call('workflows.resume', { id: run.id, note });
+      setTimeout(() => (resuming.current = false), 1000);
+      return true;
+    } catch (e) {
+      resuming.current = false;
+      setError((e as Error).message);
+      return false;
+    }
+  };
   const applyNow = () => {
     if (!run) return;
     hub
@@ -1584,14 +1612,7 @@ export function Chat({ id }: { id?: string }) {
         onPause={() => run && hub.call('workflows.pause', { id: run.id }).catch((e) => setError((e as Error).message))}
         onStop={() => void stopRun()}
         unassigned={unassigned}
-        onResume={(note) =>
-          run
-            ? hub.call('workflows.resume', { id: run.id, note }).then(
-                () => true,
-                (e) => (setError((e as Error).message), false),
-              )
-            : Promise.resolve(false)
-        }
+        onResume={resume}
         onSay={(text, attachments) =>
           run
             ? hub.call('workflows.say', { id: run.id, text, attachments }).then(

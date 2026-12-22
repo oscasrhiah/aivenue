@@ -15,6 +15,8 @@ export interface Unsent {
   files: Pending[];
   /** On its way (the checks before a start take a moment): coming back meanwhile does not offer to send it again. */
   sending?: boolean;
+  /** Handed to a workflow at work and not answered yet: texts and the keys of their files (handOver). */
+  way?: { text: string; files: string[] }[];
   /** The answer begun to the conversation's open question or decision (there is one at a time), by its id. */
   answer?: { id: string; picked?: string; text?: string; num?: string };
   /** Settings chosen for this message that nothing else keeps (draftInit.ts): they come back with its text. */
@@ -58,6 +60,26 @@ export function takeOut(key: string, files: Pending[]) {
 export function sent(key: string, text: string, files: Pending[] = []) {
   keepUnsent(key, (u) => ({ text: u.text === text ? '' : u.text }));
   takeOut(key, files);
+}
+
+/** What the box holds that is not on its way to the workflow already. */
+const left = ({ text, files, way = [] }: Unsent) => ({ text: way.some((w) => w.text === text) ? '' : text, files: files.filter((f) => f.status === 'ready' && f.att && !way.some((w) => w.files.includes(f.key))) });
+
+/** Everything in the box is on its way. */
+export const allOnWay = (u: Unsent): boolean => !left(u).text.trim() && !left(u).files.length;
+
+/**
+ * Hands what is in the box to a workflow at work; the box stays usable meanwhile. What is on its way already is left out,
+ * so a second press of Enter does not give the agents the same twice, nor does one after another page was looked at.
+ */
+export async function handOver(key: string, send: (text: string, files: Attachment[]) => Promise<boolean>) {
+  const { text, files } = left(unsentOf(key));
+  if (!text.trim() && !files.length) return;
+  const mine = { text, files: files.map((f) => f.key) };
+  keepUnsent(key, (u) => ({ way: [...(u.way ?? []), mine] }));
+  const went = await send(text.trim(), files.map((f) => f.att!));
+  keepUnsent(key, (u) => ({ way: u.way?.filter((w) => w !== mine) }));
+  if (went) sent(key, text, files);
 }
 
 /**
