@@ -7883,6 +7883,36 @@ test('你先拒絕、agent 再問一次時又允許的對外動作：做完就�
   assert.deepEqual([other.deniedActions.length, first.deniedActions.length], [1, 1]);
 });
 
+test('你拒絕的發布版本或 PR：之後允許了同一個 repository 的另一個，它照樣列著，還能改成允許；內容相同的那一個才算做了', async () => {
+  for (const [kind, denied, other] of [['release', 'gh release create v2.0.0', 'gh release create v1.9.1'], ['pull_request', 'close PR #12', 'create PR "Fix the login"']]) {
+    const { orch, cwd } = setup();
+    let first;
+    /** One message that asks for these, one after another, each with your answer: its id, and what the first message then lists. */
+    const message = async (...list) => {
+      fakeAgents(orch, {
+        executor: [
+          async (o, secret) => {
+            const run = [...o.runs.values()].at(-1);
+            for (const [details, answer] of list) {
+              const said = o.callTool(secret, 'confirm_external_action', { kind, target: 'owner/repo', details });
+              o.approve(run.id, (await until(() => run.approvals?.[0])).id, answer);
+              await said;
+            }
+            await o.callTool(secret, 'submit_work', { summary: 'done' });
+          },
+        ],
+      });
+      const r = await finished(orch, orch.start(withSubs(cwd, first && { continueFrom: [...orch.runs.keys()].at(-1), goal: 'next' })).id);
+      first ??= r;
+      return [r.id, first.deniedActions.map((d) => [d.details, d.continuedIn])];
+    };
+    assert.deepEqual((await message([denied, 'deny'], [other, 'allow']))[1], [[denied, undefined]], `${kind}, in the same message`);
+    assert.deepEqual((await message([`${other}, with notes`, 'allow']))[1], [[denied, undefined]], `${kind}, in a later one`);
+    const [id, listed] = await message([denied, 'allow']);
+    assert.deepEqual(listed, [[denied, id]], `${kind}, the very same`);
+  }
+});
+
 test('停止時還沒回覆或太晚才允許的對外動作也列出；接續後回到卡片與「允許一次」，agent 再要求就接上，不再留在清單', async () => {
   const { orch, cwd } = setup();
   const got = {};

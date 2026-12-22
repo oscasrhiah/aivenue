@@ -2841,14 +2841,16 @@ export class Orchestrator {
   /**
    * An external action was allowed and is recorded as done. The same one, denied or not answered before, leaves the list of
    * those that were not done: "allow and continue" there would do it a second time. In an earlier message of the
-   * conversation its entry leads to this one instead.
+   * conversation its entry leads to this one instead. A release or a PR has only its repository as the target: described
+   * in other words it may be another one, and what was not done stays listed.
    */
   private settleDenied(run: WorkflowRun, x: { kind: string; target: string; details: string }) {
     const same = sameAsk('external_action', externalInput(x));
+    const inWords = x.kind === 'release' || x.kind === 'pull_request';
     const thread = (r: WorkflowRun) => r.config.threadId ?? r.id;
     for (const r of this.runs.values()) {
       if (thread(r) !== thread(run)) continue;
-      const list = (r.deniedActions ?? []).filter((d) => !d.continuedIn && sameAsk('external_action', externalInput({ ...d, kind: normalizeKind(d.kind) })) === same);
+      const list = (r.deniedActions ?? []).filter((d) => !d.continuedIn && (!inWords || d.details === x.details) && sameAsk('external_action', externalInput({ ...d, kind: normalizeKind(d.kind) })) === same);
       if (!list.length) continue;
       if (r === run) r.deniedActions = r.deniedActions!.filter((d) => !list.includes(d));
       else for (const d of list) d.continuedIn = run.id;
