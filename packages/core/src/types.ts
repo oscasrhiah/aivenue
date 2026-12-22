@@ -1342,6 +1342,8 @@ export interface AgentRunInfo {
   stalledAt?: number;
   /** The user closed it (a stopped or finished sub-agent hidden from the agent map). */
   closed?: boolean;
+  /** The user stopped this one (not the whole workflow). */
+  stoppedByUser?: boolean;
   /** A sub-agent its parent handed off instead of waiting for it: who takes over its result. */
   handoff?: string;
   /** What it wrote for whoever takes over its work (with its submission); `auto` when Aivenue put it together because it wrote none. */

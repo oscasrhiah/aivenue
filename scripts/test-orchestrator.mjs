@@ -2478,6 +2478,41 @@ test('按了「停止」、agent 還沒停好就關閉 Aivenue：重新開啟後
   await orch.executions.get(left.id);
 });
 
+test('你停止了 agent、還沒說接下來怎麼做就關閉 Aivenue：重新開啟後它不會自己又開始，等你按「接續」；說了之後由下一個 agent 接著做的，照常自己接續', async () => {
+  for (const [how, goesOn] of [['asked', false], ['still ending', false], ['answered', true], ['its planner stopped, the implementer goes on', true]]) {
+    const s = setup({ resumable: true });
+    const turns = [];
+    const hang = (role) => async (_o, _s, a) => (a.signal.aborted || turns.push(role), stoppedTurn(a, role));
+    const amend = how.startsWith('its planner');
+    // (A message that changes the plan: the planner updates it while the implementer stands by.)
+    const asksForPlan = async (o, secret, a) => (turns.push('executor'), a.prompt.includes('use sqlite') && (await o.callTool(secret, 'reply_user', { text: 'That changes the plan.', changes_plan: true })), stoppedTurn(a, 'executor'));
+    fakeAgents(s.orch, { planner: amend ? [defaults.planner, hang('planner')] : [defaults.planner], executor: amend ? [asksForPlan, asksForPlan, hang('executor')] : [hang('executor')] });
+    const id = s.orch.start(config(s.cwd, { verify: undefined, plan: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false }, implement: { enabled: true, author: { provider: 'fake2' }, reviewer: null, maxRounds: 1, humanGate: false } })).id;
+    const r = s.orch.runs.get(id);
+    await until(() => turns.length === 1);
+    if (amend) {
+      await s.orch.interject(id, 'use sqlite');
+      await until(() => turns.includes('planner'));
+    }
+    s.orch.stopAgent(id, Object.values(r.agents).findLast((a) => a.status === 'running').id);
+    if (how === 'asked' || how === 'answered') assert.match((await waitPending(s.orch, id)).pending.message, /沒有產出結果/);
+    if (how === 'answered') s.orch.decide(id, r.pending.id, 'retry');
+    if (goesOn) await until(() => turns.at(-1) === 'executor' && turns.length > 1 + (amend ? 2 : 0));
+    const n = reopen({ ...s, id, r }, { resumable: true });
+    turns.length = 0;
+    fakeAgents(n.orch, { executor: [hang('executor')], planner: [hang('planner')] });
+    assert.deepEqual(n.orch.autoResume(), goesOn ? [id] : [], how);
+    if (!goesOn) {
+      await new Promise((res) => setTimeout(res, 100));
+      assert.deepEqual([n.r.status, turns], ['interrupted', []], how);
+      n.orch.resumeInterrupted(id);
+    }
+    await until(() => turns.length);
+    assert.equal(turns[0], 'executor', how);
+    n.orch.cancel(id);
+  }
+});
+
 test('隔幾天重開：三天前中斷的工作流不會自己接續，兩小時前中斷的會；中斷時間是真的中斷的時候，不是重新開啟的時候', async () => {
   // A crash: the last save is all there is.
   const old = await working();

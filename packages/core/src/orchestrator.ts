@@ -902,7 +902,8 @@ export class Orchestrator {
    * ones wait for the user. Only recent interruptions (a day), the newest message of each conversation, at most three
    * resumes each, so a crash does not loop. One held up by a quota reset the user chose to wait for goes on waiting however
    * long ago that was: no agent of it starts before then. (Where only a sub-agent waits, the agent that started it would.)
-   * One opened from the older copy of its record waits for the user: what it did after that is not known.
+   * One opened from the older copy of its record waits for the user: what it did after that is not known. So does one whose
+   * agent the user had stopped without saying yet how to go on.
    */
   autoResume(): string[] {
     const latest = new Map<string, WorkflowRun>();
@@ -913,6 +914,9 @@ export class Orchestrator {
     const resumed: string[] = [];
     for (const r of latest.values()) {
       if (r.status !== 'interrupted' || !r.interruptedFrom || r.interruptedFrom === 'paused' || r.fromCopy) continue;
+      // (The main agent that ended last; one still at work was cut off with Aivenue.)
+      const last = Object.values(r.agents).filter((a) => !a.parentId && a.role !== 'compactor').sort((a, b) => (a.endedAt ?? 0) - (b.endedAt ?? 0)).at(-1);
+      if (last?.stoppedByUser) continue;
       if (!this.heldFor(r) && (now() - (r.interruptedAt ?? 0) > 24 * 3600000 || (r.resumes ?? 0) >= 3)) continue;
       try {
         this.resumeInterrupted(r.id);
@@ -2398,6 +2402,7 @@ export class Orchestrator {
     // (Pressed again while it is still ending: said once.)
     if (this.stoppedByUser.has(a.id)) return;
     this.log(run, L(`你停止了 ${this.label(a)}`, `You stopped ${this.label(a)}`), 'warn', true);
+    a.stoppedByUser = true;
     this.stopWaiting(a);
     this.touch(run);
   }
