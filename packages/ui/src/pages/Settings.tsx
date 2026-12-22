@@ -315,7 +315,8 @@ function UsageCard({ u, name, drag, caps }: { u: ProviderUsage; name: string; dr
               ? t(`來源：Codex 即時查詢，${new Date(u.official.updatedAt).toLocaleTimeString()}`, `Source: live from Codex, ${new Date(u.official.updatedAt).toLocaleTimeString()}`)
               : t(`來源：Codex 本機紀錄，最後一次執行時的狀態，${new Date(u.official.updatedAt).toLocaleString()}`, `Source: Codex local log, as of its last run, ${new Date(u.official.updatedAt).toLocaleString()}`)}
           </div>
-          {u.providerId === 'antigravity' && <AntigravityConnect connected />}
+          {/* (Not read: the sign-in may have ended, so connecting again is offered, as without any reading.) */}
+          {u.providerId === 'antigravity' && <AntigravityConnect connected={!u.officialError} />}
         </div>
       ) : u.providerId === 'antigravity' ? (
         <AntigravityConnect connected={false} error={u.officialError} />
