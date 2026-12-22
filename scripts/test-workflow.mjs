@@ -4937,6 +4937,13 @@ test('關閉前的提問：寫出幾個工作流在執行（自己等額度重�
   assert.match(q.detail, /自己接續/);
   assert.deepEqual(q.buttons, ['關閉', '取消']);
   assert.match(closeQuestion(busy, false).detail, /按「接續」才會繼續/);
+  // One that waits for a quota reset is taken up after more than a day, too; not where only a sub-agent waits.
+  const agents = { a: { id: 'a', role: 'executor' }, r: { id: 'r', role: 'adjudicator' } };
+  const waits = (agentId) => run('running', { agents, resets: { codex: { at: 5, ...(agentId ? { agentId } : {}) } }, pending: { id: 'd', auto: { at: 5, optionId: 'retry' } } });
+  const more = /等額度重置的不限一天/;
+  assert.deepEqual([[...busy, waits('a')], busy, [waits()], [waits('r')]].map((list) => more.test(closeQuestion(list, true).detail)), [true, false, false, false]);
+  assert.doesNotMatch(closeQuestion([waits('a')], false).detail, more);
+  assert.equal(closeQuestion([run('paused', { agents, resets: { codex: { at: 5, agentId: 'a' } } })], true), undefined);
   W.setLocale('en');
   try {
     assert.equal(closeQuestion([run('running')], true).message, '1 workflow is still running');
