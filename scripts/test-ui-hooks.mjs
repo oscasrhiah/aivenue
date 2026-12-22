@@ -655,6 +655,82 @@ test('執行中設定檔壞掉：用這一邊記得的內容補回來，壞檔�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+/** The presets (RunStore) and the API keys (FileSecretStore, here without encryption) on a data folder of its own. */
+async function presetsAndKeys() {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const out = await build({ stdin: { contents: "export { RunStore } from './packages/core/src/store'; export { FileSecretStore } from './packages/core/src/secrets';", resolveDir: process.cwd() }, bundle: true, platform: 'node', format: 'cjs', write: false, logLevel: 'silent' });
+  const mod = { exports: {} };
+  new Function('require', 'module', 'exports', out.outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-presets-'));
+  const at = (f) => path.join(dir, f);
+  const { RunStore, FileSecretStore } = mod.exports;
+  return { fs, dir, at, open: () => ({ store: new RunStore(dir), keys: new FileSecretStore(dir) }), kept: () => fs.readdirSync(dir).filter((f) => f.includes('.json.broken-')).sort() };
+}
+const PRESET = { id: 'p1', name: 'mine', config: {} };
+
+test('常用組合或金鑰檔讀不出來（寫到一半斷電）：不當成空的，原檔先改名留下再繼續，設定頁說得出是哪一個；沒有檔案才是第一次使用', async () => {
+  const { fs, dir, at, open, kept } = await presetsAndKeys();
+  let { store, keys } = open();
+  assert.deepEqual([store.loadPresets(), await keys.keys(), kept()], [[], [], []], 'nothing there yet: a first run, nothing to say');
+  store.savePresets([PRESET]);
+  await keys.set('apikey:claude', 'sk-1');
+  const half = {};
+  for (const f of ['presets.json', 'secrets.json']) {
+    const text = fs.readFileSync(at(f), 'utf8');
+    half[f] = text.slice(0, Math.floor(text.length / 2));
+    fs.writeFileSync(at(f), half[f]);
+  }
+  ({ store, keys } = open());
+  assert.deepEqual([store.loadPresets(), await keys.get('apikey:claude')], [[], undefined]);
+  assert.deepEqual(kept().map((f) => f.split('.broken-')[0]), ['presets.json', 'secrets.json']);
+  for (const f of kept()) assert.equal(fs.readFileSync(at(f), 'utf8'), half[f.split('.broken-')[0]], f);
+  store.savePresets([...store.loadPresets(), { ...PRESET, id: 'p2' }]);
+  await keys.set('apikey:codex', 'sk-2');
+  ({ store, keys } = open());
+  assert.deepEqual([store.loadPresets().map((p) => p.id), await keys.get('apikey:codex'), kept().length], [['p2'], 'sk-2', 2]);
+  // Whole JSON, but not what it should be; and one that an editor saved with a byte order mark.
+  fs.writeFileSync(at('presets.json'), '{"id":"p1"}');
+  fs.writeFileSync(at('secrets.json'), '["sk"]');
+  assert.deepEqual([store.loadPresets(), await keys.keys(), kept().length], [[], [], 4]);
+  fs.writeFileSync(at('presets.json'), '\uFEFF' + JSON.stringify([PRESET]));
+  assert.deepEqual([store.loadPresets().map((p) => p.id), kept().length], [['p1'], 4]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('常用組合或金鑰檔暫時讀不到（被別的程式占用）：存檔時報錯並說明，不會把它當成空的蓋掉；放開之後照樣讀得到、存得進去', async () => {
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { fs, dir, at, open, kept } = await presetsAndKeys();
+  const { store, keys } = open();
+  store.savePresets([PRESET]);
+  await keys.set('apikey:claude', 'sk-1');
+  const before = ['presets.json', 'secrets.json'].map((f) => fs.readFileSync(at(f), 'utf8'));
+  const { readFileSync } = nfs;
+  // `busy`: how many more times they cannot be read.
+  let busy = Infinity;
+  nfs.readFileSync = (file, ...rest) => {
+    if (/(presets|secrets)\.json$/.test(String(file)) && busy-- > 0) throw Object.assign(new Error(`EBUSY: resource busy or locked, open '${file}'`), { code: 'EBUSY' });
+    return readFileSync(file, ...rest);
+  };
+  try {
+    // The hub reads them, changes them and saves them.
+    assert.throws(() => store.savePresets(store.loadPresets().concat({ ...PRESET, id: 'p2' })), /presets\.json.*EBUSY/);
+    await assert.rejects(keys.set('apikey:codex', 'sk-2'), /secrets\.json.*EBUSY/);
+    await assert.rejects(keys.delete('apikey:claude'), /secrets\.json.*EBUSY/);
+    // Only looked at: as if there were none, as before.
+    assert.deepEqual([await keys.get('apikey:claude'), await keys.keys()], [undefined, []]);
+    // Held for a moment only (a virus scanner): nothing to notice.
+    busy = 2;
+    await keys.set('apikey:codex', 'sk-2');
+  } finally {
+    nfs.readFileSync = readFileSync;
+  }
+  assert.deepEqual([fs.readFileSync(at('presets.json'), 'utf8'), kept()], [before[0], []]);
+  assert.deepEqual([store.loadPresets().map((p) => p.id), (await keys.keys()).sort(), await keys.get('apikey:claude')], [['p1'], ['apikey:claude', 'apikey:codex'], 'sk-1']);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('用量檔被另一個程序一直鎖著：這一邊不會每秒都卡住等鎖；數字留在記憶體，鎖放開後一起存進去', { exclusive: true }, async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');

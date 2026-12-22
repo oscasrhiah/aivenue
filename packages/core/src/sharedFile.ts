@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { L } from './i18n';
 
 /**
  * Write a file whole or not at all: to a temporary one beside it, onto the disk, then renamed over it. Cut off at any
@@ -88,8 +89,49 @@ function startedAt(pid: number, timeout: number): number | undefined {
   }
 }
 
-/** What a file holds that is not the JSON object it should be (cut short, or something else written into it). */
+/** What a file holds that is not the JSON it should be (cut short, or something else written into it). */
 const BROKEN = Symbol('broken');
+
+export const isObject = (v: unknown): boolean => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/** What a JSON file holds: undefined when there is none yet, BROKEN when it is not `ok`. Throws when it cannot be read. */
+function readJson<T>(file: string, ok: (v: unknown) => boolean): T | undefined | typeof BROKEN {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw e;
+  }
+  try {
+    // (An editor may have put a byte order mark in front.)
+    const v: unknown = JSON.parse(text.replace(/^\uFEFF/, ''));
+    if (ok(v)) return v as T;
+  } catch {
+    // cut short
+  }
+  return BROKEN;
+}
+
+/**
+ * The content of a JSON file that is written whole and without a lock (the presets, the API keys); undefined when there
+ * is none yet. A damaged one is set aside first, so that what is saved next is not written over it. One that cannot be
+ * read is not an empty one: it throws, and whoever was about to save leaves the file as it is.
+ */
+export function readWhole<T>(file: string, ok: (v: unknown) => boolean): T | undefined {
+  // (Looked at again for a moment: another program may just hold it, or an older version be half way through writing it.)
+  for (let left = 5; ; left--) {
+    try {
+      const v = readJson<T>(file, ok);
+      if (v !== BROKEN) return v;
+      if (!left) return void setAside(file);
+    } catch (e) {
+      const why = (e as NodeJS.ErrnoException).code ?? (e as Error).message;
+      if (!left) throw new Error(L(`現在讀不到 ${path.basename(file)}（${why}），可能有別的程式正在使用。為了不蓋掉裡面的內容，沒有儲存，請稍後再試`, `${path.basename(file)} cannot be read right now (${why}); another program may be using it. Nothing was saved, so that what it holds is not lost: try again later`));
+    }
+    pause(40);
+  }
+}
 
 /**
  * One JSON file that two hubs keep: the app's and the VS Code one run at the same time on one data folder, each with its
@@ -200,23 +242,8 @@ export class SharedJson<T extends object> {
     }
   }
 
-  /** What is stored; undefined when there is no file yet. */
-  private read(): Partial<T> | undefined | typeof BROKEN {
-    let text: string;
-    try {
-      text = fs.readFileSync(this.file, 'utf8');
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-      throw e;
-    }
-    try {
-      // (An editor may have put a byte order mark in front.)
-      const v: unknown = JSON.parse(text.replace(/^\uFEFF/, ''));
-      if (v && typeof v === 'object' && !Array.isArray(v)) return v as Partial<T>;
-    } catch {
-      // cut short
-    }
-    return BROKEN;
+  private read() {
+    return readJson<Partial<T>>(this.file, isObject);
   }
 
   private fileStamp(): string {

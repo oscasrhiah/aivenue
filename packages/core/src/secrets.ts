@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { writeAtomic } from './sharedFile';
+import { isObject, readWhole, writeAtomic } from './sharedFile';
 
 /** Where API keys live. Shells provide an OS-backed implementation (Electron safeStorage, VS Code SecretStorage). */
 export interface SecretStore {
@@ -27,9 +27,15 @@ export class FileSecretStore implements SecretStore {
     this.file = path.join(dataDir, codec ? 'secrets.enc.json' : 'secrets.json');
   }
 
+  /** Before a change. Throws when the file cannot be read now: saving would write over every other key. */
   private read(): Record<string, string> {
+    return readWhole<Record<string, string>>(this.file, isObject) ?? {};
+  }
+
+  /** To look a key up: none for now when the file cannot be read. */
+  private look(): Record<string, string> {
     try {
-      return JSON.parse(fs.readFileSync(this.file, 'utf8'));
+      return this.read();
     } catch {
       return {};
     }
@@ -49,7 +55,7 @@ export class FileSecretStore implements SecretStore {
   }
 
   async get(key: string) {
-    const v = this.read()[key];
+    const v = this.look()[key];
     if (v === undefined) return undefined;
     try {
       return this.dec(v);
@@ -71,6 +77,6 @@ export class FileSecretStore implements SecretStore {
   }
 
   async keys() {
-    return Object.keys(this.read());
+    return Object.keys(this.look());
   }
 }

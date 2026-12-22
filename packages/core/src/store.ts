@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { L } from './i18n';
 import { trackWaiting } from './promptStats';
-import { setAside, writeAtomic } from './sharedFile';
+import { readWhole, setAside, writeAtomic } from './sharedFile';
 import type { AgentEvent, RunHost, WorkflowPreset, WorkflowRun, WorkflowSummary } from './types';
 import { requestContext } from './windows';
 
@@ -379,12 +379,9 @@ export class RunStore {
     return { id: run.id, threadId: run.config.threadId ?? run.id, replacedBy: run.replacedBy, title: run.config.title, status: run.status, createdAt: run.createdAt, updatedAt: run.updatedAt, cwd: run.worktree?.origCwd ?? run.config.cwd, ...(waiting ? { waiting } : {}), ...(run.worktree?.state === 'active' ? { copyLeft: true } : {}) };
   }
 
+  /** Throws when they cannot be read now (readWhole). */
   loadPresets(): WorkflowPreset[] {
-    try {
-      return JSON.parse(fs.readFileSync(this.presetsFile, 'utf8'));
-    } catch {
-      return [];
-    }
+    return readWhole<WorkflowPreset[]>(this.presetsFile, Array.isArray) ?? [];
   }
 
   savePresets(presets: WorkflowPreset[]): void {
