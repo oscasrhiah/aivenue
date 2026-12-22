@@ -2498,7 +2498,7 @@ test('你停止了 agent、還沒說接下來怎麼做就關閉 Aivenue：重新
     if (how === 'asked' || how === 'answered') assert.match((await waitPending(s.orch, id)).pending.message, /沒有產出結果/);
     if (how === 'answered') s.orch.decide(id, r.pending.id, 'retry');
     if (goesOn) await until(() => turns.at(-1) === 'executor' && turns.length > 1 + (amend ? 2 : 0));
-    const n = reopen({ ...s, id, r }, { resumable: true });
+    let n = reopen({ ...s, id, r }, { resumable: true });
     turns.length = 0;
     fakeAgents(n.orch, { executor: [hang('executor')], planner: [hang('planner')] });
     assert.deepEqual(n.orch.autoResume(), goesOn ? [id] : [], how);
@@ -2506,6 +2506,11 @@ test('你停止了 agent、還沒說接下來怎麼做就關閉 Aivenue：重新
       await new Promise((res) => setTimeout(res, 100));
       assert.deepEqual([n.r.status, turns], ['interrupted', []], how);
       n.orch.resumeInterrupted(id);
+      // 「接續」 says how to go on: closed again before an agent has begun, it resumes by itself.
+      n = reopen(n, { resumable: true });
+      assert.deepEqual(turns, [], how);
+      fakeAgents(n.orch, { executor: [hang('executor')] });
+      assert.deepEqual(n.orch.autoResume(), [id], how);
     }
     await until(() => turns.length);
     assert.equal(turns[0], 'executor', how);

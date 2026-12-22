@@ -871,6 +871,8 @@ export class Orchestrator {
     run.lastProgressAt = now();
     run.stoppedAt = undefined;
     run.stopAsked = undefined;
+    // (An agent the user stopped: this says how to go on.)
+    for (const a of Object.values(run.agents)) delete a.stoppedByUser;
     if (stopped) this.reopenApprovals(run);
     // What a sub-agent waited for counts until then only: the agent that started it goes on now. (Nor is a ruling waited for.)
     if (!held) for (const r of Object.values(run.resets ?? {})) delete r.agentId;
@@ -6986,8 +6988,8 @@ export class Orchestrator {
       const dec = stopped() ? { optionId: 'stop' } : await this.askOnce(run, stage, message, all, allowText, question, info);
       if (dec.optionId !== 'pause') return dec;
       const retry = options.some((o) => o.id === 'retry');
-      // (Asked again, the question has nobody to give these words to: the next agent gets them, as resume() sees to for its own.)
-      // (A main agent's words, these and what 「繼續」 comes with, are kept with the run. A sub-agent that is tried again takes its own.)
+      // These words wait with the run for the next main agent, as those 「繼續」 comes with do (resume). A sub-agent that is
+      // tried again takes its own.
       const own = retry && info?.parentId;
       if (!own) this.tellNext(run, dec.text);
       this.pause(run.id);
