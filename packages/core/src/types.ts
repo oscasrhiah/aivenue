@@ -1556,6 +1556,11 @@ export interface HumanDecision {
    * "answer" is the user's own answer instead of the listed ones (its text is required). Sent with a button.
    */
   question?: boolean;
+  /**
+   * Not a question for the user: Aivenue picks this option itself at this time (going on after a quota reset, as the
+   * user chose). The other options can still be picked before.
+   */
+  auto?: { at: number; optionId: string };
 }
 
 /** "incomplete": it ended (a limit, or the user stopped retrying) without meeting the goal — never reported as done. */
@@ -1823,6 +1828,8 @@ export interface WorkflowSummary {
    * waits) or another decision. The chat list says it in the same word as the chat's header.
    */
   waiting?: 'question' | 'approval' | 'decision';
+  /** It waits for a quota reset and goes on by itself then (nothing for the user to do). */
+  resumesAt?: number;
   /** Its record cannot be read: the folder its files are in. There is no workflow to get, only this entry. */
   damaged?: string;
   /** Its isolated copy was not applied, kept or discarded yet: deleting the conversation removes it too. */
