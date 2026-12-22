@@ -1549,8 +1549,8 @@ export interface WorkflowRun {
   id: string;
   /** The hub that started it (absent: saved before hosts were told apart, so the app's). Only that hub lists it. */
   host?: RunHost;
-  /** Time spent waiting on the user (decisions, approvals, pauses), for the cost breakdown (A2). */
-  timing?: { waitingMs: number; waitingSince?: number };
+  /** Time spent waiting on the user (decisions, approvals, pauses), for the cost breakdown (A2); idleMs: time it lay interrupted or stopped before it was resumed, which counts as neither working nor waiting. */
+  timing?: { waitingMs: number; waitingSince?: number; idleMs?: number };
   /** The project memory this workflow uses (docs/memory-phase1.md). */
   projectMemory?: RunMemory;
   config: WorkflowConfig;
@@ -1617,6 +1617,8 @@ export interface WorkflowRun {
   /** What it was doing when Aivenue closed (it is `interrupted` now), and when. */
   interruptedFrom?: 'running' | 'paused' | 'waiting_human';
   interruptedAt?: number;
+  /** Saved as Aivenue closed while it was still going: when that was. The next start makes it interruptedAt. */
+  stoppedAt?: number;
   /** Times it was resumed after an interruption. */
   resumes?: number;
   /**

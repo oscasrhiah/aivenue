@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { trackWaiting } from './promptStats';
 import { writeAtomic } from './sharedFile';
 import type { AgentEvent, RunHost, WorkflowPreset, WorkflowRun, WorkflowSummary } from './types';
 import { requestContext } from './windows';
@@ -21,6 +22,24 @@ const SAFE_ID = /^[A-Za-z0-9][\w-]{0,79}$/;
 const isInside = (parent: string, child: string) => {
   const rel = path.relative(path.resolve(parent), path.resolve(child));
   return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+};
+
+/** The workflow a run.json holds; undefined when the text is damaged (cut short, or no workflow). */
+function parseRun(text: string): WorkflowRun | undefined {
+  try {
+    const v: unknown = JSON.parse(text);
+    return isRun(v) ? v : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const readText = (file: string) => {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return '';
+  }
 };
 
 /** Persists workflow runs (run.json) and per-agent event logs (events/<agentId>.jsonl). */
@@ -54,6 +73,11 @@ export class RunStore {
     return path.join(this.runsDir, id);
   }
 
+  /** Whether a run just saved can be read back (the dry run's check). Reads that one file and changes nothing. */
+  readable(id: string): boolean {
+    return parseRun(readText(path.join(this.runDir(id), 'run.json')))?.id === id;
+  }
+
   loadAll(): WorkflowRun[] {
     const out: WorkflowRun[] = [];
     for (const id of fs.readdirSync(this.runsDir)) {
@@ -71,10 +95,14 @@ export class RunStore {
         if (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human') {
           // Kept so it can be resumed where it stopped (by itself, or when the user continues a paused one).
           run.interruptedFrom = run.status;
-          run.interruptedAt = Date.now();
+          // When Aivenue closed; after a crash, its last save is the nearest there is.
+          run.interruptedAt = run.stoppedAt ?? run.updatedAt;
+          run.stoppedAt = undefined;
           run.status = 'interrupted';
           run.pending = undefined;
-          for (const a of Object.values(run.agents)) if (a.status === 'running' || a.status === 'paused' || a.status === 'queued') Object.assign(a, { status: 'cancelled', waiting: undefined, activity: undefined, endedAt: a.endedAt ?? run.updatedAt });
+          // What it waited for from the user until then counts as waiting; the time it was closed does not.
+          trackWaiting({ ...run, approvals: undefined }, run.interruptedAt);
+          for (const a of Object.values(run.agents)) if (a.status === 'running' || a.status === 'paused' || a.status === 'queued') Object.assign(a, { status: 'cancelled', waiting: undefined, activity: undefined, endedAt: a.endedAt ?? run.interruptedAt });
           this.saveNow(run);
         }
         out.push(run);

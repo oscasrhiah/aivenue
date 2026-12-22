@@ -1696,6 +1696,108 @@ test('已停止的工作流（例如舊版關閉時存成已取消）可以從�
   assert.throws(() => second.orch.resumeInterrupted(id));
 });
 
+/** A workflow whose implementer never ends (Aivenue is closed, or crashes, while it works). */
+async function working(o = {}, over = {}) {
+  const s = setup(o);
+  let started;
+  const going = new Promise((r) => (started = r));
+  fakeAgents(s.orch, {
+    executor: [
+      async (_orch, _secret, a) => {
+        started();
+        await new Promise((res) => a.signal?.addEventListener('abort', res));
+        return { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: 'Cancelled' };
+      },
+    ],
+  });
+  const id = s.orch.start(config(s.cwd, { verify: undefined, plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false }, ...over })).id;
+  await going;
+  s.orch.d.store.saveNow(s.orch.runs.get(id));
+  const file = path.join(s.orch.d.store.dirOf(id), 'run.json');
+  return { ...s, id, file, disk: () => JSON.parse(fs.readFileSync(file, 'utf8')), put: (patch) => fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), ...patch })) };
+}
+const HOUR = 3600000;
+
+test('隔幾天重開：三天前中斷的工作流不會自己接續，兩小時前中斷的會；中斷時間是真的中斷的時候，不是重新開啟的時候', async () => {
+  // A crash: the last save is all there is.
+  const old = await working();
+  const at = Date.now() - 72 * HOUR;
+  old.put({ createdAt: at - 2 * HOUR, updatedAt: at });
+  const again = setup({ dir: old.dir });
+  assert.equal(again.orch.runs.get(old.id).status, 'interrupted');
+  assert.equal(again.orch.runs.get(old.id).interruptedAt, at);
+  assert.deepEqual(again.orch.autoResume(), []);
+  // Opened once more: still the same time (this start did not become the interruption).
+  assert.equal(setup({ dir: old.dir }).orch.runs.get(old.id).interruptedAt, at);
+
+  const recent = await working();
+  recent.put({ updatedAt: Date.now() - 2 * HOUR });
+  const next = setup({ dir: recent.dir });
+  fakeAgents(next.orch, {});
+  assert.deepEqual(next.orch.autoResume(), [recent.id]);
+  const r = await settle(next.orch, recent.id);
+  assert.equal(r.status, 'completed', r.error);
+});
+
+test('安靜等了兩天的工作流（例如等額度重置），剛剛才正常關閉：重新開啟時照樣自己接續；接續後再當掉，用最後存檔的時間，不沿用上次關閉的時間', async () => {
+  const first = await working();
+  const run = first.orch.runs.get(first.id);
+  run.updatedAt = Date.now() - 48 * HOUR;
+  const before = Date.now();
+  first.orch.suspendAll();
+  const second = setup({ dir: first.dir });
+  const loaded = second.orch.runs.get(first.id);
+  assert.ok(loaded.interruptedAt >= before, 'interrupted when Aivenue closed');
+  let cut;
+  const hung = new Promise((r) => (cut = r));
+  fakeAgents(second.orch, { executor: [async () => (cut(), await new Promise(() => {}))] });
+  assert.deepEqual(second.orch.autoResume(), [first.id]);
+  await hung;
+  // Then a crash, found three days after the last save.
+  second.orch.d.store.saveNow(loaded);
+  const at = Date.now() - 72 * HOUR;
+  first.put({ updatedAt: at });
+  const third = setup({ dir: first.dir });
+  assert.equal(third.orch.runs.get(first.id).interruptedAt, at);
+  assert.deepEqual(third.orch.autoResume(), []);
+});
+
+test('關著的時間不算工作時間：十小時後接續的工作流，耗時與等待時間都不含那十小時，也不會因為時間上限馬上被停', async () => {
+  const first = await working({}, { limits: { enabled: true, maxMinutes: 60, noProgressMinutes: 30 } });
+  // Ten minutes in, waiting for the user since the last five, when Aivenue closed ten hours ago.
+  const closed = Date.now() - 10 * HOUR;
+  first.put({ createdAt: closed - 10 * 60000, updatedAt: closed, lastProgressAt: closed, timing: { waitingMs: 0, waitingSince: closed - 5 * 60000 } });
+  const { orch } = setup({ dir: first.dir });
+  const minutes = () => {
+    const c = orch.costOf(first.id);
+    return [Math.round(c.wallMs / 60000), Math.round(c.waitingMs / 60000)];
+  };
+  assert.deepEqual(minutes(), [10, 5], 'while it lies interrupted');
+  let cut;
+  const hung = new Promise((r) => (cut = r));
+  fakeAgents(orch, { executor: [async () => (cut(), await new Promise(() => {}))] });
+  orch.resumeInterrupted(first.id);
+  await hung;
+  assert.deepEqual(minutes(), [10, 5], 'and once it goes on');
+  const run = orch.runs.get(first.id);
+  orch.watch(run);
+  assert.equal(run.pending, undefined, 'not asked about "no progress" for the hours it was closed');
+  assert.equal(orch.incompleteWhy.get(first.id), undefined, 'the time limit counts the time it ran');
+  // Its own time still counts: an hour more and the limit is reached.
+  run.createdAt -= HOUR;
+  orch.watch(run);
+  assert.match(orch.incompleteWhy.get(first.id), /time limit/);
+});
+
+test('試跑只讀回自己那一份紀錄：其他正在跑的工作流在硬碟上不會被標成已中斷', async () => {
+  const other = await working();
+  const dry = await settle(other.orch, other.orch.start(config(other.cwd, { dryRun: true })).id);
+  assert.equal(dry.status, 'completed', dry.error);
+  assert.ok(dry.preflight.some((p) => p.area === 'recovery' && p.level === 'ok' && /重新載入|reloaded/.test(p.message)));
+  assert.equal(other.disk().status, 'running');
+  other.orch.cancel(other.id);
+});
+
 test('出問題時的詢問可以暫停工作流；按繼續就重試', async () => {
   const { orch, cwd } = setup();
   fakeAgents(orch, { executor: [{ error: "You've hit your 5-hour limit · resets 7:30pm (UTC) (exit code 1)" }, { error: 'still limited (exit code 1)' }, defaults.executor] });

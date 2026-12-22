@@ -1460,8 +1460,10 @@ export function Chat({ id }: { id?: string }) {
   // How long it ran (to its end, or so far), in words; when it started and ended in the tooltip. An interrupted one (the
   // app closed while it ran) counts to when it was interrupted, never on to now.
   const end = run ? (run.endedAt ?? (run.status === 'interrupted' ? (run.interruptedAt ?? run.updatedAt) : undefined)) : undefined;
-  const took = run ? duration(t, run.createdAt, end, 1) : '';
-  const tookS = run ? Math.max(0, Math.round(((end ?? Date.now()) - run.createdAt) / 1000)) : 0;
+  // (Less the time it lay interrupted or stopped before it was resumed.)
+  const began = run ? run.createdAt + (run.timing?.idleMs ?? 0) : 0;
+  const took = run ? duration(t, began, end, 1) : '';
+  const tookS = run ? Math.max(0, Math.round(((end ?? Date.now()) - began) / 1000)) : 0;
   const when = run
     ? end
       ? run.endedAt

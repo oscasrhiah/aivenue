@@ -75,7 +75,7 @@ import { classifyFailure, recoveryFor } from './failures';
 import { exportBundle, distilProjectSkill, projectSkillsDir } from './bundle';
 import { exportRunPdf } from './runReport';
 import { skillsReminder } from './capabilities';
-import { addObserved, addTurn, costBreakdown, promptTurn, roleParts, trackWaiting } from './promptStats';
+import { addObserved, addTurn, costBreakdown, promptTurn, roleParts, startedAt, trackWaiting } from './promptStats';
 import { memoryContentDigest, MemoryStore, type MemoryCandidate, type MemoryPatch } from './memoryStore';
 import { findProject, listProjects, relinkProject, resolveProject } from './memoryProject';
 import { fingerprint, recordEvent, stateDetail, WHOLE_CHECKOUT } from './memoryVerify';
@@ -674,6 +674,11 @@ export class Orchestrator {
     const wasStopped = !!stopped;
     const from = this.resumePoint(run);
     if (!from) throw new Error(L('這個工作流沒有可以接續的階段，請送出新訊息接著做', 'There is no stage to resume; send a new message to go on'));
+    // The time since is not time it worked, nor time without progress.
+    const idle = Math.max(0, now() - ((stopped ? run.endedAt : run.interruptedAt) ?? now()));
+    run.timing = { ...(run.timing ?? { waitingMs: 0 }), idleMs: (run.timing?.idleMs ?? 0) + idle };
+    run.lastProgressAt = now();
+    run.stoppedAt = undefined;
     run.status = 'running';
     run.endedAt = undefined;
     run.error = undefined;
@@ -1869,8 +1874,7 @@ export class Orchestrator {
   private dryRun(run: WorkflowRun) {
     run.dryRun = true;
     this.d.store.saveNow(run);
-    const back = this.d.store.loadAll().find((r) => r.id === run.id);
-    (run.preflight ??= []).push(back ? { level: 'ok', area: 'recovery', message: L('存檔後可重新載入（中斷可恢復）', 'Saved and reloaded (an interruption can be recovered)') } : { level: 'error', area: 'recovery', message: L('存檔後無法重新載入', 'The run could not be reloaded after saving') });
+    (run.preflight ??= []).push(this.d.store.readable(run.id) ? { level: 'ok', area: 'recovery', message: L('存檔後可重新載入（中斷可恢復）', 'Saved and reloaded (an interruption can be recovered)') } : { level: 'error', area: 'recovery', message: L('存檔後無法重新載入', 'The run could not be reloaded after saving') });
     const stages = run.config.review ? [L('只做獨立審查，不實作', 'independent review only, no implementation')] : [run.config.plan.enabled && L('撰寫計畫、審查計畫', 'plan, plan review'), run.config.implement.enabled && L('實作、審查程式碼', 'implement, code review'), run.config.verify?.enabled && L(`目標驗收，由${run.config.verify.by === 'planner' ? '計畫者' : '獨立驗收者'}進行`, `goal verification by the ${run.config.verify.by === 'planner' ? 'planner' : 'independent verifier'}`)].filter(Boolean);
     this.log(run, L(`試跑：流程依序是 ${stages.join('，再')}`, `Dry run, in order: ${stages.join('; then ')}`), 'info', true);
     if (run.config.verify?.enabled) {
@@ -2458,12 +2462,15 @@ export class Orchestrator {
 
   /**
    * App shutdown (an update, a reload of VS Code): workflows still running, paused or waiting for an answer are saved as
-   * they are, so the next start can go on with them (running ones by themselves, paused ones when the user continues);
-   * only then are their agents stopped, without that being saved as a cancel.
+   * they are, with the time, so the next start can go on with them (running ones by themselves, paused ones when the user
+   * continues); only then are their agents stopped, without that being saved as a cancel.
    */
   suspendAll(): void {
     const live = [...this.runs.values()].filter((r) => r.status === 'running' || r.status === 'paused' || r.status === 'waiting_human');
-    for (const r of live) this.d.store.saveNow(r);
+    for (const r of live) {
+      r.stoppedAt = now();
+      this.d.store.saveNow(r);
+    }
     this.d.store.freeze([...this.runs.values()]);
     for (const r of live) this.cancel(r.id);
   }
@@ -2826,7 +2833,7 @@ export class Orchestrator {
   /** One more fix / re-plan cycle; stops the run as incomplete when a limit is reached. */
   private nextCycle(run: WorkflowRun) {
     run.cycles = (run.cycles ?? 0) + 1;
-    const hit = limitHit(run.config.limits, { startedAt: run.createdAt, now: now(), costUsd: this.runCost(run), cycles: run.cycles });
+    const hit = limitHit(run.config.limits, { startedAt: startedAt(run), now: now(), costUsd: this.runCost(run), cycles: run.cycles });
     if (hit) throw new Incomplete(hit);
     this.touch(run);
   }
@@ -5595,7 +5602,7 @@ export class Orchestrator {
     void this.adoptGpuJobs(run).catch(() => undefined);
     const lim = run.config.limits;
     // Time and cost: the run stops as incomplete (a cycle limit is checked between cycles).
-    const hit = run.status !== 'paused' ? limitHit(lim ? { ...lim, maxCycles: undefined } : undefined, { startedAt: run.createdAt, now: now(), costUsd: this.runCost(run), cycles: 0 }) : undefined;
+    const hit = run.status !== 'paused' ? limitHit(lim ? { ...lim, maxCycles: undefined } : undefined, { startedAt: startedAt(run), now: now(), costUsd: this.runCost(run), cycles: 0 }) : undefined;
     if (hit) {
       this.incompleteWhy.set(run.id, hit);
       this.cancel(run.id);
