@@ -67,6 +67,7 @@ const bundled = await build({
       export { ownUserWords, conversationUserWords, carryUserWords, earlierUserWordsBlock, userWordsTopic } from './packages/core/src/userWords';
       export * as Nul from './packages/core/src/nulFiles';
       export * as Copy from './packages/core/src/worktree';
+      export { applyWorktree } from './packages/core/src/applyCopy';
       export * as End from './packages/core/src/endProcesses';
       export { spawnCli } from './packages/core/src/proc';
       export { killPid } from './packages/core/src/resources';
@@ -2661,7 +2662,7 @@ test('叫 nul 的檔案不會擋住隔離副本：專案裡原有的不帶過去
     // In an ignored folder too: git does not add it, but cannot remove the folder with it.
     fs.mkdirSync(path.join(wt.path, 'build'));
     put('left by 2>nul', wt.path, 'build', 'NUL');
-    await W.Copy[action](wt);
+    await (W.Copy[action] ?? W.applyWorktree)(wt);
     assert.equal(fs.existsSync(wt.path), false, action);
     assert.equal(fs.readFileSync(path.toNamespacedPath(path.join(repo, 'nul')), 'utf8'), 'mine', action);
     assert.equal(git('worktree', 'list').trim().split('\n').length, 1, action);

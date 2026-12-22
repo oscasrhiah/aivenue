@@ -174,11 +174,11 @@ test('副本等著的時候你也改了同一個檔案：不同地方就合在�
 
 test('git 沒有收進去的成果不會跟著副本消失：被 .gitignore 排除的、agent 自己建立的 git 專案裡的，套用時一起帶過來，看差異也列出來；專案已有同名的不蓋掉，另外放著；保留成分支時也另外放著', async () => {
   for (const action of ['applyWorktree', 'keepWorktree']) {
-    const p = project({ '.gitignore': '*.db\n.env\nresults/\n', 'train.py': 'one\n' });
+    const p = project({ '.gitignore': '*.db\n.env\nresults/\ntarget/\n', 'train.py': 'one\n' });
     const { cwd } = p;
     write(cwd, { '.env': 'KEY=mine\n' });
     const wt = await copyOf(p);
-    write(wt.path, { 'train.py': 'two\n', 'app.db': 'rows', 'results/model.bin': 'three hours', '.env': 'KEY=agent\n', 'web/package.json': '{}\n', 'web/src/index.js': 'x\n' });
+    write(wt.path, { 'train.py': 'two\n', 'app.db': 'rows', 'results/model.bin': 'three hours', '.env': 'KEY=agent\n', 'target/CACHEDIR.TAG': 'Signature: 8a477f597d28d172789f06886806bc55\n', 'target/debug/x.o': 'x', 'web/package.json': '{}\n', 'web/src/index.js': 'x\n' });
     git(path.join(wt.path, 'web'), 'init', '-q');
     git(path.join(wt.path, 'web'), 'add', '-A');
     git(path.join(wt.path, 'web'), 'commit', '-q', '-m', 'by a generator');
@@ -190,7 +190,7 @@ test('git 沒有收進去的成果不會跟著副本消失：被 .gitignore 排�
     const web = { 'web/package.json': '{}\n', 'web/src/index.js': 'x\n', 'web/src/more.js': 'not committed\n' };
     assert.equal(fs.existsSync(wt.path), false);
     if (action === 'applyWorktree') {
-      assert.deepEqual(filesIn(cwd), { '.env': 'KEY=mine\n', '.gitignore': '*.db\n.env\nresults/\n', 'app.db': 'rows', 'results/model.bin': 'three hours', 'train.py': 'two\n', ...web });
+      assert.deepEqual(filesIn(cwd), { '.env': 'KEY=mine\n', '.gitignore': '*.db\n.env\nresults/\ntarget/\n', 'app.db': 'rows', 'results/model.bin': 'three hours', 'train.py': 'two\n', ...web });
       assert.match(note, /看不到的 2 個檔案也帶過來了：app\.db、results\/model\.bin。.*沒有蓋掉：\.env。/);
       assert.equal(fs.readFileSync(path.join(left, '.env'), 'utf8'), 'KEY=agent\n');
     } else {

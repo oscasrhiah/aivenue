@@ -6,6 +6,8 @@ import { L } from './i18n';
 import { changedSubmodules, extraFiles, git, leftNote, moveAway, named, readyToStore, removeWorktree, safeGit, stageAll, type Worktree } from './worktree';
 
 const fsp = fs.promises;
+/** Whether both files hold the same. */
+const alike = async (a: string, b: string) => (await fsp.stat(a)).size === (await fsp.stat(b)).size && (await fsp.readFile(a)).equals(await fsp.readFile(b));
 const NONE = '000000';
 const SUBMODULE = '160000';
 
@@ -68,7 +70,7 @@ export async function applyWorktree(wt: Worktree, done?: (note: string) => void 
       for (const p of extra) {
         const mine = await lstat(path.join(wt.repo, p));
         if (!mine) steps.push({ path: p, ready: await stageFile(path.join(wt.path, p), stage) });
-        else if (!mine.isFile() || !(await fsp.readFile(path.join(wt.repo, p))).equals(await fsp.readFile(path.join(wt.path, p)))) kept.push(p);
+        else if (!mine.isFile() || !(await alike(path.join(wt.repo, p), path.join(wt.path, p)))) kept.push(p);
       }
       await swap(wt.repo, steps, stage);
       return steps;

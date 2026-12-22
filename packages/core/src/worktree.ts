@@ -230,15 +230,18 @@ export async function readyToStore(wt: Pick<Worktree, 'path' | 'repo' | 'filters
 /**
  * Files in the copy that git does not list: left out by .gitignore, or in a repository an agent made there. The copy
  * began without any, so a workflow made them, and its list of files names them. Paths from the copy's top, with "/".
- * (`env`: the index to go by. As in that list, no dependency folders, and nothing inside the project's submodules.)
+ * (`env`: the index to go by. As in that list, no dependency folders; nothing inside the project's submodules; and no
+ * folder that says of itself that it is a cache, with a CACHEDIR.TAG: Cargo's target, pytest's, mypy's.)
  */
 export async function extraFiles(wt: Pick<Worktree, 'path' | 'baseCommit'>, env?: Record<string, string>): Promise<string[]> {
   const [listed, began] = await Promise.all([git(wt.path, ['ls-files', '-z'], { env }), git(wt.path, ['ls-tree', '-r', '-z', wt.baseCommit])]);
   const same = process.platform === 'win32' ? (p: string) => p.toLowerCase() : (p: string) => p;
   const known = new Set(listed.split('\0').map(same));
   const submodules = began.split('\0').filter((l) => l.startsWith('160000 ')).map((l) => `${l.slice(l.indexOf('\t') + 1)}/`);
-  return [...snapshot(wt.path, Infinity).files.keys()]
-    .map((p) => (path.sep === '\\' ? p.replace(/\\/g, '/') : p))
+  const files = [...snapshot(wt.path, Infinity).files.keys()].map((p) => (path.sep === '\\' ? p.replace(/\\/g, '/') : p));
+  const caches = files.filter((p) => p.endsWith('/CACHEDIR.TAG')).map((p) => p.slice(0, -'CACHEDIR.TAG'.length));
+  return files
+    .filter((p) => !caches.some((d) => p.startsWith(d)))
     .filter((p) => !known.has(same(p)) && !/(^|\/)\.git$/.test(p) && !isNulFile(p) && !submodules.some((s) => p.startsWith(s)))
     .sort();
 }
