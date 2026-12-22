@@ -506,7 +506,7 @@ test('Windows 停止一個 agent：從程序清單找出它開出來的，登記
   // before; and one (91) names 104, just as old a story. 130 is somebody else's.
   const LIST = [[1, 0, 0], [50, 1, 10], [90, 100, 500], [91, 104, 600], [103, 100, 1100], [100, 50, 1000], [120, 103, 1200], [121, 120, 1300], [104, 100, 1400], [105, 104, 1500], [130, 1, 1600]];
   const machine = (list, onLook = () => undefined) => {
-    let rows = list.map(([pid, ppid, startedAt]) => ({ pid, ppid, pgid: 0, startedAt }));
+    let rows = list.map(([pid, ppid, startedAt, node]) => ({ pid, ppid, pgid: 0, startedAt, node }));
     const m = {
       looks: 0,
       pids: () => rows.map((r) => r.pid),
@@ -538,6 +538,12 @@ test('Windows 停止一個 agent：從程序清單找出它開出來的，登記
   // The CLI ended before the list was there, and its PID is already somebody's new program, with one it started.
   const late = machine([...LIST.filter(([pid]) => pid !== 100), [100, 1, 9000], [140, 100, 9100]]);
   assert.deepEqual(await left(late), [1, 50, 90, 91, 120, 121, 130, 100, 140]);
+  // A dev server (150) that a Node program (149) started itself, below a shell (148): Node takes it along as it ends, so
+  // that one is part of the job and stays, but not the shell, nor npm (147) above that. A Node program with no shell
+  // between it and the CLI's launcher (160) may be the CLI itself: it ends, whatever it started.
+  const NODE = [[147, 103, 1300, true], [148, 147, 1400], [149, 148, 1500, true], [150, 149, 1600, true], [151, 150, 1700], [160, 100, 1050, true], [161, 160, 1800, true]];
+  const forked = machine([...LIST, ...NODE]);
+  assert.deepEqual(await left(forked, [120, 150, 161]), [1, 50, 90, 91, 120, 121, 130, 149, 150, 151, 161]);
   // One background job on its own, without a registered one that it started.
   const job = machine(LIST);
   await W.End.endTree(120, () => [120, 121], undefined, job);
@@ -730,23 +736,25 @@ const withOne = (name, other) => "const c = require('child_process').spawn(proce
 const script = (name, code) => { const f = path.join(__dirname, name + '.js'); fs.writeFileSync(f, code); return f; };
 const shell = spawn('"' + process.execPath + '" "' + script('job', withOne('job', 'worker')) + '"', { shell: true, stdio: 'ignore' });
 note('shell', shell.pid);
+// A dev server that forks: the one that listens is what gets registered.
+spawn('"' + process.execPath + '" "' + script('dev', withOne('dev', 'server')) + '"', { shell: true, stdio: 'ignore' });
 spawn(process.execPath, [script('child', withOne('child', 'grandchild'))], { stdio: 'inherit' });
 // A test run two shells down: Node ends the first shell with itself, and nothing would lead to the rest any more.
 spawn('cmd /c ""' + process.execPath + '" "' + script('deep', withOne('deep', 'deeper')) + '""', { shell: true, stdio: 'ignore' });
 note('cli', process.pid);
 setInterval(() => {}, 1000);`;
-  const names = ['cli', 'child', 'grandchild', 'deep', 'deeper', 'shell', 'job', 'worker'];
+  const names = ['cli', 'child', 'grandchild', 'deep', 'deeper', 'shell', 'job', 'worker', 'dev', 'server'];
   const PATH = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH');
   const was = process.env[PATH];
   // Once more without the process list (no PowerShell to be found): then only the CLI itself is ended.
   for (const [registers, list] of [[true, true], [false, true], [true, false]]) {
     const s = standIn(cli);
-    let job;
-    const turn = s.run({ registered: () => (job ? [job] : []) });
+    const jobs = [];
+    const turn = s.run({ registered: () => jobs });
     const pids = [];
     try {
       for (const n of names) pids.push(await s.pid(n));
-      if (registers) job = pids[6];
+      if (registers) jobs.push(pids[6], pids[9]);
       await sleepMs(300);
       assert.deepEqual(pids.map(runs), names.map(() => true));
       const t = Date.now();
@@ -755,13 +763,13 @@ setInterval(() => {}, 1000);`;
       if (list) assert.match((await turn).error, /已停止|Stopped/);
       if (list) assert.ok(Date.now() - t < 6000, `${Date.now() - t} ms`);
       await W.End.allEnded();
-      for (let i = 0; i < 40 && pids.slice(0, !list ? 1 : registers ? 6 : 8).some(runs); i++) await sleepMs(50);
+      for (let i = 0; i < 40 && pids.slice(0, !list ? 1 : registers ? 6 : 10).some(runs); i++) await sleepMs(50);
       await sleepMs(300);
       if (!list) {
         assert.deepEqual(['cli', 'job', 'worker'].map((n) => runs(pids[names.indexOf(n)])), [false, true, true]);
         continue;
       }
-      assert.deepEqual(Object.fromEntries(names.map((n, i) => [n, runs(pids[i])])), { cli: false, child: false, grandchild: false, deep: false, deeper: false, shell: false, job: registers, worker: registers });
+      assert.deepEqual(Object.fromEntries(names.map((n, i) => [n, runs(pids[i])])), { cli: false, child: false, grandchild: false, deep: false, deeper: false, shell: false, job: registers, worker: registers, dev: registers, server: registers });
     } finally {
       process.env[PATH] = was;
       endAll(pids.filter(runs));

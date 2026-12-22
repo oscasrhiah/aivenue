@@ -14,6 +14,8 @@ export interface ProcRow {
   /** Its process group, by the PID of the program that leads it. */
   pgid: number;
   startedAt: number;
+  /** Windows: it takes what it started itself along as it ends (Node and Bun put that in a job of the system's). */
+  node?: boolean;
 }
 
 /** How the system is asked and told (made up in tests). A negative PID is a whole group. */
@@ -147,9 +149,9 @@ const windows: Windows = {
     if (looking) return looking;
     setImmediate(() => (looking = undefined));
     return (looking = new Promise((done) => {
-      const query = `Get-CimInstance Win32_Process -Filter "Name<>'conhost.exe'" | ForEach-Object { if ($_.CreationDate) { "$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.ToUniversalTime().ToString('o'))" } }`;
+      const query = `Get-CimInstance Win32_Process -Filter "Name<>'conhost.exe'" | ForEach-Object { if ($_.CreationDate) { "$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.ToUniversalTime().ToString('o')) $($_.Name)" } }`;
       execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', query], { encoding: 'utf8', timeout: 15000, windowsHide: true, maxBuffer: 32 * 1024 * 1024 }, (e, out) => {
-        const rows = [...(out ?? '').matchAll(/^(\d+) (\d+) (\S+)\r?$/gm)].map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), pgid: 0, startedAt: Date.parse(m[3]) }));
+        const rows = [...(out ?? '').matchAll(/^(\d+) (\d+) (\S+) (.*?)\r?$/gm)].map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), pgid: 0, startedAt: Date.parse(m[3]), node: /^(node|bun)\.exe$/i.test(m[4]) }));
         done(e || !rows.length ? undefined : rows);
       });
     }));
@@ -162,11 +164,14 @@ const windows: Windows = {
  * only by a PID, which may belong to a later program by now; that one is no parent: a child cannot be older. The list is
  * read again until it shows nothing new, for what was started meanwhile. `since`: when the program was started, if known
  * (it may end by itself before the list is there). False when the list cannot be read: then nothing was ended.
+ * A registered one that a Node program started itself (a dev server that forks) would end with that: so that one is part
+ * of the job and stays too, but not up to `pid` itself, where it may be the agent's CLI below its launcher.
  */
 export function endTree(pid: number, registered: () => number[], since?: number, sys: Windows = windows): Promise<boolean> {
   const end = async () => {
     // What was ended, and when it had started: its children still name it. (Below as a negative PID: it may be in use again.)
     const ended = new Map<number, number>();
+    const parts = new Set<number>();
     for (let look = 0; look < 5; look++) {
       const rows = await sys.rows();
       if (!rows) return !!look;
@@ -175,7 +180,14 @@ export function endTree(pid: number, registered: () => number[], since?: number,
       const parent = (r: ProcRow) => ((starts.get(r.ppid) ?? Infinity) <= r.startedAt ? r.ppid : (ended.get(r.ppid) ?? Infinity) <= r.startedAt ? -r.ppid : 0);
       // (One ended a moment ago may still be listed.)
       const roots = ended.size ? [...ended].flatMap(([p, start]) => (starts.get(p) === start ? [p, -p] : [-p])) : [pid];
-      const family = familyOf(rows.map((r) => ({ ...r, ppid: parent(r) })), roots, registered()) ?? [];
+      const tree = new Map(rows.map((r) => [r.pid, { ...r, ppid: parent(r) }]));
+      for (const p of registered()) {
+        const above: number[] = [];
+        let up = tree.get(tree.get(p)?.ppid ?? 0);
+        for (; up?.node && !roots.includes(up.pid); up = tree.get(up.ppid)) above.push(up.pid);
+        if (up && !roots.includes(up.pid)) for (const q of above) parts.add(q);
+      }
+      const family = familyOf([...tree.values()], roots, [...registered(), ...parts]) ?? [];
       const found = family.filter((r) => ended.get(r.pid) !== r.startedAt);
       if (!found.length) return true;
       // The program itself first: it would only go on with something else.
