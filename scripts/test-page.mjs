@@ -844,6 +844,26 @@ test('改到一半的已送出訊息，看完別的頁面回來還在；取消�
   assert.equal(await p.at(`${edit}.value`), 'b！');
 });
 
+test('同一段對話裡較早的訊息，隔離副本還沒處理的也有看差異、套用、保留、捨棄，處理完寫出結果；開著較早的訊息時寫出後面還有幾則，並可以前往', onPage, async () => {
+  const of = (id, daysAgo, run) => chat(id, id, { daysAgo, run: { ...run, config: { ...chat(id, id).config, threadId: 'a1' } } });
+  const copy = { state: 'active', branch: 'aivenue/a1', path: '/copy', cwd: '/copy', origCwd: '/work/app', repo: '/work/app', baseCommit: 'c' };
+  const p = await open({ runs: [of('a1', 3, { worktree: copy }), of('old', 2, { replacedBy: 'a2', summary: { replacedBy: 'a2' } }), of('a2', 1), of('a3', 0)], providers: PROVIDERS }, { hash: '#/run/a3', rows: 1 });
+  const buttons = "[...document.querySelectorAll('.earlier-msg .decision .btn')].map((b) => b.textContent).join('|')";
+  assert.equal(await p.until(buttons), '套用到我的專案|看差異|保留為 git 分支|捨棄');
+  assert.equal(await p.at("document.querySelectorAll('.decision').length"), 1, 'the other messages have no copy');
+  await p.click('.earlier-msg .decision .btn');
+  assert.equal(await p.until(asked('workflows.worktree', 'c').replace(/^/, "window.calls.some((c) => c.method === 'workflows.worktree') && ")), '[{"id":"a1","action":"apply"}]');
+  await p.at(`window.show('a1', { worktree: ${JSON.stringify({ ...copy, state: 'applied', note: '變更已套用到你的專案' })} })`);
+  await p.until("!document.querySelector('.decision') && document.querySelector('.earlier-msg .note')?.textContent.includes('變更已套用到你的專案')");
+  const later = "document.querySelector('.newer-msgs')?.textContent";
+  assert.equal(await p.at(`!!${later}`), false, 'the newest message');
+  await p.at("location.hash = '#/run/a1'");
+  assert.equal(await p.until(later), '這段對話後面還有 2 則訊息。 前往最新的訊息');
+  await p.click('.newer-msgs a');
+  await p.until("location.hash === '#/run/a3' && !!document.querySelector('.earlier-msg')");
+  assert.equal(await p.at(`!!${later}`), false);
+});
+
 test('對話載入時寫「載入中…」，找不到的寫明並可以開新對話，都不是新對話的首頁：那裡打的字不會變成新的任務', onPage, async () => {
   const p = await open({ runs: [chat('a', 'a')], providers: PROVIDERS });
   const main = "document.querySelector('.main').innerText.trim()";

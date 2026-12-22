@@ -312,6 +312,8 @@ function EarlierMessage({ run, before, providers, onImage }: { run: WorkflowRun;
       <Outputs run={run} onImage={onImage} />
       <DeniedActions run={run} providers={providers} />
       <OutsideChanges run={run} />
+      {/* (Its isolated copy may still wait to be applied, kept or discarded; then what became of it.) */}
+      <WorktreeCard run={run} />
     </div>
   );
 }
@@ -1244,6 +1246,8 @@ export function Chat({ id }: { id?: string }) {
         .map((s) => s.id)
     : [];
   const earlierKey = earlierIds.join(',');
+  // Opened by its link (or the way back): the messages after it are not on this page.
+  const newer = run ? summaries.filter((s) => (s.threadId ?? s.id) === threadKey && s.createdAt > run.createdAt && !s.replacedBy).sort((a, b) => b.createdAt - a.createdAt) : [];
   const [{ key: loadedKey, runs: earlier }, setEarlier] = useState<{ key: string; runs: WorkflowRun[] }>({ key: '', runs: [] });
   useEffect(() => {
     let live = true;
@@ -1978,6 +1982,11 @@ export function Chat({ id }: { id?: string }) {
                     </div>
                   </div>
                 )}
+              {newer.length > 0 && !run.replacedBy && (
+                <div className="note small newer-msgs">
+                  {t(`這段對話後面還有 ${newer.length} 則訊息。`, newer.length > 1 ? `${newer.length} newer messages follow in this chat.` : 'A newer message follows in this chat.')} <a href={`#/run/${newer[0].id}`}>{t('前往最新的訊息', 'Go to the newest one')}</a>
+                </div>
+              )}
               {run.status === 'interrupted' && (
                 <div className="note warn">
                   {run.interruptedFrom === 'paused'
