@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
-import { CircleX, Hand, LoaderCircle, Menu, MessageCircleQuestionMark, PanelLeftClose, Pause, Pencil, Plus, Settings as SettingsIcon, Signpost, Trash2, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { CircleX, Hand, LoaderCircle, Menu, MessageCircleQuestionMark, PanelLeftClose, Pause, Pencil, Plus, Search, Settings as SettingsIcon, Signpost, Trash2, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useConnection, useHostInfo, useSettings, useThreads, type ThreadSummary } from './api';
 import logoLight from './assets/logo.svg';
 import logoDark from './assets/logo-dark.svg';
@@ -9,7 +9,7 @@ import { deleteConversation, MoreMenu } from './components/RunTools';
 import { saveSettings, SettingsProvider, useDarkTheme, useT } from './i18n';
 import { Chat } from './pages/Chat';
 import { Settings } from './pages/Settings';
-import { attention, attentionLabel, cx, relativeDay, summaryWait, waitWord, wfStatus, type WaitKind } from './util';
+import { attention, attentionLabel, cx, matchesFilter, relativeDay, summaryWait, waitWord, wfStatus, type WaitKind } from './util';
 import { Ico } from './icons';
 
 /** The app's logo: blue on a light page, the orange one on a dark page (the window icon matches, see i18n.tsx). */
@@ -153,6 +153,8 @@ function SideRow({ w, active, onRename }: { w: ThreadSummary; active: boolean; o
   const t = useT();
   const st = wfStatus(t, w.status);
   const wait = summaryWait(w);
+  const day = new Date(w.createdAt);
+  const about = [w.title, wait ? waitWord(t, wait) : st.label, w.messages > 1 && t(`${w.messages} 則訊息`, `${w.messages} messages`), w.cwd, `${day.getFullYear()}/${day.getMonth() + 1}/${day.getDate()}`].filter(Boolean).join('\n');
   const [menu, setMenu] = useState(0);
   const live = w.status === 'running' || w.status === 'paused' || w.status === 'waiting_human';
   const remove = async () => {
@@ -173,7 +175,7 @@ function SideRow({ w, active, onRename }: { w: ThreadSummary; active: boolean; o
         }
       }}
     >
-      <a href={`#/run/${w.id}`} className={cx('side-item', active && 'active')} aria-current={active ? 'page' : undefined} title={`${w.title}\n${wait ? waitWord(t, wait) : st.label}${w.messages > 1 ? `\n${t(`${w.messages} 則訊息`, `${w.messages} messages`)}` : ''}`}>
+      <a href={`#/run/${w.id}`} className={cx('side-item', active && 'active')} aria-current={active ? 'page' : undefined} title={about}>
         <span className="side-item-title">{w.title}</span>
         <RowState w={w} />
       </a>
@@ -187,6 +189,9 @@ function SideRow({ w, active, onRename }: { w: ThreadSummary; active: boolean; o
   );
 }
 
+/** The chat list gets a filter once it holds more conversations than this. */
+const FILTER_OVER = 8;
+
 function Sidebar({ route, open, drawer, onHide, workflows }: { route: Route; open: boolean; drawer: boolean; onHide: () => void; workflows: ThreadSummary[] }) {
   const t = useT();
   // The conversation being renamed (its newest message's id, as listed). Done, the focus goes back to its row (when it
@@ -194,6 +199,13 @@ function Sidebar({ route, open, drawer, onHide, workflows }: { route: Route; ope
   const [renaming, setRenaming] = useState<string | null>(null);
   const renamed = useRef<string | null>(null);
   const ref = useRef<HTMLElement>(null);
+  // Once there, the filter stays: deleting conversations must not take the field away while it is in use.
+  const [filter, setFilter] = useState('');
+  const filterable = useRef(false);
+  filterable.current ||= workflows.length > FILTER_OVER;
+  const shown = workflows.filter((w) => w.id === renaming || matchesFilter(w, filter));
+  // What waits for you is never left out without a word.
+  const waiting = workflows.filter((w) => summaryWait(w) && !shown.includes(w)).length;
   useEffect(() => {
     if (renaming) {
       renamed.current = renaming;
@@ -202,7 +214,9 @@ function Sidebar({ route, open, drawer, onHide, workflows }: { route: Route; ope
     const id = renamed.current;
     renamed.current = null;
     if (!id || (document.activeElement && document.activeElement !== document.body)) return;
-    ref.current?.querySelector<HTMLElement>(`.side-item[href="#/run/${id}"]`)?.focus();
+    // (Its new name may not fit the filter: then to the filter.)
+    const find = (s: string) => ref.current?.querySelector<HTMLElement>(s);
+    (find(`.side-item[href="#/run/${id}"]`) ?? find('.side-filter input'))?.focus();
   }, [renaming]);
   // Opened as a drawer: the focus goes into it, to the open conversation (else its first link).
   useEffect(() => {
@@ -224,8 +238,33 @@ function Sidebar({ route, open, drawer, onHide, workflows }: { route: Route; ope
       <a className={cx('side-link', route.page === 'new' && 'active')} href="#/new" aria-current={route.page === 'new' ? 'page' : undefined}>
         <Ico i={Plus} className="side-icon" /> {t('新對話', 'New chat')}
       </a>
+      {filterable.current && (
+        <label className="gv-search side-filter">
+          <Ico i={Search} size={14} />
+          {/* Not while an IME composes: half a Chinese character fits nothing. */}
+          <input
+            type="search"
+            aria-label={t('篩選對話', 'Filter chats')}
+            placeholder={t('篩選標題或資料夾', 'Filter by title or folder')}
+            onChange={(e) => !(e.nativeEvent as InputEvent).isComposing && setFilter(e.target.value)}
+            onCompositionEnd={(e) => setFilter(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (e.key !== 'Escape' || !e.currentTarget.value) return;
+              e.preventDefault();
+              if (e.nativeEvent.isComposing) return;
+              e.currentTarget.value = '';
+              setFilter('');
+            }}
+          />
+        </label>
+      )}
       <div className="side-list">
-        {workflows.map((w) => {
+        {filterable.current && (
+          <div className="side-none" role="status">
+            {[!shown.length && filter.trim() && t('沒有符合的對話', 'No matching chat'), waiting > 0 && t(`另有 ${waiting} 段等你處理`, `${waiting} more waiting for you`)].filter(Boolean).join(t('，', ', '))}
+          </div>
+        )}
+        {shown.map((w) => {
           const group = relativeDay(t, w.createdAt);
           const header = group !== lastGroup ? ((lastGroup = group), <div className="side-group">{group}</div>) : null;
           const active = route.page === 'run' && w.ids.includes(route.id);

@@ -416,10 +416,23 @@ p {
   color: var(--muted);
 }
 
+/* The list's filter (a field like the graph window's): over the list, so it stays while that scrolls. */
+.side-filter {
+  flex-shrink: 0;
+  margin-top: var(--sp-2);
+}
+
 .side-list {
   flex: 1;
   overflow-y: auto;
   margin-top: var(--sp-2);
+}
+
+/* Always there while the list has a filter (empty: no height), so its words are read out when they appear. */
+.side-none:not(:empty) {
+  padding: var(--sp-2);
+  font-size: var(--fs-12);
+  color: var(--muted);
 }
 
 .side-group {
@@ -4667,6 +4680,11 @@ label > input[type="radio"] {
   color: var(--text);
   font: inherit;
   font-size: var(--fs-14);
+}
+
+/* The ring is the label's: not a second one inside it (more specific than the rule for every focused field). */
+.gv-search input[type='search']:focus {
+  box-shadow: none;
 }
 
 .gv-section {

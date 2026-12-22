@@ -219,14 +219,31 @@ export function fullTime(ts: number): string {
   return new Date(ts).toLocaleString(undefined, { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
 }
 
-export function relativeDay(t: T, ts: number): string {
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
+/** The heading a conversation stands under in the chat list: a recent day, else its month ("11 月", "2025 年 12 月" in an earlier year). */
+export function relativeDay(t: T, ts: number, now = Date.now()): string {
   const d = new Date(ts);
-  const today = new Date();
-  const yest = new Date(Date.now() - 86400000);
+  const today = new Date(now);
+  const yest = new Date(now - 86400000);
   if (d.toDateString() === today.toDateString()) return t('今天', 'Today');
   if (d.toDateString() === yest.toDateString()) return t('昨天', 'Yesterday');
-  if (Date.now() - ts < 7 * 86400000) return t('過去 7 天', 'Previous 7 days');
-  return t('更早', 'Older');
+  if (now - ts < 7 * 86400000) return t('過去 7 天', 'Previous 7 days');
+  const y = d.getFullYear();
+  const m = d.getMonth();
+  return y === today.getFullYear() ? t(`${m + 1} 月`, MONTHS[m]) : t(`${y} 年 ${m + 1} 月`, `${MONTHS[m]} ${y}`);
+}
+
+/**
+ * Whether a conversation fits what is typed in the chat list's filter: every word is in its title or its folder, in any
+ * case. The start most folders share (C:\Users\me, /home/me) counts only once a path is typed: "home" would fit them all.
+ */
+export function matchesFilter(w: Pick<WorkflowSummary, 'title' | 'cwd'>, filter: string): boolean {
+  const flat = (s = '') => s.toLowerCase().replace(/\\/g, '/');
+  const typed = flat(filter).trim();
+  const folder = flat(w.cwd);
+  const text = `${flat(w.title)}\n${typed.includes('/') ? folder : folder.replace(/^([a-z]:)?\/(users|home)\/[^/]+(?=\/.)/, '')}`;
+  return typed.split(/\s+/).every((word) => text.includes(word));
 }
 
 export function fmtTokens(n: number): string {
