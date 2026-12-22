@@ -128,7 +128,7 @@ test('可開關的內建 skill：預設關閉；開啟後只出現在對應角�
   const s = new ExtensionService({
     dataDir: skillsDir,
     bundledDir: path.join(process.cwd(), 'packages', 'core', 'bundled'),
-    capabilities: { skillsDir, get: () => cfg, setExtensions: (e) => { cfg = { ...cfg, extensions: e }; }, extraSkills: undefined, extraRules: undefined },
+    capabilities: { skillsDir, get: () => cfg, setExtensions: (change) => { cfg = { ...cfg, extensions: change(cfg.extensions ?? {}) }; }, extraSkills: undefined, extraRules: undefined },
     registry: {}, secrets: {}, onChange() {}, onPackChange: (l) => pushed.push(l),
   });
   const caps = s.o.capabilities;
@@ -197,7 +197,7 @@ test('Elephant-Goldfish Model：計畫者拿 egm-draft／egm-resolve，審查計
   const s = new ExtensionService({
     dataDir: skillsDir,
     bundledDir: path.join(process.cwd(), 'packages', 'core', 'bundled'),
-    capabilities: { skillsDir, get: () => cfg, setExtensions: (e) => { cfg = { ...cfg, extensions: e }; } },
+    capabilities: { skillsDir, get: () => cfg, setExtensions: (change) => { cfg = { ...cfg, extensions: change(cfg.extensions ?? {}) }; } },
     registry: {}, secrets: {}, onChange() {},
   });
   const caps = s.o.capabilities;

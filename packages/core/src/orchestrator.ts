@@ -62,6 +62,7 @@ import { applyCarried, carriedState, earlierPlanBlock, earlierPlanTopic } from '
 import { batchCounts, runBatches } from './batches';
 import type { ProviderRegistry } from './providers/registry';
 import { RunStore } from './store';
+import { emptyTmp, openTmp } from './tmpFiles';
 import { differsFromCommit, normalizeReview, resolveReviewTarget, workspaceChanges, workspaceState, workspaceUnknown } from './reviewTarget';
 import { extractJson, parsePlan, parseReview, parseRulings, parseSkillUse, parseVerification, parseWork, planFromText, GRAPH_TOOLS, TOOL_DEFS, toolsForRole, unclassifiedNotice, OPTIONAL_CORRECTION, type ToolDef } from './hubTools';
 import { disputedIssues, limitHit, nextPhase, repeatedIssues, routeVerification } from './router';
@@ -75,7 +76,7 @@ import { classifyFailure, recoveryFor } from './failures';
 import { exportBundle, distilProjectSkill, projectSkillsDir } from './bundle';
 import { exportRunPdf } from './runReport';
 import { skillsReminder } from './capabilities';
-import { addObserved, addTurn, costBreakdown, promptTurn, roleParts, trackWaiting } from './promptStats';
+import { addObserved, addTurn, costBreakdown, promptTurn, roleParts, startedAt, trackWaiting } from './promptStats';
 import { memoryContentDigest, MemoryStore, type MemoryCandidate, type MemoryPatch } from './memoryStore';
 import { findProject, listProjects, relinkProject, resolveProject } from './memoryProject';
 import { fingerprint, recordEvent, stateDetail, WHOLE_CHECKOUT } from './memoryVerify';
@@ -445,7 +446,11 @@ export class Orchestrator {
   /** Runs stopped by a limit: they end as "incomplete". */
   private incompleteWhy = new Map<string, string>();
 
+  /** This hub's folder of temporary files (they may hold keys): emptied as it starts and as it closes. */
+  private tmpDir: string;
+
   constructor(private d: OrchestratorDeps) {
+    this.tmpDir = openTmp(d.dataDir, d.store.host);
     for (const r of d.store.loadAll()) this.runs.set(r.id, r);
     this.resources = new ResourceManager(d.dataDir, d.gpuQuery, d.gpuSmi);
     this.capTimer = setInterval(() => {
@@ -459,7 +464,7 @@ export class Orchestrator {
   // ---------- public API ----------
 
   summaries(): WorkflowSummary[] {
-    return [...this.runs.values()].sort((a, b) => b.createdAt - a.createdAt).map(RunStore.summary);
+    return [...[...this.runs.values()].map(RunStore.summary), ...this.d.store.damaged.values()].sort((a, b) => b.createdAt - a.createdAt);
   }
 
   /** Auto mode: pick providers per role from what is ready (by default, as the registry says right now). */
@@ -674,6 +679,11 @@ export class Orchestrator {
     const wasStopped = !!stopped;
     const from = this.resumePoint(run);
     if (!from) throw new Error(L('這個工作流沒有可以接續的階段，請送出新訊息接著做', 'There is no stage to resume; send a new message to go on'));
+    // The time since is not time it worked, nor time without progress.
+    const idle = Math.max(0, now() - ((stopped ? run.endedAt : run.interruptedAt) ?? now()));
+    run.timing = { ...(run.timing ?? { waitingMs: 0 }), idleMs: (run.timing?.idleMs ?? 0) + idle };
+    run.lastProgressAt = now();
+    run.stoppedAt = undefined;
     run.status = 'running';
     run.endedAt = undefined;
     run.error = undefined;
@@ -1608,8 +1618,8 @@ export class Orchestrator {
 
   delete(id: string): void {
     const run = this.runs.get(id);
-    if (!run) return;
-    if (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human') throw new Error(L('請先停止這個工作流', 'Stop this workflow first'));
+    if (!run && !this.d.store.damaged.has(id)) return;
+    if (run && (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human')) throw new Error(L('請先停止這個工作流', 'Stop this workflow first'));
     this.runs.delete(id);
     this.d.store.delete(id);
     // Every window: the list, and a page open on this workflow (it shows it was deleted).
@@ -1624,7 +1634,7 @@ export class Orchestrator {
    */
   rename(id: string, title: string): WorkflowSummary {
     const run = this.runs.get(id);
-    if (!run) throw new Error(L('找不到這個對話', 'No such chat'));
+    if (!run) throw new Error(this.d.store.damaged.has(id) ? L('這段對話的紀錄讀不出來，不能重新命名', "This chat's record could not be read, so it cannot be renamed") : L('找不到這個對話', 'No such chat'));
     const name = String(title ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
     if (!name) throw new Error(L('名稱不能是空的', 'The name cannot be empty'));
     const thread = run.config.threadId ?? run.id;
@@ -1869,8 +1879,7 @@ export class Orchestrator {
   private dryRun(run: WorkflowRun) {
     run.dryRun = true;
     this.d.store.saveNow(run);
-    const back = this.d.store.loadAll().find((r) => r.id === run.id);
-    (run.preflight ??= []).push(back ? { level: 'ok', area: 'recovery', message: L('存檔後可重新載入（中斷可恢復）', 'Saved and reloaded (an interruption can be recovered)') } : { level: 'error', area: 'recovery', message: L('存檔後無法重新載入', 'The run could not be reloaded after saving') });
+    (run.preflight ??= []).push(this.d.store.readable(run.id) ? { level: 'ok', area: 'recovery', message: L('存檔後可重新載入（中斷可恢復）', 'Saved and reloaded (an interruption can be recovered)') } : { level: 'error', area: 'recovery', message: L('存檔後無法重新載入', 'The run could not be reloaded after saving') });
     const stages = run.config.review ? [L('只做獨立審查，不實作', 'independent review only, no implementation')] : [run.config.plan.enabled && L('撰寫計畫、審查計畫', 'plan, plan review'), run.config.implement.enabled && L('實作、審查程式碼', 'implement, code review'), run.config.verify?.enabled && L(`目標驗收，由${run.config.verify.by === 'planner' ? '計畫者' : '獨立驗收者'}進行`, `goal verification by the ${run.config.verify.by === 'planner' ? 'planner' : 'independent verifier'}`)].filter(Boolean);
     this.log(run, L(`試跑：流程依序是 ${stages.join('，再')}`, `Dry run, in order: ${stages.join('; then ')}`), 'info', true);
     if (run.config.verify?.enabled) {
@@ -2391,7 +2400,7 @@ export class Orchestrator {
     const spec = this.d.registry.get(providerId);
     if (!spec) throw new Error(L(`未知的供應商：${providerId}`, `Unknown provider: ${providerId}`));
     const testId = 'test-' + randomUUID().slice(0, 8);
-    const dir = path.join(this.d.dataDir, 'tmp', testId);
+    const dir = path.join(this.tmpDir, testId);
     fs.mkdirSync(dir, { recursive: true });
     let mcpCalled = false;
     const secret = randomUUID();
@@ -2414,7 +2423,7 @@ export class Orchestrator {
           cwd: dir,
           mode: 'readonly',
           bridge: this.bridgeLaunch(secret),
-          tmpDir: path.join(this.d.dataDir, 'tmp'),
+          tmpDir: this.tmpDir,
           signal: AbortSignal.timeout(240000),
           auth,
           onEvent: (event, isUpdate) => {
@@ -2458,20 +2467,24 @@ export class Orchestrator {
 
   /**
    * App shutdown (an update, a reload of VS Code): workflows still running, paused or waiting for an answer are saved as
-   * they are, so the next start can go on with them (running ones by themselves, paused ones when the user continues);
-   * only then are their agents stopped, without that being saved as a cancel.
+   * they are, with the time, so the next start can go on with them (running ones by themselves, paused ones when the user
+   * continues); only then are their agents stopped, without that being saved as a cancel.
    */
   suspendAll(): void {
     const live = [...this.runs.values()].filter((r) => r.status === 'running' || r.status === 'paused' || r.status === 'waiting_human');
-    for (const r of live) this.d.store.saveNow(r);
+    for (const r of live) {
+      r.stoppedAt = now();
+      this.d.store.saveNow(r);
+    }
     this.d.store.freeze([...this.runs.values()]);
     for (const r of live) this.cancel(r.id);
   }
 
-  /** Close every CLI kept running for later turns (app shutdown). */
+  /** Close every CLI kept running for later turns, and delete the files with keys (app shutdown). */
   shutdown() {
     clearInterval(this.capTimer);
     this.pool.closeAll();
+    emptyTmp(this.tmpDir);
   }
 
   private startList = (run: WorkflowRun) => path.join(this.d.store.dirOf(run.id), 'start-files.json');
@@ -2826,7 +2839,7 @@ export class Orchestrator {
   /** One more fix / re-plan cycle; stops the run as incomplete when a limit is reached. */
   private nextCycle(run: WorkflowRun) {
     run.cycles = (run.cycles ?? 0) + 1;
-    const hit = limitHit(run.config.limits, { startedAt: run.createdAt, now: now(), costUsd: this.runCost(run), cycles: run.cycles });
+    const hit = limitHit(run.config.limits, { startedAt: startedAt(run), now: now(), costUsd: this.runCost(run), cycles: run.cycles });
     if (hit) throw new Incomplete(hit);
     this.touch(run);
   }
@@ -3798,7 +3811,7 @@ export class Orchestrator {
         // The compactor works from its prompt alone: no Aivenue tools, no built-in tools where the CLI can turn them off.
         bridge: plain ? undefined : this.bridgeLaunch(secret),
         noTools: plain,
-        tmpDir: path.join(this.d.dataDir, 'tmp'),
+        tmpDir: this.tmpDir,
         signal: ac.signal,
         seqStart,
         auth,
@@ -5595,7 +5608,7 @@ export class Orchestrator {
     void this.adoptGpuJobs(run).catch(() => undefined);
     const lim = run.config.limits;
     // Time and cost: the run stops as incomplete (a cycle limit is checked between cycles).
-    const hit = run.status !== 'paused' ? limitHit(lim ? { ...lim, maxCycles: undefined } : undefined, { startedAt: run.createdAt, now: now(), costUsd: this.runCost(run), cycles: 0 }) : undefined;
+    const hit = run.status !== 'paused' ? limitHit(lim ? { ...lim, maxCycles: undefined } : undefined, { startedAt: startedAt(run), now: now(), costUsd: this.runCost(run), cycles: 0 }) : undefined;
     if (hit) {
       this.incompleteWhy.set(run.id, hit);
       this.cancel(run.id);

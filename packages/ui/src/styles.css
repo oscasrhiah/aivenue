@@ -879,6 +879,18 @@ details[open] > summary .fold-chev {
   padding: 0 var(--sp-4);
 }
 
+/* Where the files of a record that cannot be read are, and the names damaged settings files were kept under: whole. */
+.damaged-path,
+.broken-files {
+  overflow-wrap: anywhere;
+}
+
+.damaged-path {
+  display: block;
+  margin: var(--sp-1) 0 var(--sp-2);
+  font-size: var(--fs-12);
+}
+
 /* When a message was said (MsgTime): quiet, on one line, every digit the same width. Muted rather than faint, so the
    small text keeps its contrast. */
 .msg-time {

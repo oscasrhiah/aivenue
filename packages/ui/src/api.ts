@@ -320,7 +320,8 @@ export function groupThreads(all: WorkflowSummary[]): ThreadSummary[] {
       const sorted = [...list].sort((a, b) => a.createdAt - b.createdAt);
       const live = sorted.filter((w) => !w.replacedBy);
       const latest = (live.length ? live : sorted)[(live.length ? live : sorted).length - 1];
-      return { ...latest, title: sorted[0].title, ids: sorted.map((w) => w.id), messages: live.length || sorted.length };
+      // (Not the title of a first message whose record cannot be read, while another's can.)
+      return { ...latest, title: (sorted.find((w) => !w.damaged) ?? latest).title, ids: sorted.map((w) => w.id), messages: live.length || sorted.length };
     })
     .sort((a, b) => b.createdAt - a.createdAt);
 }

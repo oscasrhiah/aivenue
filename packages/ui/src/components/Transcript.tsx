@@ -172,7 +172,7 @@ function Line({ e, raw, opened }: { e: AgentEvent; raw: boolean; opened?: Opened
       return raw ? <div className="tx-raw">session {e.sessionId ?? ''} {e.text ? `· ${e.text}` : ''}</div> : null;
     case 'info':
       if (e.usage) return raw ? <div className="tx-raw">tokens in {fmtTokens(e.usage.input ?? 0)} · cached {fmtTokens(e.usage.cached ?? 0)} · out {fmtTokens(e.usage.output ?? 0)}</div> : null;
-      return raw ? <div className="tx-raw">{e.text}</div> : null;
+      return raw || !e.seq ? <div className="tx-raw">{e.text}</div> : null;
     case 'stderr':
       return raw ? <div className="tx-raw mono">{e.text}</div> : null;
     case 'result':
@@ -181,9 +181,9 @@ function Line({ e, raw, opened }: { e: AgentEvent; raw: boolean; opened?: Opened
   return null;
 }
 
-/** Visible items of a transcript (raw lines only when requested). */
+/** Visible items of a transcript (raw lines only when requested; number 0 is Aivenue's own word on the record, e.g. lines it could not read). */
 export function visible(events: AgentEvent[], raw: boolean): AgentEvent[] {
-  return events.filter((e) => raw || e.kind === 'tool' || e.kind === 'message' || e.kind === 'thinking' || e.kind === 'error');
+  return events.filter((e) => raw || !e.seq || e.kind === 'tool' || e.kind === 'message' || e.kind === 'thinking' || e.kind === 'error');
 }
 
 /** A message the user sent while this agent worked, shown where it arrived among the agent's steps. */

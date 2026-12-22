@@ -42,6 +42,7 @@ export class ProviderRegistry {
   noteContext() {}
   async runAuth() {}
   forgetModels() {}
+  follow() { return false; }
 }`;
 /** GitHub status without running git or gh. */
 const FAKE_GITHUB = `
@@ -505,6 +506,51 @@ test('App 與 VS Code 分流：App 的 hub 列不出、也讀不到 VS Code 對�
   }
 });
 
+test('App 與 VS Code 同時開著：在 App 改的能力，幾秒內出現在 VS Code 的畫面，不用重新啟動；讀不出來的設定檔列在 host.info，兩邊都看得到', async () => {
+  const dir = tmp('follow');
+  fs.writeFileSync(path.join(dir, 'capabilities.json'), '{"mcpServers":[{"id":"lost');
+  const { hub, ep } = await sharedHub(dir);
+  const app = await startHub({ uiDir, bridgePath: 'x', dataDir: dir, hooks: { host: 'desktop' } });
+  try {
+    const a = await windowOf(ep, 'win-a', path.join(dir, 'projA'));
+    const va = new View(ep, a.id);
+    const vapp = new View({ port: app.port, token: app.token }, 'app');
+    const [mine, theirs] = [await va.call('host.info'), await vapp.call('host.info')];
+    assert.equal(mine.brokenFiles.length, 1, 'kept once, though both hubs met it');
+    assert.match(mine.brokenFiles[0], /^capabilities\.json\.broken-\d{8}-\d{6}-\d{3}$/);
+    assert.deepEqual(theirs.brokenFiles, mine.brokenFiles);
+    // VS Code's page has its list; then the app gets another server and an extension's setting.
+    assert.deepEqual((await va.call('capabilities.get')).config.mcpServers, []);
+    va.pushes.length = 0;
+    await vapp.call('capabilities.saveServer', { server: { id: 'from-app', enabled: true, transport: 'stdio', command: 'x' } });
+    await vapp.call('extensions.setOptions', { id: 'ponytail', level: 'lite' });
+    await until(() => va.last('capabilities')?.config.mcpServers.some((s) => s.id === 'from-app'), "VS Code's page to show the app's server", 8000);
+    await until(() => va.last('extensions')?.find((x) => x.id === 'ponytail')?.level === 'lite', "VS Code's page to show the extension's level", 8000);
+    // The other way round; and one's own change is told once, not again as the other's.
+    await va.call('capabilities.deleteServer', { id: 'from-app' });
+    await until(() => vapp.last('capabilities')?.config.mcpServers.length === 0, "the app's page to follow", 8000);
+    va.pushes.length = 0;
+    await sleep(3500);
+    assert.equal(va.pushes.filter((p) => p.topic === 'capabilities').length, 0);
+  } finally {
+    await app.close();
+    await hub.close();
+  }
+});
+
+test('hub 關閉時，還沒存的用量一起寫進去（平常每秒存一次，VS Code 的背景服務關閉後立刻結束）', async () => {
+  const dir = tmp('usage-close');
+  const { hub, ep } = await sharedHub(dir);
+  const a = await windowOf(ep, 'win-a', path.join(dir, 'projA'));
+  const va = new View(ep, a.id);
+  const fake = agents(hub, { hold: true });
+  const id = await va.call('workflows.start', { config: cfg(a.cwd) });
+  await until(() => fake.turns.length === 1, 'the agent to start');
+  await hub.close();
+  const { days } = JSON.parse(fs.readFileSync(path.join(dir, 'usage.json'), 'utf8'));
+  assert.deepEqual(Object.values(days.fake ?? {}).map((d) => d.runs), [1], id);
+});
+
 test('操作只執行一次，hub 重新啟動之後也一樣（操作紀錄存在資料資料夾）', async () => {
   const dir = tmp('oplog');
   let { hub, ep } = await sharedHub(dir);
@@ -542,6 +588,8 @@ async function daemonScript(dir) {
       js: `globalThis.__fakeAgent = async (o) => {
   const fs = require('fs'), path = require('path');
   fs.appendFileSync(process.env.FAKE_LOG, 'turn\\n');
+  fs.mkdirSync(o.tmpDir, { recursive: true });
+  fs.writeFileSync(path.join(o.tmpDir, 'mcp-' + Date.now() + '.json'), 'sk-secret');
   const release = path.join(path.dirname(process.env.FAKE_LOG), 'release');
   while (!fs.existsSync(release) && !o.signal?.aborted) await new Promise((r) => setTimeout(r, 50));
   const done = { lastSeq: (o.seqStart ?? 0) + 1, exitCode: 0, resumed: false, finalText: 'done' };
@@ -586,6 +634,8 @@ test(
       child.unref();
     };
     const turns = () => fs.readFileSync(fakeLog, 'utf8').split('\n').filter(Boolean).length;
+    // The files with keys that turns were given.
+    const keys = () => fs.readdirSync(home, { recursive: true }).filter((f) => /mcp-\d+\.json$/.test(f)).length;
     const pids = [];
     try {
       // Two windows start at the same moment; each may start a hub. One serves both.
@@ -623,6 +673,7 @@ test(
       assert.notEqual(na.endpoint.pid, cha.endpoint.pid);
       // The interrupted workflow resumes once (one more turn), not once per window.
       await until(() => turns() === 2, 'the resumed turn', 20_000);
+      await until(() => keys() === 1, "only the running turn's file with keys (the one the crash left is gone)");
       fs.writeFileSync(path.join(dir, 'release'), '');
       const vb = new View(na.endpoint, 'win-b');
       await until(async () => (await status(vb, id)) === 'completed', 'completion', 20_000);
@@ -635,6 +686,7 @@ test(
       await until(() => !alive(na.endpoint.pid), 'the hub to stop after the last window', 15_000);
       assert.equal(fs.existsSync(endpointFile(home)), false);
       assert.equal(readEndpoint(home), undefined);
+      assert.equal(keys(), 0, 'it ended right after closing, and left no keys on the disk');
     } finally {
       for (const pid of pids) if (alive(pid)) process.kill(pid);
     }

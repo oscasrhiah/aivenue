@@ -113,6 +113,16 @@ test('另一個視窗刪除對話：已開著這段對話的頁面清掉它並�
   assert.deepEqual(globalThis.hookStates[2], []);
 });
 
+test('對話第一則的紀錄讀不出來：清單的標題用讀得到的那一則；整段都讀不出來才寫紀錄損壞', () => {
+  const { api } = standInHub({});
+  const w = (id, over) => ({ id, threadId: 'a', title: id, status: 'completed', createdAt: 1, updatedAt: 1, cwd: '', ...over });
+  const lost = w('a', { title: '紀錄損壞 2026/3/4', status: 'interrupted', damaged: 'C:\\runs\\a' });
+  const [both] = api.groupThreads([lost, w('b', { title: 'my chat', createdAt: 2 })]);
+  assert.deepEqual([both.title, both.id, both.damaged, both.ids], ['my chat', 'b', undefined, ['a', 'b']]);
+  const [alone] = api.groupThreads([lost]);
+  assert.deepEqual([alone.title, alone.damaged], [lost.title, lost.damaged]);
+});
+
 test('側欄收合存在設定裡（不是頁面自己的 localStorage）：App 與 VS Code 各自一份，改一邊不動另一邊；重新開啟後讀回', async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');
@@ -220,6 +230,354 @@ test('App 與 VS Code 兩個 hub 各有一個設定存放，寫同一個 setting
   vscode.set({ sidebarHidden: { vscode: false } });
   assert.deepEqual(disk().sidebarHidden, { app: true, vscode: false });
   assert.equal(fs.existsSync(lock), false);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+/** The stores the app's hub and the VS Code one each keep on the same data folder, with a stand-in tool (no CLI runs). */
+const sharedStores = (() => {
+  let made;
+  return () =>
+    (made ??= build({
+      stdin: {
+        contents: `export { SettingsStore } from './packages/core/src/settings';
+export { ProviderRegistry } from './packages/core/src/providers/registry';
+export { CapabilityStore } from './packages/core/src/capabilities';
+export { ExtensionService } from './packages/core/src/extensions';
+export { UsageTracker } from './packages/core/src/usage';`,
+        resolveDir: process.cwd(),
+      },
+      bundle: true,
+      platform: 'node',
+      format: 'cjs',
+      write: false,
+      logLevel: 'silent',
+    }).then((out) => {
+      const mod = { exports: {} };
+      new Function('require', 'module', 'exports', out.outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
+      const secrets = () => ({ secure: true, get: async () => undefined, set: async () => undefined, delete: async () => undefined, keys: async () => [] });
+      return { ...mod.exports, secrets, code: out.outputFiles[0].text };
+    }));
+})();
+/** A tool of the test's own, which several accounts can use: node stands in for it. */
+const TOOL = { id: 'tool', name: 'Tool', command: process.execPath, run: { common: [], prompt: 'stdin' }, output: 'text', accounts: { env: 'TOOL_HOME', home: '~/.tool-of-the-test' } };
+
+test('App 與 VS Code 同時改供應商（providers.json）：帳號、用量上限、顏色都在，不會被另一邊較舊的副本蓋掉；同名的帳號是兩個帳號；對方的修改不用重新啟動就看得到', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { ProviderRegistry, secrets } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-two-providers-'));
+  const hub = () => new ProviderRegistry(dir, secrets(), () => undefined);
+  fs.writeFileSync(path.join(dir, 'providers.json'), JSON.stringify({ fromANewerVersion: ['kept'] }));
+  hub().upsert(TOOL);
+  // Both start from the same file, each with its own copy.
+  const app = hub();
+  const vscode = hub();
+  assert.deepEqual([app.get('tool')?.name, vscode.get('tool')?.name], ['Tool', 'Tool']);
+  app.setQuotaCap('tool', '10080:', 80);
+  app.addAccount('tool', 'work');
+  vscode.setColor('tool', '#112233');
+  const seen = (r) => {
+    const p = r.list().find((x) => x.spec.id === 'tool');
+    return { caps: p.quotaCaps, color: p.color, accounts: r.specs().filter((s) => s.accountOf).map((s) => s.id).sort() };
+  };
+  assert.deepEqual(seen(hub()), { caps: { '10080:': 80 }, color: '#112233', accounts: ['tool~work'] }, 'all three are on disk');
+  // The other way round, and a removal: only that account goes.
+  vscode.setDefaults('tool', 'a-model');
+  app.setOrder(['tool', 'claude']);
+  vscode.addAccount('tool', 'home');
+  app.removeAccount('tool~work', false);
+  assert.deepEqual(seen(hub()), { caps: { '10080:': 80 }, color: '#112233', accounts: ['tool~home'] });
+  assert.equal(hub().defaults('tool').model, 'a-model');
+  assert.equal(hub().list()[0].spec.id, 'tool');
+  // The same name on both sides: two accounts, not one taken for the other.
+  assert.notEqual(app.addAccount('tool', 'team'), vscode.addAccount('tool', 'team'));
+  assert.equal(hub().specs().filter((s) => s.accountName === 'team').length, 2);
+  // Read without a restart and without a change of its own: at most a second later.
+  app.setQuotaCap('tool', '300:', 50);
+  await new Promise((r) => setTimeout(r, 1100));
+  assert.deepEqual(vscode.quotaCaps('tool'), { '10080:': 80, '300:': 50 });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'providers.json'), 'utf8')).fromANewerVersion, ['kept']);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('另一邊改了供應商：這一邊只通知畫面一次，新加的帳號也在這一邊檢查登入；自己的改動不算；OmniRoute 兩邊各跑一份時，各用各的位址', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { ProviderRegistry, secrets } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-follow-'));
+  const hub = () => new ProviderRegistry(dir, secrets(), () => undefined);
+  hub().upsert(TOOL);
+  const app = hub();
+  const vscode = hub();
+  assert.deepEqual([app.follow(), vscode.follow()], [false, false]);
+  const id = app.addAccount('tool', 'work');
+  assert.equal(app.follow(), false, 'its own change');
+  assert.equal(vscode.follow(), true);
+  assert.deepEqual([...vscode.auth.keys()], [id], 'its sign-in is looked at here too, and no other CLI is asked again');
+  assert.equal(vscode.follow(), false, 'told once');
+  // A change of its own right after the other's: the other's is still told.
+  app.setColor('tool', '#112233');
+  vscode.setQuotaCap('tool', '300:', 50);
+  assert.equal(vscode.follow(), true);
+  app.removeAccount(id, false);
+  assert.equal(vscode.follow(), true);
+  assert.deepEqual([vscode.get(id), vscode.auth.get(id)], [undefined, undefined]);
+  // Each hub starts an OmniRoute of its own, on another port and with another key: described by itself, not by the other.
+  const omni = (port) => ({ ...TOOL, id: 'omniroute', name: 'OmniRoute', accounts: undefined, modelSource: { type: 'extension' }, docsUrl: `http://127.0.0.1:${port}` });
+  app.upsert(omni(1));
+  vscode.upsert(omni(2));
+  app.follow();
+  assert.deepEqual([app.get('omniroute').docsUrl, vscode.get('omniroute').docsUrl], ['http://127.0.0.1:1', 'http://127.0.0.1:2']);
+  // Turned off on one side: gone on both.
+  vscode.remove('omniroute');
+  app.follow();
+  assert.deepEqual([app.get('omniroute'), vscode.get('omniroute')], [undefined, undefined]);
+  await new Promise((r) => setTimeout(r, 300));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('App 與 VS Code 同時改能力（capabilities.json）：各加一個 MCP、各改一個角色的指示、各切一個擴充的選項，全部都在；對方的修改不用重新啟動就看得到', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { CapabilityStore, ExtensionService, secrets } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-two-caps-'));
+  const registry = { get: () => undefined, forgetModels() {}, checkAuth: async () => undefined };
+  const hub = () => {
+    const caps = new CapabilityStore(dir, secrets());
+    return { caps, ext: new ExtensionService({ dataDir: dir, bundledDir: path.join(dir, 'bundled'), capabilities: caps, registry, secrets: secrets(), onChange: () => undefined }) };
+  };
+  const app = hub();
+  const vscode = hub();
+  const server = (id) => ({ id, enabled: true, transport: 'stdio', command: 'x' });
+  await app.caps.saveServer(server('from-app'));
+  await vscode.caps.saveServer(server('from-vscode'));
+  // The page sends every role's instructions, as it last saw them: only the role that was edited changes.
+  app.caps.setInstructions({ executor: 'written in the app' });
+  vscode.caps.setInstructions({ planner: 'written in VS Code' });
+  app.ext.setOptions({ id: 'ponytail', level: 'lite' });
+  vscode.ext.setOptions({ id: 'agent-skills', skill: 'tdd', on: true });
+  app.ext.setOptions({ id: 'agent-skills', skill: 'debugging', on: false });
+  vscode.caps.setSkill('mine', { enabled: false });
+  const now = hub().caps.get();
+  assert.deepEqual(now.mcpServers.map((s) => s.id), ['from-app', 'from-vscode']);
+  assert.deepEqual(now.instructions, { executor: 'written in the app', planner: 'written in VS Code' });
+  assert.equal(now.extensions.ponytail.level, 'lite');
+  assert.deepEqual(now.extensions['agent-skills'].skills, { tdd: true, debugging: false });
+  assert.deepEqual(Object.keys(now.skills), ['mine']);
+  // An instruction taken away again on one side, a server on the other.
+  vscode.caps.setInstructions({ executor: 'written in the app', planner: '' });
+  await app.caps.deleteServer('from-vscode');
+  await new Promise((r) => setTimeout(r, 1100));
+  for (const h of [app, vscode, hub()]) {
+    assert.deepEqual(h.caps.get().instructions, { executor: 'written in the app' });
+    assert.deepEqual(h.caps.get().mcpServers.map((s) => s.id), ['from-app']);
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('App 與 VS Code 同時計用量（usage.json）：兩邊的次數與 token 相加，不少也不重複；用量上限的紀錄留最新的一筆', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { UsageTracker } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-two-usage-'));
+  // A conversation from before per-model counting: its numbers go in once, however many hubs start on it.
+  fs.mkdirSync(path.join(dir, 'runs', 'old'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'runs', 'old', 'run.json'), JSON.stringify({ agents: { a: { provider: 'tool', model: 'old', startedAt: Date.now() - 1000, tokens: { input: 7, output: 3, cached: 0 } } } }));
+  const hub = () => new UsageTracker(dir, () => undefined);
+  const specs = [{ id: 'tool', name: 'Tool' }];
+  const of = (u) => {
+    const s = u.cachedSummary(specs)[0];
+    return { runs: s.today.runs, input: s.today.input, errors: s.today.errors, models: Object.fromEntries((s.models ?? []).map((m) => [m.model, m.last7.runs])), limit: s.limitHit?.message };
+  };
+  const app = hub();
+  const vscode = hub();
+  const saved = () => new Promise((r) => setTimeout(r, 1300));
+  for (let i = 0; i < 4; i++) app.recordRun('tool', 'm1');
+  app.recordUsage('tool', { input: 100, output: 1 }, 'm1');
+  app.recordError('tool', 'usage limit reached (first)');
+  vscode.recordRun('tool', 'm2');
+  vscode.recordUsage('tool', { input: 20 }, 'm2');
+  // What a hub counted shows on its own page before it is saved.
+  assert.equal(of(vscode).runs, 1);
+  await saved();
+  assert.deepEqual(of(hub()), { runs: 5, input: 120, errors: 1, models: { old: 1, m1: 4, m2: 1 }, limit: 'usage limit reached (first)' });
+  // Again, from what each remembers now: nothing twice; the later limit replaces the earlier one.
+  vscode.recordRun('tool', 'm2');
+  app.recordRun('tool', 'm1');
+  await new Promise((r) => setTimeout(r, 20));
+  vscode.recordError('tool', 'usage limit reached (second)');
+  await saved();
+  for (const h of [hub(), app, vscode]) assert.deepEqual(of(h), { runs: 7, input: 120, errors: 2, models: { old: 1, m1: 5, m2: 2 }, limit: 'usage limit reached (second)' });
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('兩個程序同時連續改供應商、能力與用量：每一筆都在，沒有一筆被對方蓋掉，也沒有留下鎖或暫存檔', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { spawn } = await import('node:child_process');
+  const { ProviderRegistry, CapabilityStore, UsageTracker, secrets, code } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-two-processes-'));
+  const data = path.join(dir, 'data');
+  new ProviderRegistry(data, secrets(), () => undefined).upsert(TOOL);
+  fs.writeFileSync(path.join(dir, 'stores.cjs'), code);
+  const hub = `const fs = require('fs'); const S = require(${JSON.stringify(path.join(dir, 'stores.cjs'))});
+    const none = async () => undefined, secrets = { get: none, set: none, delete: none, keys: async () => [] }, me = process.argv[1];
+    const r = new S.ProviderRegistry(${JSON.stringify(data)}, secrets, () => {}), c = new S.CapabilityStore(${JSON.stringify(data)}, secrets), u = new S.UsageTracker(${JSON.stringify(data)}, () => {});
+    process.stdout.write('ready');
+    process.stdin.once('data', () => {
+      for (let i = 0; i < 25; i++) {
+        r.setQuotaCap('tool', me + i + ':', 50);
+        c.setSkill(me + i, { enabled: false });
+        u.recordRun('tool', me);
+      }
+      setTimeout(() => process.exit(0), 1500);
+    });`;
+  const two = ['app', 'vscode'].map((name) => spawn(process.execPath, ['-e', hub, name], { stdio: ['pipe', 'pipe', 'inherit'] }));
+  await Promise.all(two.map((p) => new Promise((r) => p.stdout.once('data', r))));
+  const ended = two.map((p) => new Promise((r) => p.once('exit', r)));
+  for (const p of two) p.stdin.write('go');
+  assert.deepEqual(await Promise.all(ended), [0, 0]);
+  const all = ['app', 'vscode'].flatMap((name) => Array.from({ length: 25 }, (_, i) => name + i)).sort();
+  assert.deepEqual(Object.keys(new ProviderRegistry(data, secrets(), () => undefined).quotaCaps('tool')).map((k) => k.slice(0, -1)).sort(), all);
+  assert.deepEqual(Object.keys(new CapabilityStore(data, secrets()).get().skills).sort(), all);
+  const counted = new UsageTracker(data, () => undefined).cachedSummary([{ id: 'tool', name: 'Tool' }])[0];
+  assert.deepEqual([counted.today.runs, ...counted.models.map((m) => m.last7.runs)], [50, 25, 25]);
+  assert.deepEqual(fs.readdirSync(data).filter((f) => /\.(lock|tmp)$|broken/.test(f)), []);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('設定檔只剩一半（例如寫到一半斷電）：不當成第一次使用，原檔改名留下、內容不變，用預設值繼續；沒有檔案才是第一次使用', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { SettingsStore, ProviderRegistry, CapabilityStore, UsageTracker, secrets } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-broken-'));
+  const open = () => [new SettingsStore(dir), new ProviderRegistry(dir, secrets(), () => undefined), new CapabilityStore(dir, secrets()), new UsageTracker(dir, () => undefined)];
+  const kept = () => fs.readdirSync(dir).filter((f) => f.includes('.broken-')).sort();
+  let [settings, registry, caps, usage] = open();
+  assert.deepEqual(kept(), [], 'nothing there yet: a first run, nothing to say');
+  settings.set({ accent: '#123456' });
+  registry.upsert(TOOL);
+  caps.setInstructions({ all: 'be brief' });
+  usage.recordRun('tool');
+  await new Promise((r) => setTimeout(r, 1300));
+  const half = {};
+  for (const f of ['settings.json', 'providers.json', 'capabilities.json', 'usage.json']) {
+    const text = fs.readFileSync(path.join(dir, f), 'utf8');
+    half[f] = text.slice(0, Math.floor(text.length / 2));
+    fs.writeFileSync(path.join(dir, f), half[f]);
+  }
+  // Aivenue starts again, the app and VS Code on the same files.
+  [settings, registry, caps, usage] = open();
+  open();
+  assert.equal(settings.get().accent, '#3156c6');
+  assert.equal(registry.get('tool'), undefined);
+  assert.ok(registry.get('claude'), 'the built-in providers are there');
+  settings.set({ theme: 'dark' });
+  registry.setColor('claude', '#112233');
+  await caps.saveServer({ id: 's', enabled: true, transport: 'stdio', command: 'x' });
+  usage.recordRun('other');
+  await new Promise((r) => setTimeout(r, 1300));
+  // Each kept once, as it was; the files in use are whole again.
+  assert.deepEqual(kept().map((f) => f.split('.broken-')[0]), ['capabilities.json', 'providers.json', 'settings.json', 'usage.json']);
+  for (const f of kept()) assert.equal(fs.readFileSync(path.join(dir, f), 'utf8'), half[f.split('.broken-')[0]], f);
+  for (const f of Object.keys(half)) JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+  // A file saved by an editor with a byte order mark is whole.
+  fs.writeFileSync(path.join(dir, 'settings.json'), '\uFEFF' + JSON.stringify({ accent: '#abcdef', appearanceVersion: 2 }));
+  assert.equal(new SettingsStore(dir).get().accent, '#abcdef');
+  assert.equal(kept().length, 4);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('執行中設定檔壞掉：用這一邊記得的內容補回來，壞檔留著；連補都寫不進去時（硬碟滿了）什麼都不變，報錯，之後照樣補得回來', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { ProviderRegistry, secrets } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-broken-later-'));
+  const file = path.join(dir, 'providers.json');
+  const app = new ProviderRegistry(dir, secrets(), () => undefined);
+  app.upsert(TOOL);
+  app.setQuotaCap('tool', '300:', 50);
+  const half = fs.readFileSync(file, 'utf8').slice(0, 120);
+  fs.writeFileSync(file, half);
+  const { renameSync } = nfs;
+  nfs.renameSync = (from, to) => {
+    if (String(from).endsWith('.tmp')) throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+    return renameSync(from, to);
+  };
+  try {
+    assert.throws(() => app.setColor('tool', '#112233'), /ENOSPC/);
+  } finally {
+    nfs.renameSync = renameSync;
+  }
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => f.startsWith('providers')), ['providers.json']);
+  assert.equal(fs.readFileSync(file, 'utf8'), half);
+  await new Promise((r) => setTimeout(r, 1100));
+  assert.deepEqual(app.quotaCaps('tool'), { '300:': 50 }, 'still known here');
+  app.setColor('tool', '#112233');
+  const again = new ProviderRegistry(dir, secrets(), () => undefined);
+  assert.deepEqual([again.get('tool')?.name, again.quotaCaps('tool'), again.list().find((p) => p.spec.id === 'tool').color], ['Tool', { '300:': 50 }, '#112233']);
+  const kept = fs.readdirSync(dir).filter((f) => f.includes('.broken-'));
+  assert.deepEqual(kept.map((f) => fs.readFileSync(path.join(dir, f), 'utf8')), [half]);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('用量檔被另一個程序一直鎖著：這一邊不會每秒都卡住等鎖；數字留在記憶體，鎖放開後一起存進去', { exclusive: true }, async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { spawn } = await import('node:child_process');
+  const { UsageTracker } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-usage-lock-'));
+  const usage = new UsageTracker(dir, () => undefined);
+  const lock = path.join(dir, 'usage.json.lock');
+  const holder = spawn(process.execPath, ['-e', `
+    const fs = require('fs'), os = require('os');
+    fs.writeFileSync(${JSON.stringify(lock)}, JSON.stringify({ pid: process.pid, started: Math.round(Date.now() - process.uptime() * 1000), host: os.hostname(), token: 'holder' }), { flag: 'wx' });
+    process.stdout.write('held');
+    setTimeout(() => {}, 60000);`], { stdio: ['ignore', 'pipe', 'ignore'] });
+  // How long this process was stuck: a timer every 50 ms notices.
+  let stuck = 0;
+  let last = Date.now();
+  const beat = setInterval(() => {
+    stuck += Math.max(0, Date.now() - last - 200);
+    last = Date.now();
+    usage.recordRun('tool');
+  }, 50);
+  try {
+    await new Promise((r) => holder.stdout.once('data', r));
+    await new Promise((r) => setTimeout(r, 9000));
+    assert.ok(stuck > 1000 && stuck < 4500, `waited for the lock once, not every second (${stuck} ms)`);
+  } finally {
+    clearInterval(beat);
+    holder.kill();
+    await new Promise((r) => holder.once('exit', r));
+  }
+  const shown = usage.cachedSummary([{ id: 'tool' }])[0].today.runs;
+  usage.flush();
+  assert.equal(new UsageTracker(dir, () => undefined).cachedSummary([{ id: 'tool' }])[0].today.runs, shown);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Linux：你自己收緊過權限的設定檔（chmod 600），存檔後仍是那個權限', { skip: process.platform === 'win32' && 'Windows has no such permissions' }, async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { ProviderRegistry, secrets } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-mode-'));
+  const file = path.join(dir, 'providers.json');
+  const registry = new ProviderRegistry(dir, secrets(), () => undefined);
+  registry.upsert(TOOL);
+  fs.chmodSync(file, 0o600);
+  registry.setQuotaCap('tool', '300:', 50);
+  assert.equal((fs.statSync(file).mode & 0o777).toString(8), '600');
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

@@ -1412,6 +1412,54 @@ test('只回答別的 agent 問題的那一輪不能改檔案：唯讀旗標和�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+/** One turn of a stand-in CLI that is given a shared MCP server with a key; `during`: the files in the temporary folder while it runs. */
+async function keyedTurn(over = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-keys-'));
+  const tmpDir = path.join(dir, 'tmp-app');
+  const script = path.join(dir, 'cli.js');
+  fs.writeFileSync(script, "console.log(JSON.stringify({ type: 'item.completed', item: { id: 'm', type: 'agent_message', text: 'ran ' + process.argv.slice(2).join(' ') } }));");
+  const spec = { id: 'fake', name: 'Fake', command: process.execPath, run: { fresh: [[script]], common: [['--mcp-config', '{mcpConfigFile}'], ['--model', '{model}']], prompt: 'stdin' }, output: 'codex-jsonl' };
+  const mcpServers = [{ name: 'shared', transport: 'stdio', command: 'x', args: [], env: { API_KEY: 'sk-secret' }, secretEnv: ['API_KEY'], headers: {}, secretHeaders: [] }];
+  const files = () => (fs.existsSync(tmpDir) ? fs.readdirSync(tmpDir) : []);
+  const got = { said: '', during: [] };
+  const run = W.runAgent({
+    spec, prompt: 'q', cwd: dir, mode: 'write', tmpDir, mcpServers, signal: new AbortController().signal, ...over,
+    onEvent: (e) => {
+      if (e.kind !== 'message') return;
+      got.said += e.text;
+      got.during = files().map((f) => ({ text: fs.readFileSync(path.join(tmpDir, f), 'utf8'), mode: fs.statSync(path.join(tmpDir, f)).mode & 0o777 }));
+      got.dirMode = fs.statSync(tmpDir).mode & 0o777;
+    },
+  });
+  got.result = await run.catch((e) => ({ thrown: e.message }));
+  // (A turn's own file goes a moment after its CLI ended.)
+  for (let i = 0; i < 50 && files().length; i++) await new Promise((r) => setTimeout(r, 20));
+  got.left = files();
+  fs.rmSync(dir, { recursive: true, force: true });
+  return got;
+}
+
+test('交給 CLI 的設定檔裡有金鑰：執行時才有，結束就刪；CLI 啟動不了時也刪；還沒開始就被停止的，不寫檔案也不啟動 CLI', async () => {
+  const ran = await keyedTurn();
+  assert.match(ran.said, /--mcp-config .*mcp-.*\.json/);
+  assert.equal(ran.during.length, 1);
+  assert.match(ran.during[0].text, /sk-secret/);
+  assert.deepEqual(ran.left, []);
+  // It cannot even be started (here: an argument the system refuses).
+  const refused = await keyedTurn({ model: 'a\0b' });
+  assert.ok(refused.result.thrown, JSON.stringify(refused.result));
+  assert.deepEqual(refused.left, []);
+  // Aivenue closed while the turn was being prepared.
+  const stopped = await keyedTurn({ signal: AbortSignal.abort() });
+  assert.deepEqual([stopped.said, stopped.left], ['', []]);
+  assert.match(stopped.result.error, /已停止|Stopped/);
+});
+
+test('Linux：放金鑰的暫存資料夾與檔案，只有自己的帳號能讀', { skip: process.platform === 'win32' && 'file permissions are the user profile’s on Windows' }, async () => {
+  const ran = await keyedTurn();
+  assert.deepEqual([ran.dirMode.toString(8), ran.during[0].mode.toString(8)], ['700', '600']);
+});
+
 test('解碼：capture（git 等指令）與 wait_for 的檢查指令，輸出跨 chunk 也不會斷字', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-decode-'));
   const script = chunkedWriter(dir, 'writer.js', [`${KNOWN}\n`]);

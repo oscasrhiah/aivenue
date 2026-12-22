@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { writeAtomic } from './sharedFile';
 
 /** Where API keys live. Shells provide an OS-backed implementation (Electron safeStorage, VS Code SecretStorage). */
 export interface SecretStore {
@@ -36,7 +37,7 @@ export class FileSecretStore implements SecretStore {
 
   private write(data: Record<string, string>) {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    fs.writeFileSync(this.file, JSON.stringify(data, null, 2), { mode: 0o600 });
+    writeAtomic(this.file, JSON.stringify(data, null, 2), 0o600);
   }
 
   private enc(v: string) {

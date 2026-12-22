@@ -50,7 +50,7 @@ test('Agent Skills 是上游 222bf92 的版本：26 個 Skill，含 accessibilit
 test('accessibility-engineering 交給實作者和程式碼審查者，預設開啟；問答型與 meta Skill 仍預設關閉', async () => {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-skills-'));
   const cfg = {};
-  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (next) => Object.assign(cfg, next) };
+  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (change) => Object.assign(cfg, change(cfg)) };
   const s = new ExtensionService({ dataDir: data, bundledDir: BUNDLED, capabilities: caps, registry: {}, secrets: {}, onChange() {} });
   await s.setEnabled('agent-skills', true);
   const list = s.list().find((x) => x.id === 'agent-skills').skills;
@@ -86,7 +86,7 @@ test('impeccable 是上游 skill-v4.8.0 的 Skill 檔：啟動器、引擎版本
 test('impeccable：預設關閉；裝好後交給實作者與程式碼審查者，指令帶關閉使用統計的環境，解除安裝只刪 Aivenue 的副本', async () => {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-impeccable-'));
   const cfg = {};
-  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (next) => Object.assign(cfg, next) };
+  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (change) => Object.assign(cfg, change(cfg)) };
   const s = new ExtensionService({ dataDir: data, bundledDir: BUNDLED, capabilities: caps, registry: {}, secrets: {}, onChange() {} });
   const tools = path.join(data, 'tools', 'impeccable');
   const row = () => s.list().find((x) => x.id === 'impeccable');
@@ -151,7 +151,7 @@ test('開啟 impeccable 或 CodeGraph 時，安裝開始前顯示「準備安裝
     const data = fs.mkdtempSync(path.join(os.tmpdir(), `aivenue-${id}-`));
     const cfg = {};
     const seen = [];
-    const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (next) => Object.assign(cfg, next) };
+    const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (change) => Object.assign(cfg, change(cfg)) };
     const s = new ExtensionService({ dataDir: data, bundledDir: BUNDLED, capabilities: caps, registry: {}, secrets: {}, onChange: (list) => seen.push(list.find((x) => x.id === id)) });
     const first = (await s.setEnabled(id, true)).find((x) => x.id === id);
     for (let i = 0; i < 50 && s.list().find((x) => x.id === id).state === 'working'; i++) await new Promise((r) => setTimeout(r, 10));
@@ -223,7 +223,7 @@ test('Linux 套件的檔案權限：程式本體與內建 Skill 的 scripts/ 裡
 test('OmniRoute：免費池的候選全是免登入來源時，選單不列這個池；有一個能用的候選就列；全部列出，免費的排前面並標出', async () => {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-omni-'));
   const cfg = { omniroute: { onlyChecked: false } };
-  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (next) => Object.assign(cfg, next) };
+  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (change) => Object.assign(cfg, change(cfg)) };
   const s = new ExtensionService({ dataDir: data, bundledDir: BUNDLED, capabilities: caps, registry: { forgetModels() {}, checkAuth: async () => undefined }, secrets: {}, onChange() {} });
   const noauth = (model) => ({ provider: 'cloudflare-playground', connectionId: 'noauth', model, modelStr: model, excluded: false, reachable: true, breakerState: 'CLOSED' });
   // What the user's OmniRoute answered: only Antigravity connected, both free pools made of no-sign-in sources.
@@ -255,7 +255,7 @@ test('OmniRoute：免費池的候選全是免登入來源時，選單不列這�
 test('OmniRoute 接 OpenRouter：開授權頁（PKCE＋state），回呼帶對的 state 才換金鑰並交給 OmniRoute；錯的 state 不換', async () => {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-or-'));
   const cfg = {};
-  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (next) => Object.assign(cfg, next) };
+  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (change) => Object.assign(cfg, change(cfg)) };
   cfg.omniroute = { enabled: true };
   const opened = [];
   const s = new ExtensionService({ dataDir: data, bundledDir: BUNDLED, capabilities: caps, registry: {}, secrets: {}, onChange() {}, openExternal: (u) => opened.push(u) });
@@ -302,7 +302,7 @@ test('OmniRoute 接 OpenRouter：開授權頁（PKCE＋state），回呼帶對�
 test('OmniRoute 連線測試：新連線一開始停用、沒有模型，OmniRoute 自己的測試通過後才列出模型；Aivenue 重讀清單再用免費模型跑 agent 測試', async () => {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-omnitest-'));
   const cfg = {};
-  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (next) => Object.assign(cfg, next) };
+  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (change) => Object.assign(cfg, change(cfg)) };
   const s = new ExtensionService({ dataDir: data, bundledDir: BUNDLED, capabilities: caps, registry: { forgetModels() {}, checkAuth: async () => undefined }, secrets: {}, onChange() {} });
   let active = false;
   const asked = [];
@@ -327,7 +327,7 @@ test('OmniRoute 連線測試：新連線一開始停用、沒有模型，OmniRou
 test('OmniRoute 連線測試：第一個模型回 410（已不提供），換下一個測試，並把它從選單拿掉；金鑰錯誤這類就不換', async () => {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-omnigone-'));
   const cfg = {};
-  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (next) => Object.assign(cfg, next) };
+  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (change) => Object.assign(cfg, change(cfg)) };
   const s = new ExtensionService({ dataDir: data, bundledDir: BUNDLED, capabilities: caps, registry: { forgetModels() {}, checkAuth: async () => undefined }, secrets: {}, onChange() {} });
   const asked = [];
   s.omniFetch = async (p, init = {}) => {
@@ -362,7 +362,7 @@ test('OmniRoute 連線測試：第一個模型回 410（已不提供），換下
 test('OmniRoute 連線測試：先請 OmniRoute 向供應商同步模型清單，再挑模型（改名後的新模型會被用到）', async () => {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-omnisync-'));
   const cfg = {};
-  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (next) => Object.assign(cfg, next) };
+  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (change) => Object.assign(cfg, change(cfg)) };
   const s = new ExtensionService({ dataDir: data, bundledDir: BUNDLED, capabilities: caps, registry: { forgetModels() {}, checkAuth: async () => undefined }, secrets: {}, onChange() {} });
   let synced = false;
   const calls = [];
@@ -389,7 +389,7 @@ test('OmniRoute 連線測試：先請 OmniRoute 向供應商同步模型清單�
 /** A service with a fake OmniRoute: `answer(path, init)` returns what OmniRoute would. */
 const fakeOmni = async (answer, cfg = { omniroute: { onlyChecked: false } }) => {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-omnifake-'));
-  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (next) => Object.assign(cfg, next) };
+  const caps = { skillsDir: path.join(data, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (change) => Object.assign(cfg, change(cfg)) };
   const s = new ExtensionService({ dataDir: data, bundledDir: BUNDLED, capabilities: caps, registry: { forgetModels() {}, checkAuth: async () => undefined }, secrets: {}, onChange() {} });
   s.omniFetch = async (p, init = {}) => {
     // Like OmniRoute 3.8.52: a request pinned to a connection is answered by it, and the answer says so.

@@ -23,6 +23,14 @@ function GeneralPane() {
       <div className="pane-head">
         <h2>{t('一般', 'General')}</h2>
       </div>
+      {!!host?.brokenFiles?.length && (
+        <div className="note warn broken-files" role="status">
+          {host.brokenFiles.map((kept) => (
+            <div key={kept}>{t(`${kept.split('.broken-')[0]} 讀不出來，已改名保留為 ${kept}。`, `${kept.split('.broken-')[0]} could not be read and was kept as ${kept}.`)}</div>
+          ))}
+          {t('如果少了設定，原本的內容還在保留的檔案裡，就放在下方的資料位置；不需要時刪掉檔案，這裡就不再提醒。', 'If settings are missing, what they were is still in the kept file, in the data folder shown below. Delete it when you no longer need it, and this note goes too.')}
+        </div>
+      )}
       <div className="settings-group">
         <section className="setting">
           <div>

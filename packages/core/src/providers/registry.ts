@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import type { ArgGroup, AuthMode, CatalogProvider, ModelInfo, ProviderInfo, ProviderSpec } from '../types';
 import { capture, childPath, openTerminal, resolveCommand, specCommand, takesEffort, terminalLine, type TerminalRequest } from '../proc';
 import type { SecretStore } from '../secrets';
+import { SharedJson } from '../sharedFile';
 import { L } from '../i18n';
 import { BUILTIN_PROVIDERS, RETIRED_BUILTINS } from './builtin';
 import { lookupModel } from '../modelContext';
@@ -269,9 +270,13 @@ function located(p: ProviderSpec): ProviderSpec {
   return { ...p, commandPaths: shipped ? known : [...new Set([...saved, ...known])] };
 }
 
+/** How often reading looks whether the other hub changed the file: the providers are read all the time. */
+const LOOK_MS = 1000;
+
 export class ProviderRegistry {
-  private file: string;
-  private stored: StoredProviders = { providers: [], hidden: [], settings: {}, accounts: [] };
+  private file: SharedJson<StoredProviders>;
+  /** Providers an extension runs (OmniRoute), as this hub described them: the other hub runs its own, at another address. */
+  private own = new Map<string, ProviderSpec>();
   /** Each extra account's config folder lives here: <dataDir>/accounts/<provider>/<slug>. */
   private accountsDir: string;
   private auth = new Map<string, ProviderInfo['auth']>();
@@ -285,7 +290,15 @@ export class ProviderRegistry {
   private measured: Record<string, number> = {};
 
   constructor(dataDir: string, private secrets: SecretStore, onChange: () => void) {
-    this.file = path.join(dataDir, 'providers.json');
+    this.file = new SharedJson<StoredProviders>(path.join(dataDir, 'providers.json'), (raw) => ({
+      // (What a newer version on the other side keeps there stays.)
+      ...raw,
+      providers: Array.isArray(raw.providers) ? raw.providers : [],
+      hidden: Array.isArray(raw.hidden) ? raw.hidden : [],
+      settings: raw.settings && typeof raw.settings === 'object' ? raw.settings : {},
+      accounts: Array.isArray(raw.accounts) ? raw.accounts : [],
+      order: Array.isArray(raw.order) ? raw.order.filter((x: unknown) => typeof x === 'string') : undefined,
+    }));
     this.measuredFile = path.join(dataDir, 'model-context.json');
     try {
       this.measured = JSON.parse(fs.readFileSync(this.measuredFile, 'utf8'));
@@ -294,24 +307,33 @@ export class ProviderRegistry {
     }
     this.accountsDir = path.join(dataDir, 'accounts');
     this.onChange = onChange;
-    try {
-      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      this.stored = {
-        providers: Array.isArray(raw.providers) ? raw.providers : [],
-        hidden: Array.isArray(raw.hidden) ? raw.hidden : [],
-        settings: raw.settings && typeof raw.settings === 'object' ? raw.settings : {},
-        accounts: Array.isArray(raw.accounts) ? raw.accounts : [],
-        order: Array.isArray(raw.order) ? raw.order.filter((x: unknown) => typeof x === 'string') : undefined,
-      };
-    } catch {
-      // first run
-    }
     this.ready = secrets
       .keys()
       .then((keys) => {
         for (const k of keys) if (k.startsWith('apikey:')) this.keyed.add(k.slice(7));
       })
       .catch(() => undefined);
+  }
+
+  /** The saved providers, the other hub's changes included. For reading only: every change goes through file.change(). */
+  private get stored(): StoredProviders {
+    return this.file.get(LOOK_MS);
+  }
+
+  /**
+   * Whether the other hub changed the providers since the last call. One that is new here, or works differently now, has
+   * its sign-in checked (its state is this hub's own).
+   */
+  follow(): boolean {
+    const before = this.file.news();
+    if (!before) return false;
+    const now = this.stored;
+    const as = (stored: StoredProviders) => new Map(this.specs(stored).map((p) => [p.id, JSON.stringify([p, stored.settings[p.id]?.authMode])]));
+    const was = as(before);
+    const is = as(now);
+    for (const [id, spec] of is) if (was.get(id) !== spec) void this.checkAuth(id).catch(() => undefined);
+    for (const id of was.keys()) if (!is.has(id)) this.auth.delete(id);
+    return true;
   }
 
   get secureSecrets(): boolean {
@@ -327,17 +349,18 @@ export class ProviderRegistry {
     if (!spec) throw new Error(unknownProvider(id));
     if (mode === 'api' && !spec.apiKey) throw new Error(L(`${spec.name} 沒有設定 API 模式（請在進階設定加入 apiKey 欄位）`, `${spec.name} has no API mode (add an apiKey field in the advanced settings)`));
     if (baseUrl && !/^https?:\/\//.test(baseUrl)) throw new Error(L('Base URL 必須以 http:// 或 https:// 開頭', 'Base URL must start with http:// or https://'));
-    this.stored.settings[id] = { ...this.stored.settings[id], authMode: mode, baseUrl: baseUrl?.trim() || undefined };
-    this.save();
+    this.file.change((s) => {
+      s.settings[id] = { ...s.settings[id], authMode: mode, baseUrl: baseUrl?.trim() || undefined };
+    });
     await this.checkAuth(id);
   }
 
   /** Default model / reasoning effort used when a role does not choose its own. */
   setDefaults(id: string, model?: string, effort?: string) {
-    if (!this.get(id)) throw new Error(unknownProvider(id));
-    const cur = this.stored.settings[id] ?? { authMode: 'subscription' };
-    this.stored.settings[id] = { ...cur, defaultModel: model?.trim() || undefined, defaultEffort: effort?.trim() || undefined };
-    this.save();
+    this.file.change((s) => {
+      if (!this.get(id)) throw new Error(unknownProvider(id));
+      s.settings[id] = { ...(s.settings[id] ?? { authMode: 'subscription' }), defaultModel: model?.trim() || undefined, defaultEffort: effort?.trim() || undefined };
+    });
     this.onChange();
   }
 
@@ -373,38 +396,40 @@ export class ProviderRegistry {
     const name = custom ? custom.name : cp!.name;
     const what = kind === 'plan' ? L('訂閱方案', 'subscription plan') : kind === 'local' ? L('本機模型', 'local models') : L('按量計費 API', 'pay-as-you-go API');
     const firstModel = cp?.models[0]?.id;
-    // Adding the same plan / API again (another key) is another account, not a replacement.
     let id = `api-${pid}`;
-    let n = 1;
-    while (this.get(id)) id = `api-${pid}-${++n}`;
-    const spec: ProviderSpec = {
-      ...base,
-      id,
-      name: n > 1 ? `${name}（${n}）` : name,
-      accountOf: n > 1 ? `api-${pid}` : undefined,
-      description: L(`${name} — ${what}，透過 OpenCode 執行`, `${name} — ${what}, run through OpenCode`),
-      login: undefined,
-      logout: undefined,
-      status: {},
-      docsUrl: cp?.doc ?? base.docsUrl,
-      apiKey: {
-        env: 'AIVENUE_API_KEY',
-        extraEnv: input.extraEnv && Object.keys(input.extraEnv).length ? input.extraEnv : undefined,
-        settingsExtra: { provider: { [pid]: providerCfg } },
-        note: cp ? L(`金鑰對應 ${cp.env[0] ?? 'API key'}${cp.api ? `；端點 ${cp.api}` : ''}`, `Key for ${cp.env[0] ?? 'API key'}${cp.api ? `; endpoint ${cp.api}` : ''}`) : custom!.baseURL,
-      },
-      modelSource: custom ? undefined : { type: 'catalog', providerId: pid },
-      models: custom ? [`${pid}/${custom.model}`] : undefined,
-      defaultModel: input.model ? (input.model.includes('/') && !cp?.models.some((m) => m.id === input.model) ? input.model : `${pid}/${input.model}`) : custom ? `${pid}/${custom.model}` : firstModel ? `${pid}/${firstModel}` : undefined,
-      catalog: { providerId: pid, kind },
-      profile: { plan: 4, review: 4, code: 4, speed: 4, vision: cp ? cp.models.some((m) => m.vision) : false, pdf: false },
-    };
-    this.upsert(spec);
-    this.stored.settings[spec.id] = { ...this.stored.settings[spec.id], authMode: 'api' };
-    this.save();
+    this.file.change((s) => {
+      // Adding the same plan / API again (another key) is another account, not a replacement.
+      let n = 1;
+      while (this.get(id)) id = `api-${pid}-${++n}`;
+      const spec: ProviderSpec = {
+        ...base,
+        id,
+        name: n > 1 ? `${name}（${n}）` : name,
+        accountOf: n > 1 ? `api-${pid}` : undefined,
+        description: L(`${name} — ${what}，透過 OpenCode 執行`, `${name} — ${what}, run through OpenCode`),
+        login: undefined,
+        logout: undefined,
+        status: {},
+        docsUrl: cp?.doc ?? base.docsUrl,
+        apiKey: {
+          env: 'AIVENUE_API_KEY',
+          extraEnv: input.extraEnv && Object.keys(input.extraEnv).length ? input.extraEnv : undefined,
+          settingsExtra: { provider: { [pid]: providerCfg } },
+          note: cp ? L(`金鑰對應 ${cp.env[0] ?? 'API key'}${cp.api ? `；端點 ${cp.api}` : ''}`, `Key for ${cp.env[0] ?? 'API key'}${cp.api ? `; endpoint ${cp.api}` : ''}`) : custom!.baseURL,
+        },
+        modelSource: custom ? undefined : { type: 'catalog', providerId: pid },
+        models: custom ? [`${pid}/${custom.model}`] : undefined,
+        defaultModel: input.model ? (input.model.includes('/') && !cp?.models.some((m) => m.id === input.model) ? input.model : `${pid}/${input.model}`) : custom ? `${pid}/${custom.model}` : firstModel ? `${pid}/${firstModel}` : undefined,
+        catalog: { providerId: pid, kind },
+        profile: { plan: 4, review: 4, code: 4, speed: 4, vision: cp ? cp.models.some((m) => m.vision) : false, pdf: false },
+      };
+      this.put(s, spec);
+      s.settings[id] = { ...s.settings[id], authMode: 'api' };
+    });
+    this.onChange();
     // Local servers usually need no key, but OpenCode still expects one to be set.
-    await this.setApiKey(spec.id, input.key?.trim() || (kind === 'local' ? 'not-needed' : undefined));
-    return spec.id;
+    await this.setApiKey(id, input.key?.trim() || (kind === 'local' ? 'not-needed' : undefined));
+    return id;
   }
 
   private modelCache = new Map<string, { at: number; models: ModelInfo[] }>();
@@ -565,20 +590,15 @@ export class ProviderRegistry {
     return { env, args: [...(spec.apiKey.args ?? []), ...shared.args], settingsExtra: spec.apiKey.settingsExtra, notices: shared.notices };
   }
 
-  private save() {
-    fs.mkdirSync(path.dirname(this.file), { recursive: true });
-    fs.writeFileSync(this.file, JSON.stringify(this.stored, null, 2));
-  }
-
-  specs(): ProviderSpec[] {
+  specs(stored = this.stored): ProviderSpec[] {
     const out: ProviderSpec[] = [];
     for (const b of BUILTIN_PROVIDERS) {
-      if (this.stored.hidden.includes(b.id)) continue;
-      out.push(located(this.stored.providers.find((p) => p.id === b.id) ?? b));
+      if (stored.hidden.includes(b.id)) continue;
+      out.push(located(stored.providers.find((p) => p.id === b.id) ?? b));
     }
-    for (const p of this.stored.providers) if (!BUILTIN_PROVIDERS.some((b) => b.id === p.id) && !RETIRED_BUILTINS.includes(p.id)) out.push(located(p));
+    for (const p of stored.providers) if (!BUILTIN_PROVIDERS.some((b) => b.id === p.id) && !RETIRED_BUILTINS.includes(p.id)) out.push(located(this.own.get(p.id) ?? p));
     // Each extra account runs the same tool with its own config folder, as a provider of its own.
-    for (const a of this.stored.accounts) {
+    for (const a of stored.accounts) {
       const base = out.find((s) => s.id === a.providerId && s.accounts);
       if (!base?.accounts || !SAFE_SLUG.test(a.slug) || !SAFE_SLUG.test(a.providerId)) continue;
       const home = path.join(this.accountsDir, a.providerId, a.slug);
@@ -603,16 +623,17 @@ export class ProviderRegistry {
 
   /** Add another account of a tool that supports several (its own sign-in, used side by side). */
   addAccount(providerId: string, name: string): string {
-    const base = this.get(providerId);
-    if (!base?.accounts || base.accountOf) throw new Error(L('這個工具不支援多個帳號', 'This tool does not support several accounts'));
     const clean = name.trim().slice(0, 40);
     if (!clean) throw new Error(L('請輸入帳號名稱', 'Enter a name for the account'));
     // Folder-safe id; names without Latin letters (e.g. 「第二個」) get a numbered one.
     let slug = clean.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'account-1';
-    for (let i = 2; this.stored.accounts.some((a) => a.providerId === providerId && a.slug === slug); i++) slug = `${slug.replace(/-\d+$/, '')}-${i}`;
-    this.stored.accounts.push({ providerId, slug, name: clean });
-    fs.mkdirSync(path.join(this.accountsDir, providerId, slug), { recursive: true });
-    this.save();
+    this.file.change((s) => {
+      const base = this.get(providerId);
+      if (!base?.accounts || base.accountOf) throw new Error(L('這個工具不支援多個帳號', 'This tool does not support several accounts'));
+      for (let i = 2; s.accounts.some((a) => a.providerId === providerId && a.slug === slug); i++) slug = `${slug.replace(/-\d+$/, '')}-${i}`;
+      s.accounts.push({ providerId, slug, name: clean });
+      fs.mkdirSync(path.join(this.accountsDir, providerId, slug), { recursive: true });
+    });
     const id = `${providerId}~${slug}`;
     void this.checkAuth(id).catch(() => undefined);
     this.onChange();
@@ -621,13 +642,13 @@ export class ProviderRegistry {
 
   /** Remove an extra account; `deleteData` also deletes its config folder (its sign-in and history). */
   removeAccount(id: string, deleteData: boolean): void {
-    const spec = this.get(id);
-    const account = this.stored.accounts.find((a) => `${a.providerId}~${a.slug}` === id);
-    if (!spec?.accountOf || !account) throw new Error(L('這不是額外加入的帳號', 'This is not an extra account'));
-    this.stored.accounts = this.stored.accounts.filter((a) => a !== account);
-    delete this.stored.settings[id];
+    const account = this.file.get().accounts.find((a) => `${a.providerId}~${a.slug}` === id);
+    if (!this.get(id)?.accountOf || !account) throw new Error(L('這不是額外加入的帳號', 'This is not an extra account'));
+    this.file.change((s) => {
+      s.accounts = s.accounts.filter((a) => `${a.providerId}~${a.slug}` !== id);
+      delete s.settings[id];
+    });
     this.auth.delete(id);
-    this.save();
     // The folder comes from the stored account (never from a spec), and must be exactly accounts/<provider>/<slug>.
     const dir = path.join(this.accountsDir, account.providerId, account.slug);
     const rel = path.relative(this.accountsDir, dir).split(path.sep);
@@ -663,10 +684,11 @@ export class ProviderRegistry {
 
   /** The colour the user picked for a provider or account ("#rrggbb"); none gives back its usual one. */
   setColor(id: string, color?: string): void {
-    if (!this.get(id)) throw new Error(L('找不到這個供應商', 'Provider not found'));
     if (color && !/^#[0-9a-f]{6}$/i.test(color)) throw new Error(L('顏色格式不正確', 'Invalid colour'));
-    this.stored.settings[id] = { ...(this.stored.settings[id] ?? { authMode: this.authMode(id) }), color: color?.toLowerCase() || undefined };
-    this.save();
+    this.file.change((s) => {
+      if (!this.get(id)) throw new Error(L('找不到這個供應商', 'Provider not found'));
+      s.settings[id] = { ...(s.settings[id] ?? { authMode: 'subscription' }), color: color?.toLowerCase() || undefined };
+    });
     this.onChange();
   }
 
@@ -675,14 +697,15 @@ export class ProviderRegistry {
    * workflow stops and asks once the account's window is used this far.
    */
   setQuotaCap(id: string, window: string, percent?: number): void {
-    if (!this.get(id)) throw new Error(L('找不到這個供應商', 'Provider not found'));
     if (percent !== undefined && !(Number.isFinite(percent) && percent > 0 && percent <= 100)) throw new Error(L('上限要是 1 到 100 之間的百分比', 'The cap must be a percentage from 1 to 100'));
-    const cur = this.stored.settings[id] ?? { authMode: this.authMode(id) };
-    const caps = { ...cur.caps };
-    if (percent === undefined) delete caps[window];
-    else caps[window] = Math.round(percent * 10) / 10;
-    this.stored.settings[id] = { ...cur, caps: Object.keys(caps).length ? caps : undefined };
-    this.save();
+    this.file.change((s) => {
+      if (!this.get(id)) throw new Error(L('找不到這個供應商', 'Provider not found'));
+      const cur = s.settings[id] ?? { authMode: 'subscription' };
+      const caps = { ...cur.caps };
+      if (percent === undefined) delete caps[window];
+      else caps[window] = Math.round(percent * 10) / 10;
+      s.settings[id] = { ...cur, caps: Object.keys(caps).length ? caps : undefined };
+    });
     this.onChange();
   }
 
@@ -692,8 +715,9 @@ export class ProviderRegistry {
   }
 
   setOrder(ids: string[]): void {
-    this.stored.order = ids.filter((id, i) => typeof id === 'string' && ids.indexOf(id) === i);
-    this.save();
+    this.file.change((s) => {
+      s.order = ids.filter((id, i) => typeof id === 'string' && ids.indexOf(id) === i);
+    });
     this.onChange();
   }
 
@@ -726,6 +750,11 @@ export class ProviderRegistry {
   }
 
   upsert(spec: ProviderSpec): void {
+    this.file.change((s) => this.put(s, spec));
+    this.onChange();
+  }
+
+  private put(s: StoredProviders, spec: ProviderSpec): void {
     const err = validateSpec(spec);
     if (err) throw new Error(err);
     // Account fields are derived from the stored accounts, never taken from a saved spec.
@@ -733,25 +762,27 @@ export class ProviderRegistry {
     delete spec.accountOf;
     delete spec.accountHome;
     delete spec.accountName;
-    this.stored.providers = this.stored.providers.filter((p) => p.id !== spec.id).concat(spec);
-    this.stored.hidden = this.stored.hidden.filter((h) => h !== spec.id);
-    this.save();
-    this.onChange();
+    s.providers = s.providers.filter((p) => p.id !== spec.id).concat(spec);
+    s.hidden = s.hidden.filter((h) => h !== spec.id);
+    if (spec.modelSource?.type === 'extension') this.own.set(spec.id, spec);
   }
 
   remove(id: string): void {
-    this.stored.providers = this.stored.providers.filter((p) => p.id !== id);
-    if (BUILTIN_PROVIDERS.some((b) => b.id === id) && !this.stored.hidden.includes(id)) this.stored.hidden.push(id);
+    this.file.change((s) => {
+      s.providers = s.providers.filter((p) => p.id !== id);
+      if (BUILTIN_PROVIDERS.some((b) => b.id === id) && !s.hidden.includes(id)) s.hidden.push(id);
+    });
+    this.own.delete(id);
     this.auth.delete(id);
-    this.save();
     this.onChange();
   }
 
   /** Drop the user's override of a built-in (and un-hide it). */
   reset(id: string): void {
-    this.stored.providers = this.stored.providers.filter((p) => p.id !== id);
-    this.stored.hidden = this.stored.hidden.filter((h) => h !== id);
-    this.save();
+    this.file.change((s) => {
+      s.providers = s.providers.filter((p) => p.id !== id);
+      s.hidden = s.hidden.filter((h) => h !== id);
+    });
     this.onChange();
   }
 

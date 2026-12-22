@@ -217,6 +217,18 @@ async function dropUnsupported(spec: ProviderSpec, raw: string[]): Promise<strin
 }
 
 export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
+  const files: string[] = [];
+  try {
+    return await runTurn(o, files);
+  } catch (e) {
+    // It could not even start: nothing else deletes what was written for it (it may hold keys).
+    for (const f of files) fs.rmSync(f, { force: true });
+    throw e;
+  }
+}
+
+/** `files`: the temporary files it writes. */
+async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentResult> {
   const { spec } = o;
   const resolved = resolveCommand(specCommand(spec));
   let seq = o.seqStart ?? 0;
@@ -234,6 +246,8 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
     emit({ kind: 'error', text: error });
     return { lastSeq: seq, exitCode: null, finalText: '', error, resumed: false };
   }
+  // Stopped while the turn was being prepared (Aivenue closing, say): no CLI, and no file with keys written for one.
+  if (o.signal.aborted) return { lastSeq: seq, exitCode: null, finalText: '', error: L('已停止', 'Stopped'), resumed: false };
 
   const canResume = !!(o.resumeSessionId && spec.run.resume && spec.capabilities?.resume !== false);
   const tokens: Record<string, string | undefined> = {
@@ -277,8 +291,9 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
 
   let mcpFile: string | undefined;
   if (servers.length || o.auth?.settingsExtra) {
-    fs.mkdirSync(o.tmpDir, { recursive: true });
+    fs.mkdirSync(o.tmpDir, { recursive: true, mode: 0o700 });
     mcpFile = path.join(o.tmpDir, `mcp-${randomUUID()}.json`);
+    files.push(mcpFile);
     const config: Record<string, unknown> = { ...(o.auth?.settingsExtra ?? {}) };
     if (servers.length && spec.mcpConfigFormat === 'opencode') {
       const entries: Record<string, unknown> = {};
