@@ -5552,7 +5552,8 @@ export class Orchestrator {
         if (!goesOn) p.endedAt = atStart || !p.alive ? (p.checkedAt ?? run.updatedAt) : now();
         p.alive = false;
       }
-      this.touch(run);
+      // Nothing new in the conversation: an old one must not look like a recent one.
+      this.touch(run, run.updatedAt);
     }
   }
 
@@ -5853,9 +5854,9 @@ export class Orchestrator {
     this.touch(run);
   }
 
-  private touch(run: WorkflowRun) {
-    run.updatedAt = now();
-    trackWaiting(run, run.updatedAt);
+  private touch(run: WorkflowRun, at = now()) {
+    run.updatedAt = at;
+    trackWaiting(run, at);
     this.d.store.save(run);
     if (this.pushTimers.has(run.id)) return;
     this.pushTimers.set(

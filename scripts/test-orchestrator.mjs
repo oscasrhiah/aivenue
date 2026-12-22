@@ -5053,12 +5053,14 @@ test('背景程序：工作流結束時由 Aivenue 停掉的、保留執行但�
     fs.writeFileSync(path.join(orch.d.store.dirOf(r.id), 'run.json'), JSON.stringify({ ...left, status }));
     const { orch: again } = setup({ dir });
     again.suspendAll();
-    const p = of(again.runs.get(r.id), got.keep);
-    return [p.alive, p.endedAt];
+    const run = again.runs.get(r.id);
+    const p = of(run, got.keep);
+    return [p.alive, p.endedAt, run.updatedAt];
   };
-  assert.deepEqual(reopened('completed'), [false, 1234]);
+  // (Its last change stays when it was: opening Aivenue does not make an old conversation a recent one.)
+  assert.deepEqual(reopened('completed'), [false, 1234, left.updatedAt]);
   // Cut off, and may go on: its end is recorded then, so that the agent is told.
-  assert.deepEqual(reopened('interrupted'), [false, undefined]);
+  assert.deepEqual(reopened('interrupted'), [false, undefined, left.updatedAt]);
 });
 
 test('同一張圖重畫後，下一則訊息的檔案清單記下新的寫入時間（大小相同也一樣），畫面才會換成新的圖', async () => {
