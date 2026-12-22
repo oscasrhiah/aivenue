@@ -158,6 +158,11 @@ test('執行限制：預設關閉，開啟後時間／費用／循環各自生�
 test('錯誤分類：服務問題與邏輯錯誤分開', () => {
   assert.equal(W.classifyFailure('Error 429: Too Many Requests'), 'rate_limit');
   assert.equal(W.classifyFailure('You exceeded your current quota, please check your plan and billing details'), 'quota');
+  // Claude Code names the plan's window; a limit of another kind is not the plan's.
+  for (const said of ["You've hit your 5-hour limit · resets 7:30pm (UTC)", "You've hit your limit · resets 3pm", "You've hit your weekly limit · resets Dec 28, 9am", "You've reached your Opus 4.5 limit", '5-hour limit reached ∙ resets 3pm', 'Weekly limit reached']) assert.equal(W.classifyFailure(said), 'quota', said);
+  assert.equal(W.classifyFailure('Rate limit reached for gpt-6 on tokens per min (TPM): Limit 30000. Please try again in 1.2s'), 'rate_limit');
+  for (const said of ["You've hit your rate limit", 'You have reached your request limit per minute']) assert.notEqual(W.classifyFailure(said), 'quota', said);
+  for (const said of ['You have reached your maximum context length limit', "You've hit your output token limit"]) assert.notEqual(W.classifyFailure(said), 'quota', said);
   assert.equal(W.classifyFailure('fetch failed: ECONNRESET'), 'network');
   assert.equal(W.classifyFailure('529 Overloaded'), 'model_service');
   assert.equal(W.classifyFailure('401 Unauthorized: invalid api key'), 'auth');
