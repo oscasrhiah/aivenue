@@ -294,11 +294,7 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
     if (supportsMcp) servers.push(...(o.mcpServers ?? []));
   }
 
-  let mcpFile: string | undefined;
   if (servers.length || o.auth?.settingsExtra) {
-    fs.mkdirSync(o.tmpDir, { recursive: true, mode: 0o700 });
-    mcpFile = path.join(o.tmpDir, `mcp-${randomUUID()}.json`);
-    files.push(mcpFile);
     const config: Record<string, unknown> = { ...(o.auth?.settingsExtra ?? {}) };
     if (servers.length && spec.mcpConfigFormat === 'opencode') {
       const entries: Record<string, unknown> = {};
@@ -322,9 +318,7 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
       }
       config.mcpServers = entries;
     }
-    // Temp file with the run's MCP setup (may hold secrets); deleted when the run ends.
-    fs.writeFileSync(mcpFile, JSON.stringify(config, null, 2), { mode: 0o600 });
-    tokens.mcpConfigFile = mcpFile;
+    tokens.mcpConfigFile = path.join(o.tmpDir, `mcp-${randomUUID()}.json`);
     tokens.mcpConfigJson = JSON.stringify(config);
   }
 
@@ -398,10 +392,7 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
   ];
   const args = await dropUnsupported(spec, rawArgs);
   // Stopped while it was getting ready: the CLI does not start at all (nothing would tell it to stop later).
-  if (o.signal.aborted) {
-    for (const f of files) fs.rmSync(f, { force: true });
-    return { lastSeq: seq, exitCode: null, sessionId: canResume ? o.resumeSessionId : undefined, resumed: canResume, finalText: '', error: L('已停止', 'Stopped') };
-  }
+  if (o.signal.aborted) return { lastSeq: seq, exitCode: null, sessionId: canResume ? o.resumeSessionId : undefined, resumed: canResume, finalText: '', error: L('已停止', 'Stopped') };
   const extraEnv: Record<string, string> = { ...(o.toolEnv ?? {}), ...secretProcessEnv, ...(o.auth?.env ?? {}), ...(pickMode(spec.modeEnv, modeKey) ?? {}) };
   for (const [k, v] of Object.entries(spec.run.env ?? {})) {
     const r = renderGroups([[v]], tokens);
@@ -416,6 +407,14 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
     : '';
   const pooled = persistent && canResume ? o.keepAlive!.pool.take(o.resumeSessionId!, fingerprint) : undefined;
   if (persistent && !pooled) args.push(...renderGroups(persistent.args, tokens));
+
+  // The MCP setup as a file (it may hold secrets): only for a CLI that starts now and is told to read it. Deleted when it ends.
+  const mcpFile = !pooled && [...args, ...Object.values(extraEnv)].some((v) => tokens.mcpConfigFile && v.includes(tokens.mcpConfigFile)) ? tokens.mcpConfigFile : undefined;
+  if (mcpFile) {
+    files.push(mcpFile);
+    fs.mkdirSync(o.tmpDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(mcpFile, tokens.mcpConfigJson!, { mode: 0o600 });
+  }
 
   emit({ kind: 'prompt', text: instructions && tokens.systemPrompt ? `[--append-system-prompt]\n${instructions}\n\n---\n\n${prompt}` : prompt });
   emit({
@@ -443,7 +442,6 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
   }, o.cwd);
 
   if (persistent) {
-    if (pooled && mcpFile) fs.rm(mcpFile, { force: true }, () => undefined);
     if (pooled) {
       o.keepAlive!.onReuse(pooled.secret);
       // A follow-up message (another workflow) now uses it.

@@ -1916,12 +1916,12 @@ test('只回答別的 agent 問題的那一輪不能改檔案：唯讀旗標和�
 });
 
 /** One turn of a stand-in CLI that is given a shared MCP server with a key; `during`: the files in the temporary folder while it runs. */
-async function keyedTurn(over = {}) {
+async function keyedTurn({ spec: how, ...over } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-keys-'));
   const tmpDir = path.join(dir, 'tmp-app');
   const script = path.join(dir, 'cli.js');
-  fs.writeFileSync(script, "console.log(JSON.stringify({ type: 'item.completed', item: { id: 'm', type: 'agent_message', text: 'ran ' + process.argv.slice(2).join(' ') } }));");
-  const spec = { id: 'fake', name: 'Fake', command: process.execPath, run: { fresh: [[script]], common: [['--mcp-config', '{mcpConfigFile}'], ['--model', '{model}']], prompt: 'stdin' }, output: 'codex-jsonl' };
+  fs.writeFileSync(script, "const env = ['API_KEY', 'OPENCODE_CONFIG_CONTENT', 'CLI_SETTINGS'].map((k) => process.env[k]).filter(Boolean); console.log(JSON.stringify({ type: 'item.completed', item: { id: 'm', type: 'agent_message', text: 'ran ' + [...process.argv.slice(2), ...env].join(' ') } }));");
+  const spec = { id: 'fake', name: 'Fake', command: process.execPath, output: 'codex-jsonl', ...(how?.(script) ?? { run: { fresh: [[script]], common: [['--mcp-config', '{mcpConfigFile}'], ['--model', '{model}']], prompt: 'stdin' } }) };
   const mcpServers = [{ name: 'shared', transport: 'stdio', command: 'x', args: [], env: { API_KEY: 'sk-secret' }, secretEnv: ['API_KEY'], headers: {}, secretHeaders: [] }];
   const files = () => (fs.existsSync(tmpDir) ? fs.readdirSync(tmpDir) : []);
   const got = { said: '', during: [] };
@@ -1931,7 +1931,7 @@ async function keyedTurn(over = {}) {
       if (e.kind !== 'message') return;
       got.said += e.text;
       got.during = files().map((f) => ({ text: fs.readFileSync(path.join(tmpDir, f), 'utf8'), mode: fs.statSync(path.join(tmpDir, f)).mode & 0o777 }));
-      got.dirMode = fs.statSync(tmpDir).mode & 0o777;
+      got.dirMode = fs.statSync(tmpDir, { throwIfNoEntry: false })?.mode & 0o777;
     },
   });
   got.result = await run.catch((e) => ({ thrown: e.message }));
@@ -1956,6 +1956,35 @@ test('交給 CLI 的設定檔裡有金鑰：執行時才有，結束就刪；CLI
   const stopped = await keyedTurn({ signal: AbortSignal.abort() });
   assert.deepEqual([stopped.said, stopped.left], ['', []]);
   assert.match(stopped.result.error, /已停止|Stopped/);
+});
+
+test('放金鑰的設定檔只寫給會去讀它的 CLI：Codex 和 OpenCode 從環境變數拿到同一份設定，硬碟上不會多一份明文的金鑰；只在環境變數或常駐參數提到這個檔案的也算會讀', async () => {
+  const builtin = (id) => (script) => {
+    const { run, mcpFlags, mcpConfigFormat, mcpServerExtra, mcpHttpStyle } = W.BUILTIN_PROVIDERS.find((p) => p.id === id);
+    // (Node stands in for the CLI and runs the script, whatever comes after it.)
+    return { mcpFlags, mcpConfigFormat, mcpServerExtra, mcpHttpStyle, run: { ...run, persistent: undefined, fresh: [[script], ...(run.fresh ?? [])] } };
+  };
+  const plain = (run) => (script) => ({ run: { fresh: [[script]], common: [], prompt: 'stdin', ...run } });
+  const kept = async (spec, over) => {
+    const { said, during, left } = await keyedTurn({ spec, ...over });
+    assert.match(said + during.map((f) => f.text), /sk-secret/, 'the CLI gets the key one way or the other');
+    assert.deepEqual(left, []);
+    return during.length;
+  };
+  const got = {};
+  for (const id of ['claude', 'qwen', 'copilot', 'codex', 'opencode']) got[id] = await kept(builtin(id));
+  assert.deepEqual(got, { claude: 1, qwen: 1, copilot: 1, codex: 0, opencode: 0 });
+  // OpenCode through an API or OmniRoute: the settings of that go the same way, beside the servers.
+  const api = await keyedTurn({ spec: builtin('opencode'), auth: { env: {}, args: [], settingsExtra: { provider: { mine: { name: 'Mine' } } } } });
+  assert.match(api.said, /"provider":\{"mine":\{"name":"Mine"\}\},"mcp":\{"shared"/);
+  assert.equal(api.during.length, 0);
+  // A CLI of the user's own that is told of the file by a variable (as Gemini's system settings are).
+  assert.equal(await kept(plain({ env: { CLI_SETTINGS: '{mcpConfigFile}' } })), 1);
+  assert.equal(await kept(plain({ env: { CLI_SETTINGS: '{mcpConfigFile}' } }), { mcpServers: [], auth: { env: {}, args: [], settingsExtra: { key: 'sk-secret' } } }), 1);
+  const alive = { persistent: { args: [['--settings', '{mcpConfigFile}']], stdinTemplate: '{promptJson}' } };
+  const pool = new W.CliPool(1000);
+  const stays = await keyedTurn({ spec: plain(alive), keepAlive: { pool, secret: 's', onReuse: () => undefined, onClose: () => undefined } });
+  assert.deepEqual([stays.during.length, stays.left], [1, []]);
 });
 
 test('Linux：放金鑰的暫存資料夾與檔案，只有自己的帳號能讀', { skip: process.platform === 'win32' && 'file permissions are the user profile’s on Windows' }, async () => {
