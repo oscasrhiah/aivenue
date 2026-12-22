@@ -114,15 +114,15 @@ test('Windows：選到 npm 並排的三個同名檔案中不能直接執行的�
   }
 });
 
-test('Windows：自己寫的 .cmd 放在名稱有空格或括號的資料夾也能指定，參數照樣完整；程式用系統的字碼頁回答時，原因讀得出來', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+test('Windows：自己寫的 .cmd 放在名稱有空格、括號、逗號、分號或等號的資料夾也能指定，參數照樣完整；程式用系統的字碼頁回答時，原因讀得出來', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
   const r = registry();
   r.upsert({ ...spec(undefined), id: 'lost', command: 'aivenue-no-such-cli' });
   const js = program('echo.js', "console.log(process.argv[2] === '--version' ? '2.0.31' : JSON.stringify(process.argv.slice(2)));");
-  for (const dir of ['plain', 'my tools', 'tools (x86) & more']) {
+  for (const dir of ['plain', 'my tools', 'tools (x86) & more', 'tools,misc', 'tools;misc', 'tools=misc']) {
     const cmd = program(`${dir}/wrap.cmd`, `@"${process.execPath}" "${js}" %*\r\n`);
     await r.setProgram('lost', cmd);
     assert.equal(r.list().find((p) => p.spec.id === 'lost').cliVersion, '2.0.31', dir);
-    const args = ['-c', 'two words', 'C:\\a folder\\', ''];
+    const args = ['-c', 'two words', 'C:\\a folder\\', '', '--set=a,b;c'];
     assert.deepEqual(JSON.parse((await capture(cmd, args)).stdout), args, dir);
     // Signing in runs it in a terminal, which is cmd.exe itself.
     const line = terminalLine({ title: 'x', command: resolveCommand(cmd), args: ['auth', 'two words'] });
