@@ -6,10 +6,10 @@ import { hub } from '../api';
 import { useT, type T } from '../i18n';
 import { cx, providerName } from '../util';
 import { ask } from './Ask';
+import { CopyChanges } from './Diff';
 import { useMenuKeys } from './RunTools';
 import { byFolder } from '../timeline';
 import { RadioList, useDialogKeys } from './Kit';
-import { CopyChanges } from './Diff';
 
 export const PERMISSION_ICON: Record<PermissionLevel, LucideIcon> = { plan: ClipboardList, ask: Hand, edit: Pencil, auto: Zap, full: ShieldAlert };
 

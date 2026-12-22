@@ -4758,7 +4758,7 @@ test('重新啟動後接續：檔案清單仍包含中斷前改的檔案；已�
 // ---------- 這則訊息改了哪幾行（changes.ts） ----------
 
 /** The working folder made a git project with these files committed. */
-function gitProject(cwd, files) {
+function gitFolder(cwd, files) {
   const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   git('init', '-q');
   git('config', 'core.autocrlf', 'false');
@@ -4775,7 +4775,7 @@ const work = (fn) => async (o, secret) => {
 
 test('這則訊息改了哪幾行：只算這次工作流開始之後的，執行中看到目前為止的；下一則訊息和它自己開始時比；不是 git 專案時說明原因', async () => {
   const { orch, cwd } = setup();
-  gitProject(cwd, { 'a.txt': '1\n2\n3\n' });
+  gitFolder(cwd, { 'a.txt': '1\n2\n3\n' });
   fs.appendFileSync(path.join(cwd, 'a.txt'), 'mine\n');
   const got = {};
   fakeAgents(orch, {
@@ -4817,7 +4817,7 @@ test('這則訊息改了哪幾行：只算這次工作流開始之後的，執�
 
 test('中斷、停止後接續：仍和這則訊息第一次開始時比；停止的工作流也看得到改了哪幾行；接在後面的訊息開始後，不再需要的內容會清掉', async () => {
   const first = setup();
-  gitProject(first.cwd, { 'a.txt': '1\n2\n3\n' });
+  gitFolder(first.cwd, { 'a.txt': '1\n2\n3\n' });
   fs.writeFileSync(path.join(first.cwd, 'idle.txt'), 'not in git, never changed\n');
   const at = path.join(first.cwd, 'a.txt');
   let wrote;
@@ -4880,7 +4880,7 @@ test('中斷、停止後接續：仍和這則訊息第一次開始時比；停�
 
 test('停止後馬上刪除對話：收尾的步驟不會把它的紀錄寫回來', async () => {
   const { orch, cwd } = setup();
-  gitProject(cwd, { 'a.txt': '1\n' });
+  gitFolder(cwd, { 'a.txt': '1\n' });
   let wrote;
   const ready = new Promise((res) => (wrote = res));
   fakeAgents(orch, {
@@ -4917,7 +4917,7 @@ test('停止後馬上刪除對話：收尾的步驟不會把它的紀錄寫回�
 
 test('還原這則訊息的檔案：清單標出已還原，對話記一行；有工作流在這個資料夾工作時不能還原；還原到一半開始的工作流會等它做完；Aivenue 重新開啟後仍可取消還原', async () => {
   const { orch, cwd, dir } = setup();
-  gitProject(cwd, { 'a.txt': 'a\n', 'gone.txt': 'g\n' });
+  gitFolder(cwd, { 'a.txt': 'a\n', 'gone.txt': 'g\n' });
   const read = (f) => (fs.existsSync(path.join(cwd, f)) ? fs.readFileSync(path.join(cwd, f), 'utf8') : undefined);
   let go;
   let seen;
@@ -4971,7 +4971,7 @@ test('還原這則訊息的檔案：清單標出已還原，對話記一行；�
 
 test('隔離副本：處理之前沒有還原（有捨棄）；套用後看得到專案裡改了哪幾行，還原會回到套用之前，你在這段時間自己改的都在，換行字元也一樣', async () => {
   const { orch, cwd } = setup();
-  const git = gitProject(cwd, { 'a.txt': 'a\r\nb\r\nc\r\n', 'mine.txt': 'm\n', 'old.txt': 'o\n' });
+  const git = gitFolder(cwd, { 'a.txt': 'a\r\nb\r\nc\r\n', 'mine.txt': 'm\n', 'old.txt': 'o\n' });
   const isolated = { isolation: 'worktree', plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } };
   const change = async (_o, secret, a) => {
     fs.writeFileSync(path.join(a.cwd, 'a.txt'), 'a\r\nB\r\nc\r\n');
@@ -5021,7 +5021,7 @@ test('工作資料夾是專案裡的子資料夾，套用隔離副本後還原�
   const { orch, cwd: root } = setup();
   const cwd = path.join(root, 'packages', 'app');
   fs.mkdirSync(cwd, { recursive: true });
-  gitProject(root, { 'top.txt': 't\n', 'packages/app/a.txt': 'a\n' });
+  gitFolder(root, { 'top.txt': 't\n', 'packages/app/a.txt': 'a\n' });
   fakeAgents(orch, {
     executor: [
       async (o, secret, a) => {
@@ -5041,7 +5041,7 @@ test('工作資料夾是專案裡的子資料夾，套用隔離副本後還原�
 
 test('隔離副本停止後先套用、再接續：之後看差異和還原都以套用之前的專案為準，套用進來的和接續後改的都算這則訊息', async () => {
   const { orch, cwd } = setup();
-  gitProject(cwd, { 'a.txt': 'a\n', 'b.txt': 'b\n' });
+  gitFolder(cwd, { 'a.txt': 'a\n', 'b.txt': 'b\n' });
   let wrote;
   const ready = new Promise((res) => (wrote = res));
   fakeAgents(orch, {
@@ -5074,7 +5074,7 @@ test('隔離副本停止後先套用、再接續：之後看差異和還原都�
 
 test('Aivenue 關閉時中斷的工作流也能還原，並說明不確定之後有沒有再改過；還原後接續，檔案清單照算；同一段時間在同一個資料夾工作的另一個對話會說出來', async () => {
   const first = setup();
-  gitProject(first.cwd, { 'a.txt': 'a\n' });
+  gitFolder(first.cwd, { 'a.txt': 'a\n' });
   let wrote;
   const cut = new Promise((res) => (wrote = res));
   fakeAgents(first.orch, {

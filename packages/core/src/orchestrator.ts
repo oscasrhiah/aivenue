@@ -100,11 +100,12 @@ import { CliPool } from './cliPool';
 import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneLine, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
-import { applyWorktree, createWorktree, gitStamp, keepWorktree, removeWorktree, safeGit, type Worktree } from './worktree';
-import { aroundApply, copyChanges, copyFileChange, forgetStart, liveChange, planRestore, recordEnd, recordStart, restore, savedChange, START_MS, undoRestore } from './changes';
+import { applyWorktree, createWorktree, gitStamp, keepWorktree, removeWorktree, safeGit } from './worktree';
 import * as P from './prompts';
 import { advisorPairing } from './advisorPairing';
 import { taskTitle } from './taskTitle';
+import { aroundApply, copyChanges, copyFileChange, forgetStart, liveChange, planRestore, recordEnd, recordStart, restore, savedChange, START_MS, undoRestore } from './changes';
+import type { Worktree } from './worktree';
 import type { GraphifyService } from './graphify';
 import { CODEGRAPH_TOOLS, type CodeGraphService, type CodeGraphStatus, type CodeGraphTool } from './codegraph';
 
@@ -2673,6 +2674,26 @@ export class Orchestrator {
     return { text: head.toString('utf8'), truncated: buf.length > head.length };
   }
 
+  /** Apply / keep / discard the result of an isolated (worktree) run. */
+  async worktreeAction(id: string, action: 'apply' | 'discard' | 'keep'): Promise<string> {
+    const run = this.runs.get(id);
+    const wt = run?.worktree;
+    if (!run || !wt) throw new Error(L('這個工作流沒有使用隔離模式', 'This workflow does not use isolation'));
+    if (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human') throw new Error(L('請等工作流結束或先停止它', 'Wait for the workflow to finish or stop it first'));
+    if (wt.state !== 'active') throw new Error(L('這個隔離副本已經處理過了', 'This isolated copy was already handled'));
+    const w = { cwd: wt.cwd, path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo };
+    // CLIs kept running for this conversation still have the copy open (Windows then refuses to delete it).
+    await this.pool.closeSessions(Object.values(run.agents).flatMap((a) => (a.sessionId ? [a.sessionId] : [])));
+    const note = action === 'apply' ? await this.applyCopy(run, w) : action === 'keep' ? await keepWorktree(w) : (await removeWorktree(w), L('已捨棄隔離副本', 'Isolated copy discarded'));
+    run.worktree = { ...wt, state: action === 'apply' ? 'applied' : action === 'keep' ? 'kept' : 'discarded', note };
+    // Follow-ups and "open folder" now point back at the user's project.
+    run.config.cwd = wt.origCwd;
+    if (action === 'apply') for (const o of run.outputs ?? []) o.abs = path.join(wt.origCwd, o.path);
+    this.log(run, note, 'info', true);
+    this.touch(run);
+    return note;
+  }
+
   /** One file's changed lines since this message's workflow started; while it runs (or was cut off), up to now. */
   async fileChange(id: string, file: string): Promise<FileChange> {
     const run = this.runs.get(id);
@@ -2825,26 +2846,6 @@ export class Orchestrator {
     const note = await applyWorktree(wt);
     for (const o of run.outputs ?? []) delete o.restore;
     if (after) await after(run.outputs ?? []).then(() => (run.changes = {}), () => undefined);
-    return note;
-  }
-
-  /** Apply / keep / discard the result of an isolated (worktree) run. */
-  async worktreeAction(id: string, action: 'apply' | 'discard' | 'keep'): Promise<string> {
-    const run = this.runs.get(id);
-    const wt = run?.worktree;
-    if (!run || !wt) throw new Error(L('這個工作流沒有使用隔離模式', 'This workflow does not use isolation'));
-    if (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human') throw new Error(L('請等工作流結束或先停止它', 'Wait for the workflow to finish or stop it first'));
-    if (wt.state !== 'active') throw new Error(L('這個隔離副本已經處理過了', 'This isolated copy was already handled'));
-    const w = { cwd: wt.cwd, path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo };
-    // CLIs kept running for this conversation still have the copy open (Windows then refuses to delete it).
-    await this.pool.closeSessions(Object.values(run.agents).flatMap((a) => (a.sessionId ? [a.sessionId] : [])));
-    const note = action === 'apply' ? await this.applyCopy(run, w) : action === 'keep' ? await keepWorktree(w) : (await removeWorktree(w), L('已捨棄隔離副本', 'Isolated copy discarded'));
-    run.worktree = { ...wt, state: action === 'apply' ? 'applied' : action === 'keep' ? 'kept' : 'discarded', note };
-    // Follow-ups and "open folder" now point back at the user's project.
-    run.config.cwd = wt.origCwd;
-    if (action === 'apply') for (const o of run.outputs ?? []) o.abs = path.join(wt.origCwd, o.path);
-    this.log(run, note, 'info', true);
-    this.touch(run);
     return note;
   }
 
