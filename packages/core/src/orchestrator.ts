@@ -498,6 +498,10 @@ export function sessionGone(error: string | undefined): boolean {
   );
 }
 /** Why a turn brought nothing: its error, and that not one line of its output could be read (agentRunner.ts), if so. */
+/** A turn that ended before its model had answered: what it was to say has not been read. */
+const unread = (res: RunAgentResult) => !!res.error && !res.answered;
+/** What the user wrote at the question about an agent without a result, in the prompt of the next one. */
+const userNote = (said?: string) => (said ? `\n\nUSER NOTE: ${said}` : '');
 const whyNothing = (res: RunAgentResult): string | undefined => [res.error, res.unreadable].filter(Boolean).join(L('。', '. ')) || undefined;
 
 /** Characters of a sub-agent's result per wait_subagent page (the first page is what a call without a page returns). */
@@ -1158,9 +1162,8 @@ export class Orchestrator {
     // A prompt that only continues a conversation says too little once that one is gone (moved to another provider).
     const start = () => (resume ? prompt : (o.fresh ?? prompt)) + (first ? this.userSays(run, info, first) : '');
     let res = await this.invoke(run, info, start(), mode, resume, seqStart, o.goesOn);
-    const unread = () => !!res.error && !res.answered;
     // (Failed before it read that: the next try gets it.)
-    if (first && unread()) {
+    if (first && unread(res)) {
       this.tellAgain(run, info, first);
       first = undefined;
     }
@@ -1190,7 +1193,7 @@ export class Orchestrator {
       // A conversation its CLI had not begun is begun anew. (`answered` is only said of a turn whose CLI was started.)
       if (res.answered === false && !res.resumed) info.sessionId = res.sessionId = undefined;
       const session = moved || again ? undefined : (res.sessionId ?? info.sessionId);
-      begun = !!session && (begun || !unread());
+      begun = !!session && (begun || !unread(res));
       const spec = this.d.registry.get(info.provider);
       const canResume = !!(session && spec?.run.resume && spec.capabilities?.resume !== false);
       // It replied that the message changes the plan: the planner updates it, then this agent goes on with that.
@@ -1208,9 +1211,9 @@ export class Orchestrator {
         ? await this.invoke(run, info, (updated ? '' : begun ? P.resumeAfterPause() : prompt) + extra, mode, session, res.lastSeq, begun || o.goesOn)
         : await this.invoke(run, info, start() + extra, mode, resume, res.lastSeq);
       if (note && !updated) this.autoReply(run, info, since);
-      planNews = updated && unread();
+      planNews = updated && unread(res);
       const words = [question && answer !== undefined && `Their answer to your question "${question.question}": ${answer}`, !updated && note].filter(Boolean).join('\n');
-      if (words && unread()) this.tellAgain(run, info, words);
+      if (words && unread(res)) this.tellAgain(run, info, words);
     }
     return res;
   }
@@ -4649,10 +4652,10 @@ export class Orchestrator {
       };
 
       let authorResult: Submission | undefined;
-      let note = '';
+      let said: string | undefined;
       const authorTried = new Set<string>();
       while (!off()) {
-        const { resume, prompt } = buildPrompt(note);
+        const { resume, prompt } = buildPrompt(userNote(said));
         // What this round's author may respond to: the issues of the review that sent the work back, and those of a goal
         // verification when the stage restarted from one.
         const lastVerify = run.stages.verify?.rounds.at(-1)?.verification;
@@ -4670,6 +4673,11 @@ export class Orchestrator {
           task: isPlan ? (n === 1 ? L('撰寫計畫草稿', 'Draft the plan') : L('依審查意見修改計畫', 'Revise the plan')) : n === 1 ? L('依計畫實作', 'Implement the plan') : L('依審查意見修正', 'Fix review issues'),
         });
         round.authorAgentId = a.info.id;
+        // (Not read: whoever works next gets it, also after a restart.)
+        if (unread(a.res)) {
+          this.tellNext(run, said);
+          said = undefined;
+        }
         if (!resume) stage.authorHandoff = undefined;
         if (a.info.sessionId) stage.authorSessionId = a.info.sessionId;
         if (a.sub) {
@@ -4701,9 +4709,9 @@ export class Orchestrator {
           stage.authorSessionId = undefined;
           this.log(run, L(`改由 ${this.providerName(cfg.author.provider)} 擔任${roleLabel(a.info.role)}`, `${this.providerName(cfg.author.provider)} takes over as ${roleLabel(a.info.role)}`), 'info', true);
         }
+        said = dec.text;
         // (No planner reads it any more: whoever implements does.)
-        if (off()) this.tellNext(run, dec.text);
-        note = dec.text ? `\n\nUSER NOTE: ${dec.text}` : '';
+        if (off()) this.tellNext(run, said);
       }
 
       if (!authorResult) break;
@@ -4914,7 +4922,7 @@ export class Orchestrator {
     stage.rounds.push(round);
     let reviewer = cfg.reviewer ?? cfg.author;
     let entry = from?.stage === 'implement' && from.entry ? `\n\n${from.entry.prompt()}` : '';
-    let note = '';
+    let said: string | undefined;
     let review: Review | undefined;
     const tried = new Set<string>();
     for (;;) {
@@ -4924,7 +4932,7 @@ export class Orchestrator {
       const resume = !!(this.keepsSessions(run) && stage.reviewerSessionId && spec?.run.resume && spec.capabilities?.resume !== false);
       // The whole prompt every time, also into a continued conversation: the role and the target never depend on what
       // the conversation remembers (a compaction, a restart, a pasted report written as an implementer).
-      const prompt = P.independentReviewPrompt(run.config, t, this.subBlock(run, 0)) + entry + note + (!resume && stage.reviewerHandoff ? P.handoffBlock(stage.reviewerHandoff) : '');
+      const prompt = P.independentReviewPrompt(run.config, t, this.subBlock(run, 0)) + entry + userNote(said) + (!resume && stage.reviewerHandoff ? P.handoffBlock(stage.reviewerHandoff) : '');
       entry = '';
       const before = await workspaceState(run.config.cwd);
       const r = await this.runRole(run, {
@@ -4943,6 +4951,10 @@ export class Orchestrator {
       // A state not taken whole (too many files…): no change seen is not "nothing changed".
       const unchecked = workspaceUnknown(before, after);
       round.reviewerAgentId = r.info.id;
+      if (unread(r.res)) {
+        this.tellNext(run, said);
+        said = undefined;
+      }
       if (!resume) stage.reviewerHandoff = undefined;
       if (r.info.sessionId) stage.reviewerSessionId = r.info.sessionId;
       if (unchecked) this.log(run, L(`無法確認審查期間工作資料夾是否變動：${unchecked}`, `Could not tell whether the working folder changed during the review: ${unchecked}`), 'warn', true);
@@ -4977,7 +4989,7 @@ export class Orchestrator {
         reviewer = cfg.reviewer = { provider: dec.optionId.slice(7) };
         stage.reviewerSessionId = undefined;
       }
-      note = dec.text ? `\n\nUSER NOTE: ${dec.text}` : '';
+      said = dec.text;
     }
     round.review = review;
     round.handoff = buildHandoff(run, 'implement', round);

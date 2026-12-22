@@ -4254,6 +4254,41 @@ test('送出的話或按「繼續」時寫的話還沒讀到就關閉 Aivenue：
   }
 });
 
+test('在「沒有產出結果」的詢問裡寫的話，下一次還沒讀到就又失敗：再下一次的 agent 收到一次，中間關閉過 Aivenue、只交摘要的也一樣', async () => {
+  const WORDS = '不要動正式資料庫';
+  for (const role of ['executor', 'independent']) {
+    for (const contextSharing of ['on_demand', 'summary']) {
+      for (const closed of [false, true]) {
+        const about = `${role}, ${contextSharing}${closed ? ', closed' : ''}`;
+        const s = setup();
+        const over = role === 'independent' ? { goal: 'review it', review: { commit: twoCommits(s.cwd).second }, contextSharing } : { ...withoutPlan, contextSharing };
+        const heard = [];
+        const hears = (then) => async (o, secret, x) => (heard.push(x.prompt.split(WORDS).length - 1), await then(o, secret, x));
+        const hands = role === 'independent' ? ['submit_review', { ...reviewReport, verdict: 'approve', issues: [] }] : ['submit_work', { summary: 'done' }];
+        const works = hears(async (o, secret) => void (await o.callTool(secret, ...hands)));
+        const boom = { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: 'boom' };
+        fakeAgents(s.orch, { [role]: [{ error: 'boom' }, hears(async () => boom), works] });
+        const id = s.orch.start(config(s.cwd, over)).id;
+        let r = await waitPending(s.orch, id);
+        const asked = r.pending.id;
+        s.orch.decide(id, asked, 'retry', WORDS);
+        await until(() => r.pending && r.pending.id !== asked);
+        if (closed) {
+          const n = reopen({ ...s, id, r });
+          fakeAgents(n.orch, { [role]: [works] });
+          if (!n.orch.autoResume().length) n.orch.resumeInterrupted(id);
+          r = await settle(n.orch, id);
+        } else {
+          s.orch.decide(id, r.pending.id, 'retry');
+          r = await settle(s.orch, id);
+        }
+        assert.equal(r.status, 'completed', `${about}: ${r.error}`);
+        assert.deepEqual(heard, [1, 1], about);
+      }
+    }
+  }
+});
+
 test('在詢問裡寫了話再按「暫停工作流」，按「繼續」時又寫了話：兩段都由接下來工作的 agent 讀到一次，不管問的是作者、審查者還是驗收者；暫停時關閉 Aivenue 也一樣', async () => {
   const WORDS = ['先看登入那一頁', '回覆用英文'];
   const f = { provider: 'fake' };
