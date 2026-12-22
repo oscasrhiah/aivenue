@@ -244,7 +244,7 @@ export class RunStore {
 
   /** Told when a run cannot be saved, once, and without `error` when it is saved again. */
   onUnsaved?: (run: WorkflowRun, error?: Error) => void;
-  private unsaved = new Set<string>();
+  private unsaved = new Map<string, WorkflowRun>();
 
   // ---------- client operations, kept with the runs they changed ----------
   /*
@@ -299,6 +299,11 @@ export class RunStore {
     return o && Date.now() - o.at < OP_KEEP_MS ? o : undefined;
   }
 
+  /** Whether what this operation changed is not on disk yet (its save failed). */
+  unsavedOp(op: string): boolean {
+    return [...this.unsaved.values()].some((run) => run.ops?.some((o) => o.op === op));
+  }
+
   private markOp(run: WorkflowRun) {
     const op = requestContext.getStore()?.op;
     const runs = op ? this.activeOps.get(op) : undefined;
@@ -317,19 +322,17 @@ export class RunStore {
   /**
    * Write now every run whose save is waiting. Before an operation is answered (and kept as done): what the user was
    * told happened must be on disk, so a hub that stops right after loses nothing a repeat of the operation would not
-   * bring back. Throws, once every run was tried, when one that `op` changed cannot be saved: another conversation's
-   * trouble is not this operation's. (One known not to be saved is not waiting here: it has its own next try.)
+   * bring back. A save that fails is no failure of the operation: what it did stands, and the conversation says that it is
+   * not saved. (One known not to be saved is not waiting here: it has its own next try.)
    */
-  flush(op?: string): void {
-    let failed: unknown;
+  flush(): void {
     for (const run of [...this.waiting.values()]) {
       try {
         this.saveNow(run);
-      } catch (e) {
-        if (!op || run.ops?.some((o) => o.op === op)) failed ??= e;
+      } catch {
+        // told and tried again (saveNow)
       }
     }
-    if (failed) throw failed;
   }
 
   /**
@@ -347,7 +350,7 @@ export class RunStore {
     } catch (e) {
       this.saveLater(run, this.retryMs).unref();
       if (!this.unsaved.has(run.id)) {
-        this.unsaved.add(run.id);
+        this.unsaved.set(run.id, run);
         this.onUnsaved?.(run, e as Error);
       }
       throw e;

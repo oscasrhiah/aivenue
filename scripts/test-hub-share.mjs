@@ -1153,7 +1153,7 @@ test(
   },
 );
 
-test('另一段對話存不進硬碟時，這一段的操作照樣成功；存不進去的那一段，你的操作會收到原因，hub 照常執行', async () => {
+test('另一段對話存不進硬碟時，這一段的操作照樣成功；存不進去的那一段，你的操作也算做完，由那段對話說一次存不進去，hub 照常執行；操作本身失敗時，說的是它自己的原因', async () => {
   const nfs = createRequire(import.meta.url)('node:fs');
   const { renameSync } = nfs;
   const dir = tmp('unsaved');
@@ -1161,6 +1161,7 @@ test('另一段對話存不進硬碟時，這一段的操作照樣成功；存�
   const a = await windowOf(ep, 'win-a', path.join(dir, 'projA'));
   const va = new View(ep, a.id);
   const fake = agents(hub, { hold: true });
+  const { store } = hub.orchestrator.d;
   try {
     const [bad, good] = [await va.call('workflows.start', { config: cfg(a.cwd) }), await va.call('workflows.start', { config: cfg(a.cwd) })];
     await until(() => fake.turns.length === 2, 'both agents to work');
@@ -1170,20 +1171,67 @@ test('另一段對話存不進硬碟時，這一段的操作照樣成功；存�
       return renameSync(from, to);
     };
     // The one that cannot be saved has a change waiting when something is done to the other.
-    hub.orchestrator.d.store.save(hub.orchestrator.runs.get(bad));
+    store.save(hub.orchestrator.runs.get(bad));
     assert.equal((await va.call('workflows.rename', { id: good, title: 'renamed' })).title, 'renamed');
     assert.equal(title(good), 'renamed');
-    // A run that was fine until this very operation.
-    hub.orchestrator.d.store.unsaved.clear();
-    clearTimeout(hub.orchestrator.d.store.saveTimers.get(bad));
-    hub.orchestrator.d.store.saveTimers.delete(bad);
-    await assert.rejects(va.call('workflows.rename', { id: bad, title: 'not saved' }), /EPERM/);
+    /** The run was fine until the operation that comes now. */
+    const fine = () => {
+      store.unsaved.clear();
+      clearTimeout(store.saveTimers.get(bad));
+      store.saveTimers.delete(bad);
+    };
+    fine();
+    assert.equal((await va.call('workflows.rename', { id: bad, title: 'not saved' })).title, 'not saved');
     assert.equal((await va.call('workflows.get', { id: bad })).config.title, 'not saved');
+    // One that fails after it changed something.
+    fine();
+    const { rename } = hub.orchestrator;
+    hub.orchestrator.rename = (id) => {
+      store.save(hub.orchestrator.runs.get(id));
+      throw new Error('a reason of its own');
+    };
+    await assert.rejects(va.call('workflows.rename', { id: bad, title: 'x' }), /^Error: a reason of its own$/);
+    hub.orchestrator.rename = rename;
+    const said = (id) => hub.orchestrator.runs.get(id).log.filter((l) => /存不到硬碟|cannot be saved/.test(l.text)).length;
+    assert.deepEqual([said(bad), said(good)], [1, 0]);
     nfs.renameSync = renameSync;
     fake.release();
     await until(() => ['completed', 'completed'].join() === [bad, good].map((id) => hub.orchestrator.runs.get(id).status).join(), 'both to end');
     await hub.close();
     assert.equal(title(bad), 'not saved', 'saved with what came meanwhile');
+  } finally {
+    nfs.renameSync = renameSync;
+    await hub.close();
+  }
+});
+
+test('硬碟滿了照樣送出的訊息，重送同一個操作不會開始第二次：同一個 hub 給原本的回覆；還沒存好 hub 就重新啟動，說的是不知道有沒有完成，不說已經做完', async () => {
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { renameSync } = nfs;
+  const dir = tmp('unsaved-again');
+  let { hub, ep } = await sharedHub(dir);
+  try {
+    const { cwd } = await windowOf(ep, 'win-a', path.join(dir, 'projA'));
+    let view = new View(ep, 'win-a');
+    let fake = agents(hub, { hold: true });
+    const start = () => view.call('workflows.start', { config: cfg(cwd) }, 'start-once');
+    // No room for a chat's record; the operation log, a small file, still gets in.
+    nfs.renameSync = (from, to) => {
+      if (String(to).startsWith(path.join(dir, 'runs'))) throw Object.assign(new Error('ENOSPC: no space left on device, rename'), { code: 'ENOSPC' });
+      return renameSync(from, to);
+    };
+    const id = await start();
+    await until(() => fake.turns.length, 'the agent to start');
+    assert.equal(await start(), id);
+    assert.deepEqual([[...hub.orchestrator.runs.keys()], fake.turns.length], [[id], 1]);
+    await hub.close();
+    nfs.renameSync = renameSync;
+    ({ hub, ep } = await sharedHub(dir));
+    fake = agents(hub, { hold: true });
+    view = new View(ep, 'win-a');
+    // The chat went with the first hub: called done, the page would open what is not there and drop what the user wrote.
+    await assert.rejects(start(), /不知道有沒有完成|whether it finished is unknown/);
+    assert.deepEqual([hub.orchestrator.runs.size, fake.turns.length], [0, 0]);
   } finally {
     nfs.renameSync = renameSync;
     await hub.close();

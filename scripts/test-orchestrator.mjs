@@ -6757,7 +6757,7 @@ test('工作到一半硬碟滿了：Aivenue 不會跟著結束，對話裡說一
   }
 });
 
-test('存不進去的對話：你的操作第一次會收到原因；刪掉它之後不會又被寫回來；試跑說得出存不進去', async () => {
+test('存不進去的對話：不擋住同時等著存的另一段，也不算你的操作失敗；刪掉它之後不會又被寫回來；試跑說得出存不進去', async () => {
   const { orch, cwd } = setup();
   const { store } = orch.d;
   store.retryMs = 60;
@@ -6766,11 +6766,12 @@ test('存不進去的對話：你的操作第一次會收到原因；刪掉它�
   store.flush();
   let d = fullDisk(a.id);
   try {
-    // Two are waiting: the one that can be saved is, and the reason of the other goes to who asked.
+    // Two are waiting: the one that can be saved is, and what was done to the other stands.
     const { updatedAt } = a;
     orch.rename(a.id, 'first');
     orch.rename(b.id, 'second');
-    assert.throws(() => store.flush(), /ENOSPC/);
+    store.flush();
+    assert.equal(a.config.title, 'first');
     assert.equal(JSON.parse(fs.readFileSync(path.join(store.dirOf(b.id), 'run.json'), 'utf8')).config.title, 'second');
     // Said in the conversation, which does not become a recent one by it.
     assert.deepEqual([a.log.filter((l) => NOT_SAVED.test(l.text)).length, a.updatedAt], [1, updatedAt]);
