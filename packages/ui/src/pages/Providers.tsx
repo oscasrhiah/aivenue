@@ -202,10 +202,18 @@ function CliPlace({ p, canPick }: { p: ProviderInfo; canPick: boolean }) {
   const [file, setFile] = useState('');
   const listId = useId();
   const s = p.spec;
-  const set = (params: { pick?: boolean; path?: string }) => run('program', async () => (await hub.call('providers.setProgram', { id: s.id, ...params }), setFile('')));
+  const set = (params: { pick?: boolean; path?: string }) => ((pressed.current = true), run('program', async () => (await hub.call('providers.setProgram', { id: s.id, ...params }), setFile(''))));
   const choosing = !p.installed || p.programMissing;
+  // The button pressed goes away once the program is the one in use (and is off while it is checked): the focus, left
+  // nowhere, goes to the one there is now, else to the provider's row.
+  const box = useRef<HTMLDivElement>(null);
+  const pressed = useRef(false);
+  useEffect(() => {
+    if (!pressed.current || busy || document.activeElement !== document.body) return;
+    (box.current?.querySelector<HTMLElement>('.row .btn:not(:disabled)') ?? box.current?.closest('.prow')?.querySelector<HTMLElement>('.prow-toggle'))?.focus();
+  }, [busy, choosing, s.program]);
   return (
-    <>
+    <div className="cli-place" ref={box}>
       {p.installed ? (
         <div className="muted small mono">
           {p.resolvedPath}
@@ -256,7 +264,7 @@ function CliPlace({ p, canPick }: { p: ProviderInfo; canPick: boolean }) {
       )}
       {choosing && <div className="muted tiny">{t('已經裝在別處時，指定它的執行檔；這個工具的其他帳號和透過它執行的供應商也會一起用。', "Installed somewhere else? Choose its program file; the tool's other accounts and the providers that run through it use it too.")}</div>}
       {error && <div className="note err">{error}</div>}
-    </>
+    </div>
   );
 }
 

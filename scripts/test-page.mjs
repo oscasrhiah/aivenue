@@ -636,6 +636,26 @@ test('供應商頁：Claude Code 有「只用 Aivenue 分享的 MCP 與 Skill」
   await p.until(`!${input}.checked`);
 });
 
+test('供應商頁：用鍵盤指定程式後，焦點留在這一家裡（「改回自動尋找」），改回自動尋找後也是；沒有成功時留在原本的按鈕', onPage, async () => {
+  const lost = { ...provider('codex', 'Codex', { command: 'codex' }), installed: false, auth: { state: 'unknown' }, authMode: 'subscription' };
+  const p = await open({ runs: [], providers: [lost] }, { hash: '#/settings/providers' });
+  const now = (change) => p.at(`window.push('providers', window.hub.providers = [{ ...window.hub.providers[0], ...${change}, spec: { ...window.hub.providers[0].spec, ...${change}.spec } }])`);
+  await p.click('.prow-toggle');
+  const button = (name) => `[...document.querySelectorAll('.prow-body .btn')].find((b) => b.textContent.trim() === '${name}')`;
+  await p.until(`!!${button('指定程式…')}`);
+  await p.at(`${button('指定程式…')}.focus(); window.refused['providers.setProgram'] = '這個檔案不能執行'`);
+  await p.press('Enter');
+  await p.until("/不能執行/.test(document.querySelector('.prow-body .note.err')?.textContent)");
+  assert.equal(await p.at(`document.activeElement === ${button('指定程式…')}`), true);
+  await p.at('window.refused = {}');
+  await p.press('Enter');
+  await now("{ installed: true, resolvedPath: '/opt/codex', spec: { program: '/opt/codex' } }");
+  await p.until(`document.activeElement === (${button('改回自動尋找')} ?? 0)`);
+  await p.press('Enter');
+  await now("{ installed: true, resolvedPath: '/usr/bin/codex', spec: { program: undefined } }");
+  await p.until("document.activeElement === document.querySelector('.prow-toggle')");
+});
+
 test('英文介面：側欄的收合沒有存成時，那句說明也是英文；停止 agent 失敗時說出原因（VS Code 不顯示瀏覽器自己的對話框）', async () => {
   const agent = { id: 'a1', role: 'executor', provider: 'codex', status: 'running', depth: 0, stage: 'implement', round: 1, task: '', startedAt: NOW - 60000, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] } };
   const run = chat('r1', 'My chat', { run: { status: 'running', endedAt: undefined, agents: { a1: agent }, stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'running', rounds: [{ n: 1, authorAgentId: 'a1' }] } } } });

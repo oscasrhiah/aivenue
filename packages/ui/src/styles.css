@@ -9738,6 +9738,11 @@ label > input[type="radio"] {
   flex: 0 0 72px;
 }
 
+/* (Only holds its lines together: they are laid out as the rest of the row's.) */
+.cli-place {
+  display: contents;
+}
+
 .prow-body .sub-switch {
   border: 0;
   padding: 0;
