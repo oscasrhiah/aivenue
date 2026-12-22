@@ -265,6 +265,7 @@ export class SharedJson<T extends object> {
     const timedOut = () => new Error('settings are being saved by another Aivenue: try again');
     // A lock judged held by a live owner is not checked again (that check runs a process query).
     const living = new Set<string>();
+    let refused = 0;
     for (;;) {
       try {
         const fd = fs.openSync(lock, 'wx');
@@ -275,7 +276,14 @@ export class SharedJson<T extends object> {
         }
         break;
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+        const { code } = e as NodeJS.ErrnoException;
+        // (Windows says this also while the last lock is just being removed.)
+        if (code === 'EPERM' && refused++ < 10) {
+          pause(20);
+          continue;
+        }
+        if (code !== 'EEXIST') throw e;
+        refused = 0;
         const seen = readLock(lock);
         if ('error' in seen) {
           // Could not be read. On Windows a lock being removed reads as EPERM for a moment: tried again until the

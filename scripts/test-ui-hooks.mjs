@@ -1025,6 +1025,39 @@ test('設定鎖：儲存後釋放時讀鎖檔短暫失敗（EPERM）會再試並
   }
 });
 
+test('設定鎖：另一邊正在收掉鎖檔的那一刻，Windows 不讓人建立新的（EPERM）：等一下就存得進去；一直不能建立時，不到一秒就帶著原因拒絕，什麼都沒改', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const out = await build({ entryPoints: ['packages/core/src/settings.ts'], bundle: true, platform: 'node', format: 'cjs', write: false, logLevel: 'silent' });
+  const mod = { exports: {} };
+  new Function('require', 'module', 'exports', out.outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-settings-making-'));
+  const disk = () => JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8'));
+  const store = new mod.exports.SettingsStore(dir);
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { openSync } = nfs;
+  let refuse;
+  nfs.openSync = (p, ...rest) => {
+    if (String(p).endsWith('settings.json.lock') && refuse()) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+    return openSync(p, ...rest);
+  };
+  try {
+    let refused = 0;
+    refuse = () => refused++ < 2;
+    store.set({ theme: 'dark' });
+    assert.deepEqual([refused, disk().theme], [3, 'dark']);
+    refuse = () => true;
+    const t0 = Date.now();
+    assert.throws(() => store.set({ theme: 'light' }), /EPERM/);
+    assert.ok(Date.now() - t0 < 1000, `${Date.now() - t0} ms`);
+    assert.deepEqual([store.get().theme, disk().theme], ['dark', 'dark']);
+  } finally {
+    nfs.openSync = openSync;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 /**
  * The copy buttons' clipboard (packages/ui/src/clipboard.ts) and the extension's side of it (packages/vscode/src/copy.ts),
  * bundled with stand-ins: the page's VS Code API (`globalThis.__vscodeApi`) and VS Code's clipboard (`__clipWrite`).
