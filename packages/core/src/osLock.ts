@@ -28,6 +28,11 @@ export function lockName(dataDir: string, key: string): string {
   return `aivenue-mem-${h}-${key.replace(/[^\w.-]/g, '_')}`;
 }
 
+/** The lock for changing the files of a folder: the app and the VS Code extension's service take turns. */
+export const filesLock = (dataDir: string, folder: string): string => lockName(dataDir, `files-${createHash('sha1').update(folder).digest('hex').slice(0, 12)}`);
+/** (There is none on macOS yet.) */
+export const canLock = process.platform === 'win32' || process.platform === 'linux';
+
 function address(name: string): string {
   if (process.platform === 'win32') return `\\\\.\\pipe\\${name}`;
   if (process.platform === 'linux') return `\0${name}`;
@@ -74,8 +79,11 @@ export async function isOsLockHeld(name: string): Promise<boolean> {
 /** In this process, one holder per name at a time (the OS lock covers the others). */
 const local = new Map<string, Promise<unknown>>();
 
-/** Run `fn` while holding the lock `name`. Only "name in use" is retried; other errors are reported as they are. */
-export async function withOsLock<T>(name: string, fn: () => T | Promise<T>, o: { timeoutMs?: number } = {}): Promise<T> {
+/**
+ * Run `fn` while holding the lock `name`. Only "name in use" is retried; other errors are reported as they are.
+ * `unref`: the lock is no reason to keep the process running, only what `fn` does.
+ */
+export async function withOsLock<T>(name: string, fn: () => T | Promise<T>, o: { timeoutMs?: number; unref?: boolean } = {}): Promise<T> {
   const before = local.get(name) ?? Promise.resolve();
   let done!: () => void;
   const mine = new Promise<void>((r) => (done = r));
@@ -90,6 +98,7 @@ export async function withOsLock<T>(name: string, fn: () => T | Promise<T>, o: {
     while (!server) {
       try {
         server = await listen(addr);
+        if (o.unref) server.unref();
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'EADDRINUSE') throw e;
         if (Date.now() + wait > deadline) throw new LockBusyError(name);

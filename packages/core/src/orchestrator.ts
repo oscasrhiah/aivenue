@@ -92,7 +92,7 @@ import { addCall, addObserved, addTurn, costBreakdown, promptTurn, roleParts, st
 import { memoryContentDigest, MemoryStore, type MemoryCandidate, type MemoryPatch } from './memoryStore';
 import { findProject, listProjects, normalizePath, relinkProject, resolveProject } from './memoryProject';
 import { fingerprint, recordEvent, stateDetail, WHOLE_CHECKOUT } from './memoryVerify';
-import { holdOsLock, isOsLockHeld, lockName } from './osLock';
+import { canLock, filesLock, holdOsLock, isOsLockHeld, LockBusyError, lockName, withOsLock } from './osLock';
 import { fromNote, fromRuling, fromUserMessage, fromVerification, goalVersionOf, injectionFor, pickMemories } from './memoryWorkflow';
 import { classifyTool } from './providers/parsers';
 import { L } from './i18n';
@@ -3875,7 +3875,12 @@ export class Orchestrator {
   /** Does that after what changes files there now. Meanwhile no workflow starts in that folder (othersFinish), and nothing is brought back there. */
   private async changing<T>(cwd: string, fn: () => Promise<T>): Promise<T> {
     const key = folderKey(cwd);
-    const work = Promise.all(this.changingIn(cwd)).then(fn);
+    // (The other one of the app and VS Code may be at it, too.)
+    const alone = () =>
+      withOsLock(filesLock(this.d.dataDir, key), fn, { timeoutMs: 120_000, unref: true }).catch((e) => {
+        throw e instanceof LockBusyError ? new Error(L('桌面版或 VS Code 的 Aivenue 正在改這個資料夾的檔案，請等它完成再按一次', 'Aivenue in the desktop app or in VS Code is changing files of this folder: wait until that is done and press again')) : e;
+      });
+    const work = Promise.all(this.changingIn(cwd)).then(canLock ? alone : fn);
     const over = work.then(() => undefined, () => undefined);
     this.restoring.set(key, over);
     try {

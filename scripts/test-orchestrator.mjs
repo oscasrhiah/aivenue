@@ -10,7 +10,7 @@ import { execFileSync, spawn } from 'node:child_process';
 // 工作流狀態機的回歸測試：真正的 Orchestrator，只把 CLI 換成依角色回應的替身 agent，
 // 用來模擬各種結果、斷線、崩潰、錯誤核准與結果遺失。
 const bundled = await build({
-  stdin: { contents: `export { Orchestrator, sessionGone } from './packages/core/src/orchestrator'; export { RunStore } from './packages/core/src/store'; export { closeQuestion, newsIn } from './packages/core/src/attention'; export { applyStandard } from './packages/core/src/flowMode'; export { CapabilityStore } from './packages/core/src/capabilities';`, resolveDir: process.cwd() },
+  stdin: { contents: `export { Orchestrator, sessionGone } from './packages/core/src/orchestrator'; export { filesLock, holdOsLock } from './packages/core/src/osLock'; export { RunStore } from './packages/core/src/store'; export { closeQuestion, newsIn } from './packages/core/src/attention'; export { applyStandard } from './packages/core/src/flowMode'; export { CapabilityStore } from './packages/core/src/capabilities';`, resolveDir: process.cwd() },
   bundle: true,
   platform: 'node',
   format: 'cjs',
@@ -27,7 +27,7 @@ const bundled = await build({
 });
 const mod = { exports: {} };
 new Function('require', 'module', 'exports', bundled.outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
-const { Orchestrator, RunStore, applyStandard, CapabilityStore, sessionGone, closeQuestion, newsIn } = mod.exports;
+const { Orchestrator, RunStore, applyStandard, CapabilityStore, sessionGone, closeQuestion, newsIn, filesLock, holdOsLock } = mod.exports;
 
 test('RunStore.summary 帶出等待的種類：問題、核准（工作流仍在執行）、其他決定；沒在等就沒有這一欄', () => {
   const run = (o) => ({ id: 'r', config: { title: 't', cwd: 'C:\\p' }, status: 'running', createdAt: 1, updatedAt: 2, agents: {}, ...o });
@@ -11166,6 +11166,24 @@ test('套用到一半關閉 Aivenue：等它做完才結束；被強制結束的
   assert.deepEqual([texts(), again.worktree.state], [['a', false], 'active']);
   assert.match(again.log.at(-1).text, /專案裡的檔案已經放回原來的樣子/);
   assert.deepEqual(fs.readdirSync(s.cwd).filter((f) => f.startsWith('.aivenue')), []);
+});
+
+test('桌面版和 VS Code 的 Aivenue 輪流改同一個資料夾的檔案：一邊正在套用或還原時，另一邊等它做完才動', { skip: process.platform === 'darwin' && 'there is no such lock on macOS' }, async () => {
+  const { orch, cwd } = setup();
+  gitProject(cwd);
+  fakeAgents(orch, { executor: [writesOne] });
+  const r = await finished(orch, orch.start(config(cwd, { ...withoutPlan, isolation: 'worktree' })).id);
+  const there = () => fs.existsSync(path.join(cwd, 'one.txt'));
+  const folder = process.platform === 'win32' ? path.resolve(cwd).toLowerCase() : path.resolve(cwd);
+  for (const [act, after] of [[() => orch.worktreeAction(r.id, 'apply'), true], [() => orch.restoreFiles(r.id), false]]) {
+    const other = await holdOsLock(filesLock(orch.d.dataDir, folder));
+    const done = act();
+    await new Promise((res) => setTimeout(res, 500));
+    assert.equal(there(), !after, 'it waits');
+    await other.release();
+    await done;
+    assert.equal(there(), after);
+  }
 });
 
 test('套用進行中時在同一個資料夾送出的訊息，等套用完才開始：看到的是整份成果，也不會把套用的檔案算成自己的', async () => {
