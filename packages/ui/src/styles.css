@@ -3521,7 +3521,12 @@ textarea.code {
   align-items: center;
 }
 
+/* Folder, permission, advisor, workflow. The workflow gives way first, down to its icon and the chevron (50px), then the
+   names of the folder and of the advisor; the permission is never cut. (Columns, not shrinking boxes: those would all lose
+   a fraction of a pixel, and that is enough for an ellipsis.) */
 .wf-row {
+  display: grid;
+  grid-template-columns: minmax(var(--ctl-sm), max-content) max-content minmax(50px, max-content) minmax(50px, 1fr);
   gap: 2px;
 }
 
@@ -3588,27 +3593,9 @@ textarea.code {
   margin: 0 1px;
 }
 
-.wf-row .wf-folder {
-  flex-shrink: 1;
-  max-width: min(160px, 30%);
-}
-
-/* A wrapper (permission) is never narrower than its button: else the next control is drawn over it. */
-.wf-row > .perm-wrap {
-  flex-shrink: 0;
-  min-width: min-content;
-}
-
-/* The workflow gives way first (nearly alone, down to its icon and the chevron), then the names of the folder and of the
-   advisor; the permission is never cut. */
+/* No wider than its button: a click beside that closes its menu. */
 .wf-row > .flow-wrap {
-  flex-shrink: 100;
-  min-width: 50px;
-}
-
-.wf-row > .adv-wrap {
-  flex-shrink: 1;
-  min-width: 50px;
+  max-width: max-content;
 }
 
 .wf-row :is(.adv-btn, .wf-btn) {
@@ -5476,10 +5463,6 @@ label > input[type="radio"] {
 }
 
 /* ---- advisor in the composer: 「顧問：關」 muted when off, its model when on (always in words) ---- */
-.adv-btn .adv-who {
-  max-width: 180px;
-}
-
 .perm-menu.adv-menu {
   width: min(360px, calc(100vw - 32px));
 }

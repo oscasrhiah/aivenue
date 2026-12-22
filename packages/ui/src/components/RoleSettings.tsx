@@ -998,9 +998,9 @@ export function AdvisorButton({ value, providers, onChange, onOpen, mains }: { v
   useMenuKeys(open, menu, btn, () => setOpen(false), false, '[role="radio"]');
   // Off is 「關」 after the colon, a state, not the verb.
   const who = advisorWho(t, value, providers) || t('關', 'off');
-  const label = `${t('顧問', 'Advisor')}：${who}`;
+  const label = `${t('顧問', 'Advisor')}${t('：', ': ')}${who}`;
   return (
-    <span className="perm-wrap adv-wrap" ref={ref}>
+    <span className="perm-wrap" ref={ref}>
       <button
         ref={btn}
         className={cx('wf-ctl adv-btn', value.mode !== 'off' && 'on')}

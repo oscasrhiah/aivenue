@@ -1010,6 +1010,38 @@ test('輸入框的控制項在 440 到 600 px 之間不會互相疊住，頁面�
   assert.deepEqual(bad, []);
 });
 
+test('輸入框下的資料夾和顧問的名字，流程還有字可以縮時一個字都不少（少零點幾 px 就會變成「顧問：…」）；流程用不到的位置留給它們，中文和英文、桌面版和 VS Code 都一樣', onPage, async () => {
+  // Each text's own width against the room it has, in fractions of a pixel: scrollWidth is rounded and misses what is enough for an ellipsis.
+  const look = "(() => { const cut = (s) => { const e = document.querySelector('.wf-row ' + s); const r = document.createRange(); r.selectNodeContents(e); return r.getBoundingClientRect().width > e.getBoundingClientRect().width + 0.01; }; const box = (s) => document.querySelector(s).getBoundingClientRect(); return { names: ['.wf-folder .wf-text', '.adv-who'].filter(cut).join(), flow: box('.wf-row .wf-btn').width, free: box('.wf-row').right - box('.wf-row .wf-btn').right }; })()";
+  const names = [provider('claude', 'Claude Code'), provider('codex~work', 'Codex（工作帳號）')];
+  const four = { plan: { ...stage, author: { provider: 'claude' }, reviewer: { provider: 'codex~work' } }, implement: { ...stage, reviewer: { provider: 'claude' } } };
+  const long = { cwd: '/work/aivenue-improve-0.4.4-page-and-restore', advisor: { mode: 'cross', provider: 'codex~work', model: 'deepseek-v4.1-flash-experimental' } };
+  const bad = [];
+  let short = 0;
+  for (const [locale, vscode] of [['zh-TW', false], ['zh-TW', true], ['en', false], ['en', true]]) {
+    const runs = [['usual', four], ['long', { ...four, ...long }], ['one', long]].map(([id, config]) => {
+      const run = chat(id, id, { cwd: '/work/agenthub-narrow' });
+      Object.assign(run.config, { assignment: { mode: 'manual' } }, config);
+      return run;
+    });
+    const p = await open({ vscode, runs, providers: names, settings: { locale, theme: 'light', accent: '#3156c6' } }, { hash: '#/run/usual' });
+    await p.at("document.head.insertAdjacentHTML('beforeend', '<style>* { font-family: Arial, Liberation Sans, sans-serif !important }</style>')");
+    assert.equal(await p.at("document.querySelector('.wf-row .adv-who').textContent"), locale === 'en' ? 'Advisor: off' : '顧問：關');
+    for (const { id } of runs) {
+      await p.at(`location.hash = '#/run/${id}'`);
+      await p.until(`document.querySelector('.title-text')?.textContent === '${id}'`);
+      for (const width of [1440, 1000, 700, 640, 600, 560, 520, 480]) {
+        await p.width(width);
+        const o = await p.at(look);
+        if (o.free < 1) short++;
+        if (o.names && (o.flow > 50.5 || o.free > 1)) bad.push(`${locale} ${vscode ? 'vscode' : 'desktop'} ${id} ${width}: ${o.names}, the workflow has ${Math.round(o.flow)}, free ${Math.round(o.free)}`);
+      }
+    }
+  }
+  assert.deepEqual(bad, []);
+  assert.ok(short > 20, `the workflow was short of room in ${short} looks`);
+});
+
 test('又窄又矮的側欄裡，權限、顧問、流程的選單都不會超出視窗上緣：放不下就在選單裡捲動，第一項看得到也按得到', onPage, async () => {
   const config = { plan: stage, implement: stage, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 } };
   const draft = { ...config, cwd: '/work/app', assignment: { mode: 'manual' }, advisor: { mode: 'cross', provider: 'claude' }, preset: 'c' };
