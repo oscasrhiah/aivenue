@@ -1477,7 +1477,7 @@ export function Chat({ id }: { id?: string }) {
     if (run && (await confirmStop(t))) hub.call('workflows.cancel', { id: run.id }).catch((e) => setError((e as Error).message));
   };
   const deleteRun = async () => {
-    if (run && (await deleteConversation(t, thread?.ids ?? [run.id]))) navigate('new');
+    if (run && (await deleteConversation(t, thread?.ids ?? [run.id], thread ? thread.copyLeft : run.worktree?.state === 'active'))) navigate('new');
   };
   // A failure is said once: when a turn's error line already gives it whole, the end of the chat does not repeat it (the
   // record line 「工作流失敗」 says the state there; without that line, a note with the word does).

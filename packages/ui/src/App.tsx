@@ -156,7 +156,7 @@ function SideRow({ w, active, onRename }: { w: ThreadSummary; active: boolean; o
   const [menu, setMenu] = useState(0);
   const live = w.status === 'running' || w.status === 'paused' || w.status === 'waiting_human';
   const remove = async () => {
-    if (!(await deleteConversation(t, w.ids))) return;
+    if (!(await deleteConversation(t, w.ids, w.copyLeft))) return;
     if (active) navigate('new');
   };
   return (

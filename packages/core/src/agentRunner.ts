@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import * as readline from 'node:readline';
 import type { AgentEvent, ArgGroup, ModeKey, PermissionLevel, ProviderSpec } from './types';
-import { capture, cliEnv, killTree, resolveCommand, spawnResolved, specCommand, takesEffort } from './proc';
+import { capture, cliEnv, killTree, resolveCommand, spawnCli, specCommand, takesEffort } from './proc';
 import { createParser, type EventDraft } from './providers/parsers';
 import { L } from './i18n';
 import type { ResolvedMcpServer } from './capabilities';
@@ -62,7 +62,12 @@ export interface RunAgentOptions {
   onlyAnswers?: boolean;
   /** The CLI's own advisor model ({advisorModel}, spec.run.advisor), e.g. Claude Code's --advisor. */
   advisorModel?: string;
+  /** The background processes agents registered (PIDs, asked when it is stopped): stopping the CLI leaves them running. */
+  registered?: () => number[];
 }
+
+/** After a stop the turn is over by then, also when something that goes on running holds the CLI's output open. */
+const STOPPED_MS = 7000;
 
 /** Mode used for a permission level; reviewers ("readonly") never get more than the level allows. */
 export function modeKeyFor(level: PermissionLevel | undefined, mode: 'write' | 'readonly'): ModeKey {
@@ -392,6 +397,11 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
     ...renderGroups(spec.run.tail, tokens),
   ];
   const args = await dropUnsupported(spec, rawArgs);
+  // Stopped while it was getting ready: the CLI does not start at all (nothing would tell it to stop later).
+  if (o.signal.aborted) {
+    for (const f of files) fs.rmSync(f, { force: true });
+    return { lastSeq: seq, exitCode: null, sessionId: canResume ? o.resumeSessionId : undefined, resumed: canResume, finalText: '', error: L('已停止', 'Stopped') };
+  }
   const extraEnv: Record<string, string> = { ...(o.toolEnv ?? {}), ...secretProcessEnv, ...(o.auth?.env ?? {}), ...(pickMode(spec.modeEnv, modeKey) ?? {}) };
   for (const [k, v] of Object.entries(spec.run.env ?? {})) {
     const r = renderGroups([[v]], tokens);
@@ -445,7 +455,7 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
       ({
         fingerprint,
         sessionId: '',
-        child: spawnResolved(resolved, args, { cwd: o.cwd, env: cliEnv(o.cwd, extraEnv, o.auth?.unset), stdio: ['pipe', 'pipe', 'pipe'] }),
+        child: spawnCli(resolved, args, { cwd: o.cwd, env: cliEnv(o.cwd, extraEnv, o.auth?.unset), stdio: ['pipe', 'pipe', 'pipe'] }, o.registered),
         secret: keep.secret,
         owner: keep.owner,
         busy: true,
@@ -486,7 +496,10 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
         o.signal.removeEventListener('abort', onAbort);
         resolve(v);
       };
-      const onAbort = () => killTree(entry.child);
+      const onAbort = () => {
+        killTree(entry.child);
+        setTimeout(() => fin({ exited: true, code: null }), STOPPED_MS).unref?.();
+      };
       o.signal.addEventListener('abort', onAbort);
       turnEnded = () => setImmediate(() => fin({ exited: false, code: null }));
       entry.onExit = (code) => fin({ exited: true, code });
@@ -510,8 +523,12 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
     return { lastSeq: seq, exitCode: outcome.exited ? outcome.code : null, sessionId, resumed: canResume, finalText: parser.finalText(), error, keptAlive: alive, answered };
   }
 
-  const child = spawnResolved(resolved, args, { cwd: o.cwd, env: cliEnv(o.cwd, extraEnv, o.auth?.unset), stdio: ['pipe', 'pipe', 'pipe'] });
-  const onAbort = () => killTree(child);
+  const child = spawnCli(resolved, args, { cwd: o.cwd, env: cliEnv(o.cwd, extraEnv, o.auth?.unset), stdio: ['pipe', 'pipe', 'pipe'] }, o.registered);
+  let finish: (code: number | null) => void = () => undefined;
+  const onAbort = () => {
+    killTree(child);
+    setTimeout(() => finish(null), STOPPED_MS).unref?.();
+  };
   o.signal.addEventListener('abort', onAbort);
 
   let stderrTail = '';
@@ -535,12 +552,7 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
   else child.stdin?.end();
 
   const exitCode = await new Promise<number | null>((resolve) => {
-    let done = false;
-    const finish = (code: number | null) => {
-      if (done) return;
-      done = true;
-      resolve(code);
-    };
+    finish = resolve;
     child.on('error', (e) => {
       emit({ kind: 'error', text: L(`無法啟動：${e.message}`, `Failed to start: ${e.message}`) });
       finish(null);

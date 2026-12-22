@@ -78,6 +78,8 @@ export const RECORDED_WITH_RUN = new Set([
   'agents.stop',
   'agents.close',
   'agents.rerun',
+  // Twice stops nothing more: it has ended by then, and a PID that is another program's since is left alone.
+  'processes.stop',
 ]);
 
 /**

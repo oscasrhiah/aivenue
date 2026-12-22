@@ -411,6 +411,11 @@ export function windowsFilesRule(platform: string = process.platform): string {
   return '\n\nWINDOWS FILES: when you read a file known to be UTF-8 with Windows PowerShell 5.1, use `Get-Content -Encoding UTF8`. For a partial change prefer `apply_patch` over reading the whole file and writing it back.';
 }
 
+/** Every role on Windows: in Git Bash `2>nul` makes a file git cannot read (nulFiles.ts). Empty on every other platform. */
+export function discardOutputRule(platform: string = process.platform): string {
+  return platform === 'win32' ? '\n\nTo discard output: /dev/null in bash (nul makes a file), $null in PowerShell, NUL in cmd.' : '';
+}
+
 /**
  * The security check of one workflow, for its code reviewer only (docs/next-task-security-audit-skill.md): Aivenue
  * picks the skill's guidance mode itself, since a headless agent cannot ask which mode to use, and keeps it static.

@@ -2,6 +2,7 @@ import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from 'node:
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { endNow, endProcesses } from './endProcesses';
 
 const isWin = process.platform === 'win32';
 
@@ -269,17 +270,43 @@ export function spawnResolved(cmd: ResolvedCommand, args: string[], opts: SpawnO
   return spawn(cmd.file, [...cmd.prefixArgs, ...args], { windowsHide: true, ...opts });
 }
 
+/** The agents' CLIs started here on Linux and macOS, until they closed and a stop of theirs is over. */
+const clis = new Map<ChildProcess, { registered: () => number[]; stopping?: boolean }>();
+const hasEnded = (child: ChildProcess) => child.exitCode !== null || child.signalCode !== null;
+
+/**
+ * Start an agent's CLI. On Linux and macOS it leads a process group of its own, so stopping it (killTree) reaches all it
+ * started, except the background processes `registered` then. A Ctrl+C in the terminal Aivenue was started from does
+ * not reach it any more: whichever way Aivenue ends, it takes them along.
+ */
+export function spawnCli(cmd: ResolvedCommand, args: string[], opts: SpawnOptions, registered: () => number[] = () => []): ChildProcess {
+  const child = spawnResolved(cmd, args, { ...opts, detached: !isWin });
+  if (isWin) return child;
+  if (!process.listeners('exit').includes(endClis)) process.on('exit', endClis);
+  clis.set(child, { registered });
+  child.once('close', () => clis.get(child)?.stopping || clis.delete(child));
+  return child;
+}
+
+function endClis() {
+  for (const [child, cli] of clis) if (child.pid) endNow(child.pid, cli.registered(), hasEnded(child));
+}
+
+/** End a program started here with everything it started. */
 export function killTree(child: ChildProcess): void {
-  if (child.exitCode !== null || child.pid === undefined) return;
+  if (child.pid === undefined) return;
   if (isWin) {
-    spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-  } else {
-    try {
-      process.kill(-child.pid, 'SIGTERM');
-    } catch {
-      child.kill('SIGTERM');
-    }
+    if (child.exitCode === null) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    return;
   }
+  const cli = clis.get(child);
+  // A CLI that has ended may have left others in its group; anything else that has ended left nothing to go by.
+  if (cli?.stopping || (!cli && hasEnded(child))) return;
+  if (cli) cli.stopping = true;
+  void endProcesses(child.pid, cli?.registered, { ended: hasEnded(child) }).then(() => {
+    if (cli) cli.stopping = false;
+    if (hasEnded(child)) clis.delete(child);
+  });
 }
 
 export interface CaptureResult {

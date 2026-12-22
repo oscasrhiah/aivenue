@@ -1725,7 +1725,13 @@ export interface TrackedProcess {
   /** aivenue: stopped when the workflow ends; agent: the agent stops it; keep: meant to keep running. */
   cleanup: 'aivenue' | 'agent' | 'keep';
   agentId: string;
+  /** When it was registered. */
   startedAt: number;
+  /**
+   * When the program itself started, exactly as the system keeps it (procdetect.ts, startMark): a program that got the
+   * PID after it ended has another one. Absent: registered by an older version, or it could not be read.
+   */
+  startMark?: string;
   alive?: boolean;
   checkedAt?: number;
   /** Its output / log file: the last lines are shown, and a percentage in them is its progress. */
@@ -1813,6 +1819,8 @@ export interface WorkflowSummary {
   waiting?: 'question' | 'approval' | 'decision';
   /** Its record cannot be read: the folder its files are in. There is no workflow to get, only this entry. */
   damaged?: string;
+  /** Its isolated copy was not applied, kept or discarded yet: deleting the conversation removes it too. */
+  copyLeft?: boolean;
 }
 
 // ---------- Hub <-> UI protocol ----------

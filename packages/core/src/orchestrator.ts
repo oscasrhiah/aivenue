@@ -69,8 +69,9 @@ import { extractJson, parsePlan, parseReview, parseRulings, parseSkillUse, parse
 import { disputedIssues, limitHit, nextPhase, repeatedIssues, routeVerification } from './router';
 import { buildHandoff, evidenceStamp, markStale, searchRecords, type RecordQuery } from './records';
 import { killPid, pidAlive, ResourceManager } from './resources';
-import { inspectProcess, parseSize } from './procstat';
-import { backgroundLaunch, commandOf, findProcesses, isInside, launchFolder, logOf, processCwd, processInfo, sameScript, scriptToken, type Launch } from './procdetect';
+import { allEnded } from './endProcesses';
+import { inspectProcess, parseSize, stillRuns } from './procstat';
+import { backgroundLaunch, commandOf, findProcesses, isInside, launchFolder, logOf, processCwd, processInfo, sameScript, scriptToken, startMark, type Launch } from './procdetect';
 import { checkRecords, collectActivity, fileReadOf, ownWorkBlock, POLLING, toolCallPage } from './ledger';
 import { buildTopics, topicDetail, topicList } from './topics';
 import { classifyFailure, recoveryFor } from './failures';
@@ -97,11 +98,14 @@ import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneL
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
 import { applyWorktree, createWorktree, gitStamp, keepWorktree, removeWorktree, safeGit } from './worktree';
+import { deleteNulFile, isNulFile } from './nulFiles';
 import * as P from './prompts';
 import { advisorPairing } from './advisorPairing';
 import { taskTitle } from './taskTitle';
 import type { GraphifyService } from './graphify';
 import { CODEGRAPH_TOOLS, type CodeGraphService, type CodeGraphStatus, type CodeGraphTool } from './codegraph';
+
+const unended = (run: WorkflowRun) => (run.processes ?? []).filter((p) => !p.endedAt).map((p) => p.pid);
 
 export interface OrchestratorDeps {
   registry: ProviderRegistry;
@@ -1667,11 +1671,29 @@ export class Orchestrator {
     this.decisionWaiters.get(id)?.({ optionId, text: text?.trim() || undefined });
   }
 
-  delete(id: string): void {
+  async delete(id: string): Promise<void> {
     const run = this.runs.get(id);
     if (!run && !this.d.store.damaged.has(id)) return;
     if (run && (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human')) throw new Error(L('請先停止這個工作流', 'Stop this workflow first'));
+    this.assertCopyFree(id);
     this.runs.delete(id);
+    // An isolated copy never applied, kept or discarded goes with it: nothing else would lead to it any more. (The run
+    // is out of the list by now: nobody can go on with it, or apply the copy, while it is being removed.)
+    const wt = run?.worktree;
+    if (run && wt?.state === 'active') {
+      try {
+        // Stopped just now: its last steps still save it.
+        await this.executions.get(id);
+        await this.closeClis(run);
+        await removeWorktree(wt);
+      } catch (e) {
+        this.runs.set(id, run);
+        this.d.push({ topic: 'workflows', data: this.summaries() });
+        const why = (e as NodeJS.ErrnoException).code ?? (e as Error).message;
+        throw new Error(L(`它的隔離副本刪不掉（${why}），可能有程式還在使用。關閉那個程式，或自己刪除這個資料夾，再刪除一次對話：${wt.path}`, `Its isolated copy could not be removed (${why}); a program may still be using it. Close that program, or delete this folder yourself, then delete the chat again: ${wt.path}`));
+      }
+    }
+    if (run) this.keptRunning.push(...unended(run));
     this.d.store.delete(id);
     // Every window: the list, and a page open on this workflow (it shows it was deleted).
     this.d.push({ topic: 'deleted', data: { id } });
@@ -1708,7 +1730,8 @@ export class Orchestrator {
     const run = this.runs.get(workflowId);
     const a = run?.agents[agentId];
     if (!run || !a) throw new Error(L('找不到這個 agent', 'Agent not found'));
-    if (!['running', 'queued', 'paused'].includes(a.status)) return;
+    // (Pressed again while it is still ending: said once.)
+    if (!['running', 'queued', 'paused'].includes(a.status) || this.stoppedByUser.has(a.id)) return;
     this.stoppedByUser.add(a.id);
     this.pausedAgents.delete(a.id);
     this.agentAborts.get(a.id)?.abort();
@@ -1810,17 +1833,87 @@ export class Orchestrator {
 
   /** A background process detail window: alive, runtime, memory, progress (file size, log or report) and its log. */
   inspectProcess(workflowId: string, pid: number): ProcessDetail {
-    const run = this.runs.get(workflowId);
-    const p = run?.processes?.find((x) => x.pid === pid);
-    if (!run || !p) throw new Error(L('找不到這個程序', 'Process not found'));
+    const { run, p } = this.trackedProcess(workflowId, pid);
     const d = inspectProcess(p, run.config.cwd);
     if (p.alive !== d.alive) {
       p.alive = d.alive;
       p.checkedAt = now();
-      if (!d.alive) p.endedAt ??= now();
+      if (!d.alive) this.processEnded(run, p);
       this.touch(run);
     }
     return d;
+  }
+
+  private trackedProcess(workflowId: string, pid: number) {
+    const run = this.runs.get(workflowId);
+    const p = run?.processes?.find((x) => x.pid === pid);
+    if (!run || !p) throw new Error(L('找不到這個程序', 'Process not found'));
+    return { run, p };
+  }
+
+  /** The user stops a background process. One that has ended already is only recorded as such. */
+  async stopProcess(workflowId: string, pid: number): Promise<ProcessDetail> {
+    const { run, p } = this.trackedProcess(workflowId, pid);
+    await this.endProcess(run, p, true);
+    return inspectProcess(p, run.config.cwd);
+  }
+
+  /** Stops in progress: a second one (another window, the workflow ending meanwhile) is the same one. */
+  private stops = new Map<TrackedProcess, Promise<void>>();
+
+  /**
+   * End a registered process and what it started (`byUser`, or because its workflow is over), and record it. The system
+   * gives the PID of a program that ended to another one, so first it is made sure that this still is the registered one;
+   * if not, nothing is stopped.
+   */
+  private endProcess(run: WorkflowRun, p: TrackedProcess, byUser = false): Promise<void> {
+    let stop = this.stops.get(p);
+    if (!stop) this.stops.set(p, (stop = this.endOne(run, p, byUser).finally(() => this.stops.delete(p))));
+    return stop;
+  }
+
+  private async endOne(run: WorkflowRun, p: TrackedProcess, byUser: boolean) {
+    const same = stillRuns(p) ? await this.isRegistered(p) : true;
+    if (stillRuns(p)) {
+      // Not known: the user can look first; at the end of a workflow it is stopped, as was agreed when it was registered.
+      if (same === undefined && byUser) throw new Error(L(`讀不到 PID ${p.pid} 的啟動時間，無法確認它還是登記的那個程式，所以沒有停止。`, `The start time of PID ${p.pid} cannot be read, so it is not sure that it still is the program that was registered: nothing was stopped.`));
+      if (same !== false) {
+        if (!(await killPid(p.pid, this.registeredPids))) throw new Error(L(`停不掉 PID ${p.pid}（${p.purpose}），可能沒有權限。`, `PID ${p.pid} (${p.purpose}) could not be stopped; Aivenue may not have the permission.`));
+        if (byUser) this.log(run, L(`你停止了 PID ${p.pid}（${p.purpose}）`, `You stopped PID ${p.pid} (${p.purpose})`), 'info', true);
+        else this.log(run, L(`已停止背景程序 ${p.pid}（${p.purpose}）`, `Stopped background process ${p.pid} (${p.purpose})`));
+      }
+    }
+    this.processEnded(run, p);
+    this.touch(run);
+    if (same === false && byUser) throw new Error(L(`登記的程序已經結束，PID ${p.pid} 現在是另一個程式，所以沒有停止。`, `The registered process has ended, and PID ${p.pid} is another program now: nothing was stopped.`));
+  }
+
+  /** Whether the program under this PID is the one that was registered. Undefined: it cannot be read. */
+  private async isRegistered(p: TrackedProcess): Promise<boolean | undefined> {
+    if (p.startMark) {
+      const mark = await startMark(p.pid);
+      return mark === undefined ? undefined : mark === p.startMark;
+    }
+    // Registered by an older version: not one that started after that (Linux gives whole seconds, off by one at times).
+    const at = (await processInfo(p.pid))?.startedAt;
+    return at === undefined ? undefined : at <= p.startedAt + 3000;
+  }
+
+  /** A process was registered: when it started is read beside it, so that the agent does not wait for that. */
+  private async markStart(run: WorkflowRun, p: TrackedProcess) {
+    p.startMark = await startMark(p.pid);
+    if (p.startMark) this.touch(run, run.updatedAt);
+  }
+
+  /** The registered processes that have not ended, of every conversation: stopping an agent's CLI leaves them running. */
+  private registeredPids = () => [...this.keptRunning, ...[...this.runs.values()].flatMap(unended)];
+  /** Those of conversations deleted since: a CLI that served one is closed only later. */
+  private keptRunning: number[] = [];
+
+  /** Every stop in progress is over (Aivenue is closing). */
+  async stopsDone(): Promise<void> {
+    await Promise.allSettled([...this.stops.values()]);
+    await allEnded();
   }
 
   private gpuSeen?: { at: number; has: boolean };
@@ -2378,6 +2471,7 @@ export class Orchestrator {
         const notify = args.notify_when_done === true || undefined;
         list.push({ pid, purpose: String(args.purpose ?? '').slice(0, 200), cleanup, agentId: info.id, startedAt: now(), alive: pidAlive(pid), checkedAt: now(), log: str('log'), watchFile: str('watch_file'), expectedBytes: expected, notify });
         run.processes = list;
+        void this.markStart(run, list[list.length - 1]);
         const launchNote = await this.matchLaunch(run, info, pid, str('launch'));
         this.touch(run);
         const how = expected && str('watch_file') ? ' Its progress is the size of the watched file.' : str('log') ? ' Its progress is read from its log.' : ' Add watch_file + expected_size or log so the user sees its progress, or report it with update_process.';
@@ -2680,6 +2774,7 @@ export class Orchestrator {
    * continues); only then are their agents stopped, without that being saved as a cancel.
    */
   suspendAll(): void {
+    this.closing = true;
     const live = [...this.runs.values()].filter((r) => r.status === 'running' || r.status === 'paused' || r.status === 'waiting_human');
     for (const r of live) {
       r.stoppedAt = now();
@@ -2688,6 +2783,8 @@ export class Orchestrator {
     this.d.store.freeze([...this.runs.values()]);
     for (const r of live) this.cancel(r.id);
   }
+
+  private closing = false;
 
   /** Close every CLI kept running for later turns, and delete the files with keys (app shutdown). */
   shutdown() {
@@ -2729,10 +2826,25 @@ export class Orchestrator {
     const base = this.baselines.get(run.id);
     if (!base) return;
     const now = snapshot(run.config.cwd);
+    this.dropNulFiles(run, base, now);
     run.outputs = diffSnapshots(run.config.cwd, base, now);
     run.outputsTruncated = base.truncated || now.truncated;
     run.outputsPartial = !!(base.unreadable || now.unreadable || now.leadsOut) || undefined;
     this.touch(run);
+  }
+
+  /**
+   * Windows: the files called `nul` that the agents' commands left since the run started (nulFiles.ts) are deleted, not
+   * listed, and named in the record once. One that was there before stays; so does every one when the folder was not
+   * listed whole at the start, since it is not known then which was there.
+   */
+  private dropNulFiles(run: WorkflowRun, before: Snapshot, after: Snapshot) {
+    if (before.truncated || before.unreadable) return;
+    const gone = [...after.files.keys()].filter((f) => isNulFile(f, this.d.platform) && !before.files.has(f) && deleteNulFile(path.join(run.config.cwd, f)));
+    if (!gone.length) return;
+    for (const f of gone) after.files.delete(f);
+    const text = L(`刪除了 agent 的指令誤留的檔案 ${gone.join('、')}，它會讓 git add 失敗`, `Deleted ${gone.join(', ')}, left by mistake by an agent's command: git add fails on it`);
+    if (!run.log.some((l) => l.text === text)) this.log(run, text, 'info', true);
   }
 
   /** True when the path is a file some run produced (so the UI may preview / open it), or one in its folder that an agent still at work changed. */
@@ -2815,6 +2927,21 @@ export class Orchestrator {
     return { text: head.toString('utf8'), truncated: buf.length > head.length };
   }
 
+  /**
+   * Isolated copies being applied, kept or discarded right now. Removed in the middle of that (the conversation deleted,
+   * another window), the files gone from the copy would be taken for the agents' deletions and applied to the project.
+   */
+  private copyBusy = new Set<string>();
+  private assertCopyFree(id: string) {
+    if (this.copyBusy.has(id)) throw new Error(L('隔離副本正在處理，請等它完成', 'The isolated copy is being handled: wait until that is done'));
+  }
+
+  /** CLIs kept running for this conversation still have its isolated copy open (Windows then refuses to delete it). */
+  private async closeClis(run: WorkflowRun) {
+    await this.pool.closeSessions(Object.values(run.agents).flatMap((a) => (a.sessionId ? [a.sessionId] : [])));
+    await allEnded();
+  }
+
   /** Apply / keep / discard the result of an isolated (worktree) run. */
   async worktreeAction(id: string, action: 'apply' | 'discard' | 'keep'): Promise<string> {
     const run = this.runs.get(id);
@@ -2823,9 +2950,15 @@ export class Orchestrator {
     if (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human') throw new Error(L('請等工作流結束或先停止它', 'Wait for the workflow to finish or stop it first'));
     if (wt.state !== 'active') throw new Error(L('這個隔離副本已經處理過了', 'This isolated copy was already handled'));
     const w = { cwd: wt.cwd, path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo };
-    // CLIs kept running for this conversation still have the copy open (Windows then refuses to delete it).
-    await this.pool.closeSessions(Object.values(run.agents).flatMap((a) => (a.sessionId ? [a.sessionId] : [])));
-    const note = action === 'apply' ? await applyWorktree(w) : action === 'keep' ? await keepWorktree(w) : (await removeWorktree(w), L('已捨棄隔離副本', 'Isolated copy discarded'));
+    this.assertCopyFree(id);
+    this.copyBusy.add(id);
+    let note: string;
+    try {
+      await this.closeClis(run);
+      note = action === 'apply' ? await applyWorktree(w) : action === 'keep' ? await keepWorktree(w) : (await removeWorktree(w), L('已捨棄隔離副本', 'Isolated copy discarded'));
+    } finally {
+      this.copyBusy.delete(id);
+    }
     run.worktree = { ...wt, state: action === 'apply' ? 'applied' : action === 'keep' ? 'kept' : 'discarded', note };
     // Follow-ups and "open folder" now point back at the user's project.
     run.config.cwd = wt.origCwd;
@@ -2998,7 +3131,7 @@ export class Orchestrator {
 
   /** The workflow ended after files changed: one last update of each, in the background. */
   private graphifyEnd(run: WorkflowRun) {
-    if (run.config.dryRun) return;
+    if (run.config.dryRun || this.closing) return;
     const changed = !!run.outputs?.length || Object.values(run.agents).some((a) => a.workflowId === run.id && (a.stats.filesChanged.length || a.stats.filesMaybeChanged?.length));
     if (!changed) return;
     if (this.d.graphify?.active()) void this.d.graphify.ensure(run.config.cwd, 'end');
@@ -3979,7 +4112,7 @@ export class Orchestrator {
       const seenWords = resume ? (run.wordsSeen?.[resume] ?? []) : [];
       const earlierWords = earlier?.text && (!resume || earlierIds.some((id) => !seenWords.includes(id))) ? earlier.text : '';
       // Whole-computer access is said every turn: the user can turn it on or off while the conversation runs.
-      const rules = plain ? '' : lean ? P.extraDirsBlock(extraDirs) + (earlierWords ? `\n\n${earlierWords}` : '') : P.extraDirsBlock(extraDirs) + (run.config.permission === 'full' && mode !== 'readonly' ? P.fullAccessRule(run.config.cwd) : '') + (resume ? '' : P.externalRule(this.d.github?.() ?? undefined)) + (resume || !['executor', 'subagent', 'verifier'].includes(info.role) ? '' : P.backgroundRule()) + (resume || !['executor', 'subagent', 'verifier', 'code_reviewer'].includes(info.role) ? '' : P.checksAloneRule()) +(resume || mode !== 'write' ? '' : P.windowsFilesRule(this.d.platform ?? process.platform)) + (securitySkill ? P.securityReviewRule(securitySkill) : '') + (earlierWords ? `\n\n${earlierWords}` : '') + previousText + ciText + reviewText + (resume ? '' : P.askRule(askable(run, info).map((r) => r.role))) + P.doneEffectsBlock(run.sideEffects);
+      const rules = plain ? '' : lean ? P.extraDirsBlock(extraDirs) + (earlierWords ? `\n\n${earlierWords}` : '') : P.extraDirsBlock(extraDirs) + (run.config.permission === 'full' && mode !== 'readonly' ? P.fullAccessRule(run.config.cwd) : '') + (resume ? '' : P.externalRule(this.d.github?.() ?? undefined)) + (resume || !['executor', 'subagent', 'verifier'].includes(info.role) ? '' : P.backgroundRule()) + (resume || !['executor', 'subagent', 'verifier', 'code_reviewer'].includes(info.role) ? '' : P.checksAloneRule()) +(resume || mode !== 'write' ? '' : P.windowsFilesRule(this.d.platform ?? process.platform)) + (resume ? '' : P.discardOutputRule(this.d.platform)) + (securitySkill ? P.securityReviewRule(securitySkill) : '') + (earlierWords ? `\n\n${earlierWords}` : '') + previousText + ciText + reviewText + (resume ? '' : P.askRule(askable(run, info).map((r) => r.role))) + P.doneEffectsBlock(run.sideEffects);
       // What this prompt is made of (observation only, docs/workflow-efficiency-plan.md A1).
       const turn = promptTurn(
         [
@@ -4026,6 +4159,7 @@ export class Orchestrator {
         seqStart,
         auth,
         toolEnv: caps.extraEnv?.(),
+        registered: this.registeredPids,
         keepAlive: {
           pool: this.pool,
           secret,
@@ -5357,6 +5491,7 @@ export class Orchestrator {
         const cmd = (await commandOf(app.pid)) ?? app.name;
         const short = cmd.length > 140 ? `${cmd.slice(0, 139)}…` : cmd;
         (run.processes ??= []).push({ pid: app.pid, purpose: `GPU ${g.index}: ${short}`, cleanup: 'keep', agentId, startedAt: now(), alive: pidAlive(app.pid), checkedAt: now(), log: logOf(cmd), detected: true });
+        void this.markStart(run, run.processes[run.processes.length - 1]);
         tracked.add(app.pid);
         this.log(run, L(`偵測到 GPU ${g.index} 上 ${this.label(run.agents[agentId])} 的程序（PID ${app.pid}），已自動加入追蹤`, `Found ${this.label(run.agents[agentId])}'s job on GPU ${g.index} (PID ${app.pid}); it is tracked now`), 'info', true);
         this.notify(agentId, `Aivenue found your job on GPU ${g.index} (PID ${app.pid}: ${short}). You must register it: call track_process {pid: ${app.pid}, purpose, cleanup, log} so the user sees what it is and how far it is (your submission is refused until you do).`);
@@ -5409,6 +5544,7 @@ export class Orchestrator {
     if (tracked().has(pid)) return pid;
     const short = l.command.length > 140 ? `${l.command.slice(0, 139)}…` : l.command;
     (run.processes ??= []).push({ pid, purpose: short, cleanup: 'keep', agentId: info.id, startedAt: now(), alive: true, checkedAt: now(), log: l.log, detected: true });
+    void this.markStart(run, run.processes[run.processes.length - 1]);
     this.log(run, L(`偵測到 ${this.label(info)} 在背景啟動的程序（PID ${pid}），已自動加入追蹤`, `Found a background process ${this.label(info)} started (PID ${pid}); it is tracked now`), 'info', true);
     this.notify(
       info.id,
@@ -5764,7 +5900,7 @@ export class Orchestrator {
       this.log(run, L(`${this.label(info)} 結束，釋放 GPU ${freed.join(', ')}`, `${this.label(info)} ended; released GPU ${freed.join(', ')}`));
     }
     for (const p of run.processes ?? []) {
-      if (p.agentId !== info.id || p.cleanup !== 'agent') continue;
+      if (p.agentId !== info.id || p.cleanup !== 'agent' || p.endedAt) continue;
       p.alive = pidAlive(p.pid);
       p.checkedAt = now();
       if (p.alive) this.log(run, L(`${this.label(info)} 結束了，但它負責清理的程序 ${p.pid}（${p.purpose}）還在執行`, `${this.label(info)} ended but process ${p.pid} (${p.purpose}) it was to clean up is still running`), 'warn', true);
@@ -5791,6 +5927,8 @@ export class Orchestrator {
 
   /** The run ended: every lock goes, open waits are cancelled, processes Aivenue owns are stopped. */
   private endRunResources(run: WorkflowRun) {
+    // Aivenue is closing: the workflow goes on after the next start, and finds its processes as they were.
+    if (this.closing) return;
     const t = this.watchdogs.get(run.id);
     if (t) clearInterval(t);
     this.watchdogs.delete(run.id);
@@ -5799,19 +5937,28 @@ export class Orchestrator {
     run.gpuLocks = [];
     for (const w of run.waits ?? []) if (w.state === 'waiting') w.state = 'cancelled';
     for (const p of run.processes ?? []) {
-      if (!p.endedAt) {
-        const d = inspectProcess(p, run.config.cwd);
-        if (d.percent !== undefined) p.lastPercent = Math.round(d.percent * 10) / 10;
-      }
-      if (p.cleanup === 'aivenue' && pidAlive(p.pid)) {
-        killPid(p.pid);
-        // (It takes a moment.)
-        setTimeout(() => this.checkLeftProcesses(), 2000).unref?.();
-        this.log(run, L(`已停止背景程序 ${p.pid}（${p.purpose}）`, `Stopped background process ${p.pid} (${p.purpose})`));
-      }
-      p.alive = pidAlive(p.pid);
+      if (p.endedAt) continue;
+      const d = inspectProcess(p, run.config.cwd);
+      if (d.percent !== undefined) p.lastPercent = Math.round(d.percent * 10) / 10;
+      p.alive = d.alive;
       p.checkedAt = now();
-      if (!p.alive) p.endedAt ??= now();
+      if (!d.alive) p.endedAt = now();
+      else if (p.cleanup === 'aivenue') void this.endProcess(run, p).catch((e) => this.log(run, (e as Error).message, 'warn', true));
+    }
+  }
+
+  /** A registered process ended (or was stopped): recorded, and told to the agent that waits for it. */
+  private processEnded(run: WorkflowRun, p: TrackedProcess) {
+    p.alive = false;
+    p.checkedAt = now();
+    p.endedAt ??= now();
+    // A job its agent waits for, ended while that agent is still in its turn: queued for its next tool result, and
+    // marked as told only once that result carries it. If the turn ends first, the wait between turns picks it up.
+    const a = run.agents[p.agentId];
+    if (p.notify && !p.announced && a && !this.jobWaits.has(a.id) && ['running', 'paused', 'queued'].includes(a.status)) {
+      const q = this.jobNotices.get(a.id) ?? new Set<number>();
+      q.add(p.pid);
+      this.jobNotices.set(a.id, q);
     }
   }
 
@@ -5870,16 +6017,8 @@ export class Orchestrator {
         changed = true;
       }
       if (!d.alive) {
-        p.endedAt = now();
+        this.processEnded(run, p);
         changed = true;
-        // A job its agent waits for, ended while that agent is still in its turn: queued for its next tool result, and
-        // marked as told only once that result carries it. If the turn ends first, the wait between turns picks it up.
-        const a = run.agents[p.agentId];
-        if (p.notify && !p.announced && a && !this.jobWaits.has(a.id) && ['running', 'paused', 'queued'].includes(a.status)) {
-          const q = this.jobNotices.get(a.id) ?? new Set<number>();
-          q.add(p.pid);
-          this.jobNotices.set(a.id, q);
-        }
       }
     }
     if (changed) this.touch(run);
@@ -5916,7 +6055,7 @@ export class Orchestrator {
     if (!jobs.length) return;
     const from = [...new Set(jobs.map((p) => this.label(run.agents[p.agentId])))].join('、');
     for (const p of jobs) p.agentId = info.id;
-    const list = jobs.map((p) => `PID ${p.pid} (${p.purpose})${pidAlive(p.pid) ? '' : ', already ended'}`).join('; ');
+    const list = jobs.map((p) => `PID ${p.pid} (${p.purpose})${stillRuns(p) ? '' : ', already ended'}`).join('; ');
     this.log(run, L(`${this.label(info)} 接手 ${jobs.length} 個等待中的背景程序（原本由 ${from} 等待）：${jobs.map((p) => `PID ${p.pid}（${p.purpose}）`).join('、')}`, `${this.label(info)} took over ${jobs.length} background job(s) ${from} was waiting for: ${list}`), 'info', true);
     this.notify(info.id, `You took over the background job(s) an earlier turn on this task was waiting for: ${list}. If you need their result, end your turn without submitting once you have nothing else to do: Aivenue continues this conversation when they end, with their log tail.`);
     this.touch(run);
@@ -5953,7 +6092,7 @@ export class Orchestrator {
       for (;;) {
         const jobs = this.waitedJobs(run, info);
         if (!jobs.length || called() || stopped()) return stopped() ? undefined : { jobs: [], details: [] };
-        const ended = jobs.filter((p) => !pidAlive(p.pid));
+        const ended = jobs.filter((p) => !stillRuns(p));
         if (ended.length) {
           const details = ended.map((p) => {
             p.alive = false;
@@ -6087,6 +6226,8 @@ export class Orchestrator {
   }
 
   private touch(run: WorkflowRun, at = now()) {
+    // Deleted meanwhile: what was still going on for it (a stop, a process being looked up) must not write it back.
+    if (!this.runs.has(run.id)) return;
     run.updatedAt = at;
     trackWaiting(run, at);
     this.d.store.save(run);

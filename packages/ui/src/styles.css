@@ -6839,8 +6839,14 @@ label > input[type="radio"] {
   overflow-wrap: anywhere;
 }
 
+/* Over whatever asked it: a detail window, the chat list lying over the page. */
+.ask-back {
+  z-index: 70;
+}
+/* (A path or a command in it has no place to break.) */
 .modal.ask {
   width: min(460px, 94vw);
+  overflow-wrap: anywhere;
 }
 
 .ask-text {

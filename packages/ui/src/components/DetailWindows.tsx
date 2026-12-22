@@ -1,11 +1,13 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { CircleCheck, CircleX, LoaderCircle, Lock } from 'lucide-react';
+import { CircleCheck, CircleX, LoaderCircle, Lock, Square } from 'lucide-react';
 import { Ico } from '../icons';
+import { ask } from './Ask';
 import { Dialog, StateWord } from './Kit';
 import { Status } from './AgentMap';
 import type { AgentRunInfo, GpuDetail, ProcessDetail, ProviderInfo, WorkflowRun } from '../../../core/src/types';
 import { hub, useAgentEvents } from '../api';
 import { useT } from '../i18n';
+import { isLive } from '../timeline';
 import { agentRole, cx, elapsed, modelLabel, providerColor, providerName, subTitle } from '../util';
 import { Transcript } from './Transcript';
 
@@ -73,17 +75,36 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-/** A working agent: what it is doing now and its latest steps. `onGo`: show its card in the conversation. */
+/** 「停止」 under a window. */
+function StopButton({ onStop, busy }: { onStop: () => void; busy?: boolean }) {
+  const t = useT();
+  return (
+    <button type="button" className="btn danger" disabled={busy} onClick={onStop}>
+      <Ico i={Square} size={14} /> {busy ? t('正在停止…', 'Stopping…') : t('停止', 'Stop')}
+    </button>
+  );
+}
+
+/** A working agent: what it is doing now and its latest steps, and stopping it. `onGo`: show its card in the conversation. */
 export function AgentWindow({ run, agentId, providers, onClose, onGo }: { run: WorkflowRun; agentId: string; providers: ProviderInfo[]; onClose: () => void; onGo: (a: AgentRunInfo) => void }) {
   const t = useT();
   const a = run.agents[agentId];
   const events = useAgentEvents(a?.workflowId ?? run.id, agentId);
   const [, tick] = useState(0);
+  const [stopping, setStopping] = useState(false);
+  const [failed, setFailed] = useState<string>();
   useEffect(() => {
     const id = setInterval(() => tick((n) => n + 1), 1000);
     return () => clearInterval(id);
   }, []);
   if (!a) return null;
+  // As on its card and in the agent map.
+  const canStop = isLive(a) && a.role !== 'compactor' && ['running', 'paused', 'waiting_human'].includes(run.status);
+  const stop = () => {
+    setStopping(true);
+    setFailed(undefined);
+    hub.call('agents.stop', { workflowId: a.workflowId ?? run.id, agentId }).catch((e) => (setStopping(false), setFailed((e as Error).message)));
+  };
   return (
     <Window
       onClose={onClose}
@@ -93,17 +114,25 @@ export function AgentWindow({ run, agentId, providers, onClose, onGo }: { run: W
         </>
       }
       foot={
-        <button
-          className="btn"
-          onClick={() => {
-            onClose();
-            onGo(a);
-          }}
-        >
-          {t('前往它的卡片', 'Go to its card')}
-        </button>
+        <>
+          {canStop && <StopButton onStop={stop} busy={stopping} />}
+          <button
+            className="btn"
+            onClick={() => {
+              onClose();
+              onGo(a);
+            }}
+          >
+            {t('前往它的卡片', 'Go to its card')}
+          </button>
+        </>
       }
     >
+      {failed && (
+        <div className="err-text small" role="alert">
+          {failed}
+        </div>
+      )}
       <Row label={t('狀態', 'Status')}>
         <Status t={t} agent={a} /> · <span className="num">{elapsed(a.startedAt, a.endedAt)}</span>
       </Row>
@@ -171,15 +200,44 @@ export function GpuWindow({ run, providers, onClose }: { run: WorkflowRun; provi
   );
 }
 
-/** A background process: progress (file size, log or what the agent reported), speed, time left, memory and its log. */
+/** A background process: progress (file size, log or what the agent reported), speed, time left, memory and its log, and stopping it. */
 export function ProcessWindow({ run, pid, providers, onClose, workflowId }: { run: WorkflowRun; pid: number; providers: ProviderInfo[]; onClose: () => void; workflowId?: string }) {
   const t = useT();
-  const { data: d, error } = usePolled(() => hub.call<ProcessDetail>('processes.inspect', { workflowId: workflowId ?? run.id, pid }));
+  const which = { workflowId: workflowId ?? run.id, pid };
+  const { data, error } = usePolled(() => hub.call<ProcessDetail>('processes.inspect', which));
+  // What the stop answered: a reading asked for before it must not show the process as running again.
+  const [ended, setEnded] = useState<ProcessDetail>();
+  const [stopping, setStopping] = useState(false);
+  const [failed, setFailed] = useState<string>();
+  const d = ended ?? data;
+  const stop = async () => {
+    const name = d?.purpose || `PID ${pid}`;
+    const sure = await ask(t(`停止「${name}」？`, `Stop "${name}"?`), {
+      detail: [
+        d?.cleanup === 'keep' && t('它登記為保留執行，原本工作流結束後也會繼續。', 'It was registered to keep running, also after the workflow ends.'),
+        t('它和它啟動的程式都會結束，還沒存檔的進度會遺失。', 'It and the programs it started will end; progress not saved yet is lost.'),
+      ]
+        .filter(Boolean)
+        .join(t('', ' ')),
+      danger: true,
+      ok: t('停止程序', 'Stop it'),
+      cancel: t('取消', 'Cancel'),
+    });
+    if (!sure) return;
+    setStopping(true);
+    setFailed(undefined);
+    await hub.call<ProcessDetail>('processes.stop', which).then(setEnded, (e) => setFailed((e as Error).message));
+    setStopping(false);
+  };
   const owner = d ? run.agents[d.agentId] : undefined;
   const source = d?.source === 'file' ? t('依輸出檔大小', 'from the output size') : d?.source === 'log' ? t('依日誌中的百分比', 'from its log') : d?.source === 'agent' ? t('agent 回報', 'reported by the agent') : '';
   return (
-    <Window onClose={onClose} title={`${pid} · ${d?.purpose ?? t('背景程序', 'Background process')}`}>
-      {error && <div className="err-text small">{error}</div>}
+    <Window onClose={onClose} title={`${pid} · ${d?.purpose ?? t('背景程序', 'Background process')}`} foot={d?.alive && <StopButton onStop={() => void stop()} busy={stopping} />}>
+      {(failed ?? error) && (
+        <div className="err-text small" role="alert">
+          {failed ?? error}
+        </div>
+      )}
       {!d && !error && <div className="muted small">{t('讀取中…', 'Reading…')}</div>}
       {d && (
         <>

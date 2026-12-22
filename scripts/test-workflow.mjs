@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { test } from './lib/test-shard.mjs';
 import { build } from 'esbuild';
@@ -56,6 +57,12 @@ const bundled = await build({
       export { readPending, isPending } from './packages/core/src/memoryEntries';
       export { scanSkill, skillHash } from './packages/core/src/skillScan';
       export { ownUserWords, conversationUserWords, carryUserWords, earlierUserWordsBlock, userWordsTopic } from './packages/core/src/userWords';
+      export * as Nul from './packages/core/src/nulFiles';
+      export * as Copy from './packages/core/src/worktree';
+      export * as End from './packages/core/src/endProcesses';
+      export { spawnCli } from './packages/core/src/proc';
+      export { killPid } from './packages/core/src/resources';
+      export { startMark } from './packages/core/src/procdetect';
       export * as P from './packages/core/src/prompts';`,
     resolveDir: process.cwd(),
   },
@@ -392,6 +399,267 @@ test('常駐 CLI：設成不自動關閉就一直保留', async () => {
   assert.equal(closed, false);
   pool.closeAll();
   assert.equal(closed, true);
+});
+
+// ---------- 停止：連同它開出來的程式，登記過的背景程序除外 ----------
+
+/**
+ * A made-up computer. Aivenue (50) runs an agent's CLI: its launcher (100) leads a group with the CLI itself (101), a
+ * shell (103) with a test run (104), a program whose shell has ended (105), a job with a group of its own (110: 111, and
+ * 112 whose parent ended), a registered job (120) with a worker (121) and the worker's own group (122, 123). Beside it:
+ * a registered program that left the group (130), and another agent's CLI (200).
+ */
+const COMPUTER = [[1, 0, 1], [50, 1, 50], [100, 50, 100], [101, 100, 100], [103, 101, 100], [104, 103, 100], [105, 1, 100], [110, 101, 110], [111, 110, 110], [112, 1, 110], [120, 103, 100], [121, 120, 100], [122, 121, 122], [123, 1, 122], [130, 1, 130], [200, 50, 200], [201, 200, 200]];
+const asRows = (list) => list.map(([pid, ppid, pgid, startedAt = 1000]) => ({ pid, ppid, pgid, startedAt }));
+
+test('停止一個 agent 要結束哪些程式：它的群組、它開出來的、離開群組的和上層已結束的都算；登記過的背景程序連同它開的留著；別的 agent 和 Aivenue 自己不會在裡面', () => {
+  const of = (roots, registered) => W.End.familyOf(asRows(COMPUTER), roots, registered, 50)?.map((r) => r.pid);
+  assert.deepEqual(of([100], [120, 130]), [100, 101, 103, 104, 105, 110, 111, 112]);
+  assert.deepEqual(of([100]), [100, 101, 103, 104, 105, 110, 111, 112, 120, 121, 122, 123]);
+  // Its own CLI registered by mistake (or something that has it below it): stopping it still stops it.
+  assert.deepEqual(of([100], [100, 130]), of([100]));
+  assert.deepEqual(of([101], [100]), [101, 103, 104, 110, 111, 112, 120, 121, 122, 123]);
+  // The launcher has ended: what it left in its group.
+  assert.deepEqual(W.End.familyOf(asRows(COMPUTER).filter((r) => r.pid !== 100).map((r) => (r.ppid === 100 ? { ...r, ppid: 1 } : r)), [100], [120], 50).map((r) => r.pid), [101, 103, 104, 105, 110, 111, 112]);
+  // One background job: it and what it started; not the others of the agent's group, nor one registered on its own.
+  assert.deepEqual(of([120], [120, 130]), [120, 121, 122, 123]);
+  assert.deepEqual(of([120], [120, 122]), [120, 121]);
+  // Aivenue itself, or what Aivenue runs under: never.
+  assert.equal(of([50]), undefined);
+  assert.equal(of([1]), undefined);
+});
+
+/** COMPUTER (or `list`) as something that can be told to end; `stubborn` ones ignore SIGTERM, `foreign` ones both signals. */
+function computer({ list = COMPUTER, stubborn = [], foreign = [], onSignal = () => undefined } = {}) {
+  let rows = asRows(list);
+  const c = {
+    sent: [],
+    pids: () => rows.map((r) => r.pid),
+    start: (...row) => rows.push(...asRows([row])),
+    end: (pid) => (rows = rows.filter((r) => r.pid !== pid).map((r) => (r.ppid === pid ? { ...r, ppid: 1 } : r))),
+    rows: () => rows.map((r) => ({ ...r })),
+    alive: (pid) => rows.some((r) => r.pid === pid),
+    signal(pid, signal) {
+      c.sent.push(`${signal} ${pid}`);
+      const meant = rows.filter((r) => (pid < 0 ? r.pgid === -pid : r.pid === pid)).map((r) => r.pid);
+      for (const p of meant) if (!foreign.includes(p) && (signal === 'SIGKILL' || !stubborn.includes(p))) c.end(p);
+      onSignal(c, pid, signal);
+    },
+  };
+  return c;
+}
+
+test('停止的順序：先請它們結束，時間到了還在的才強制結束；整個群組都要結束時一次送給群組，裡面有登記過的就一個一個送', async () => {
+  const all = computer({ stubborn: [104] });
+  const t = Date.now();
+  assert.equal(await W.End.endProcesses(100, () => [], { graceMs: 200, sys: all }), true);
+  assert.ok(Date.now() - t >= 200);
+  assert.deepEqual(all.pids(), [1, 50, 130, 200, 201]);
+  assert.deepEqual(all.sent, ['SIGTERM -100', 'SIGTERM -110', 'SIGTERM -122', 'SIGKILL -100']);
+
+  const kept = computer({ stubborn: [104] });
+  assert.equal(await W.End.endProcesses(100, () => [120, 130], { graceMs: 200, sys: kept }), true);
+  assert.deepEqual(kept.pids(), [1, 50, 120, 121, 122, 123, 130, 200, 201]);
+  assert.deepEqual(kept.sent, ['SIGTERM -110', 'SIGTERM 100', 'SIGTERM 101', 'SIGTERM 103', 'SIGTERM 104', 'SIGTERM 105', 'SIGKILL 104']);
+
+  // Everything ends when asked: no waiting for the time to pass.
+  const quick = Date.now();
+  assert.equal(await W.End.endProcesses(120, () => [120, 130], { sys: computer() }), true);
+  assert.ok(Date.now() - quick < 2000);
+});
+
+test('停止的途中：剛開出來的程式也會結束；PID 已經換成別的程式就不動它；結束不了的、Aivenue 自己的，如實回報沒有停止', async () => {
+  // Asked to end, the shell starts one more program first; it ignores the request too.
+  const more = computer({ stubborn: [140], onSignal: (c) => c.sent.length === 1 && c.start(140, 1, 100) });
+  assert.equal(await W.End.endProcesses(100, () => [], { graceMs: 200, sys: more }), true);
+  assert.ok(!more.pids().includes(140) && more.sent.includes('SIGKILL -100'), more.sent.join());
+  // While 104 refuses to end, the PID of one that did (105) goes to another program, and so does the launcher's.
+  const taken = computer({ stubborn: [104], onSignal: (c, pid, s) => s === 'SIGTERM' && pid === -100 && (c.start(105, 1, 105, 900000), c.start(100, 1, 100, 900000)) });
+  assert.equal(await W.End.endProcesses(100, () => [], { graceMs: 200, sys: taken }), true);
+  assert.deepEqual(taken.pids().filter((p) => p === 105 || p === 100 || p === 104), [105, 100]);
+  // Another user's program: it could not be ended, and that is what is said.
+  assert.equal(await W.End.endProcesses(110, () => [], { graceMs: 50, sys: computer({ foreign: [111] }) }), false);
+  // Known to have ended: its group is meant, not a program that has its PID by now.
+  const left = computer({ list: [[1, 0, 1], [105, 1, 100]] });
+  assert.equal(await W.End.endProcesses(100, () => [], { ended: true, graceMs: 50, sys: left }), true);
+  assert.deepEqual(left.pids(), [1]);
+  const other = computer({ list: [[1, 0, 1], [100, 1, 100]] });
+  assert.equal(await W.End.endProcesses(100, () => [], { ended: true, graceMs: 50, sys: other }), true);
+  assert.deepEqual([other.pids(), other.sent], [[1, 100], []]);
+  // PID 1 (a signal to -1 would reach every program of the user) and Aivenue.
+  const none = computer({ list: [[1, 0, 1], [process.pid, 1, process.pid], [7, 1, 7]] });
+  for (const pid of [1, process.pid]) assert.equal(await W.End.endProcesses(pid, () => [], { graceMs: 50, sys: none }), false);
+  assert.deepEqual(none.sent, []);
+  for (const pid of [1, 0, process.pid]) assert.equal(await W.killPid(pid), false);
+  // The list cannot be read: the program itself, as before.
+  const blind = computer({ stubborn: [103] });
+  assert.equal(await W.End.endProcesses(103, () => [], { graceMs: 50, sys: { ...blind, rows: () => undefined } }), true);
+  assert.deepEqual(blind.sent, ['SIGTERM 103', 'SIGKILL 103']);
+});
+
+test('讀 ps 的清單：欄位照順序，已結束只等收回的（Z）不算在執行', () => {
+  const out = '      1       0       1 Ss   Tue Dec 22 08:00:01 2026\n  50123    1204   50123 Ssl+ Tue Dec  1 23:59:59 2026\n  50124   50123   50123 Z+   Tue Dec  1 23:59:59 2026\nnot a row\n';
+  assert.deepEqual(W.End.parseRows(out), [
+    { pid: 1, ppid: 0, pgid: 1, startedAt: new Date(2026, 11, 22, 8, 0, 1).getTime() },
+    { pid: 50123, ppid: 1204, pgid: 50123, startedAt: new Date(2026, 11, 1, 23, 59, 59).getTime() },
+  ]);
+});
+
+/** A folder for a test's programs, removed after the tests (when they have really ended). */
+const programDirs = [];
+const programDir = () => programDirs[programDirs.push(fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-stop-'))) - 1];
+test.after(() => programDirs.forEach((d) => fs.rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })));
+
+/** A stand-in CLI that runs `code`; `pid(name)`: the PID it noted under that name. */
+function standIn(code) {
+  const dir = programDir();
+  const cli = path.join(dir, 'cli.js');
+  fs.writeFileSync(cli, `const fs = require('fs'); const path = require('path'); const { spawn } = require('child_process');
+const note = (name, pid) => fs.writeFileSync(path.join(__dirname, name), String(pid));
+${code}`);
+  const spec = { id: 'stand-in', name: 'stand-in', command: process.execPath, run: { fresh: [[cli]], common: [], prompt: 'stdin' }, output: 'text' };
+  const ac = new AbortController();
+  const pid = async (name) => {
+    for (let i = 0; i < 200; i++) {
+      const n = fs.existsSync(path.join(dir, name)) && Number(fs.readFileSync(path.join(dir, name), 'utf8'));
+      if (n) return n;
+      await sleepMs(50);
+    }
+    throw new Error(`${name} did not start`);
+  };
+  return { dir, ac, pid, spec, run: (o = {}) => W.runAgent({ spec, prompt: 'q', cwd: dir, mode: 'write', tmpDir: dir, signal: ac.signal, onEvent: () => undefined, ...o }) };
+}
+/** Still running (one that has ended and only waits to be collected is not). */
+const runs = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return process.platform !== 'linux' || !/\) Z /.test(fs.readFileSync(`/proc/${pid}/stat`, 'utf8'));
+  } catch {
+    return false;
+  }
+};
+const endAll = (pids) => {
+  for (const p of pids) {
+    try {
+      process.kill(p, 'SIGKILL');
+    } catch {
+      // ended
+    }
+  }
+};
+
+test('停止時 CLI 還在準備啟動（正在讀它的 --help）：之後也不會啟動，不會白做一輪', async () => {
+  const s = standIn("if (process.argv.includes('--help')) setTimeout(() => console.log('--new'), 800); else { note('started', process.pid); setTimeout(() => {}, 3000); }");
+  s.spec.run.fresh = [[...s.spec.run.fresh[0], '?--new']];
+  setTimeout(() => s.ac.abort(), 200);
+  const r = await s.run({ resumeSessionId: 's1' });
+  assert.match(r.error, /已停止|Stopped/);
+  await sleepMs(300);
+  assert.equal(fs.existsSync(path.join(s.dir, 'started')), false);
+});
+
+test('停止之後，有程式留著並一直開著 CLI 的輸出，這一輪仍會在幾秒內結束，不會一直寫「執行中」', async () => {
+  // It started a program that belongs to nobody any more (its parent has ended, a session of its own) and shares its output.
+  const s = standIn(`const on = 'setInterval(() => {}, 1000)';
+spawn(process.execPath, ['-e', 'const c = require("child_process").spawn(process.execPath, ["-e", ' + JSON.stringify(on) + '], { detached: true, stdio: "inherit" }); require("fs").writeFileSync(' + JSON.stringify(path.join(__dirname, 'left')) + ', String(c.pid)); c.unref()'], { stdio: 'inherit' });
+setInterval(() => {}, 1000);`);
+  const turn = s.run();
+  const left = await s.pid('left');
+  try {
+    await sleepMs(500);
+    const t = Date.now();
+    s.ac.abort();
+    const r = await turn;
+    assert.match(r.error, /已停止|Stopped/);
+    assert.ok(Date.now() - t < 9000, `${Date.now() - t} ms`);
+    assert.ok(runs(left), 'the case is not the one meant');
+  } finally {
+    endAll([left]);
+  }
+});
+
+const POSIX_ONLY = process.platform === 'win32' && 'Linux and macOS only (Windows ends the whole tree with taskkill)';
+
+test('停止 agent（Linux）：CLI、它的子程序、孫程序、上層已結束的程式都結束，不理會結束訊號的 5 秒後強制結束；登記過的背景程序和它開的留著', { skip: POSIX_ONLY }, async () => {
+  const s = standIn(`
+// Ignores the request to end, shares the CLI's output, and has a child of its own.
+spawn(process.execPath, ['-e', \`process.on('SIGTERM', () => {});
+  const c = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' });
+  const note = (n, p) => require('fs').writeFileSync(\${JSON.stringify(__dirname + '/')} + n, String(p));
+  note('grandchild', c.pid); note('child', process.pid); setInterval(() => {}, 1000);\`], { stdio: 'inherit' });
+// Started by a shell that ends at once.
+spawn('/bin/sh', ['-c', '"' + process.execPath + '" -e "setInterval(() => {}, 1000)" > /dev/null 2>&1 & echo $! > "' + __dirname + '/orphan"'], { stdio: 'ignore' });
+// The registered job, with a worker.
+spawn(process.execPath, ['-e', \`const c = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const note = (n, p) => require('fs').writeFileSync(\${JSON.stringify(__dirname + '/')} + n, String(p));
+  note('worker', c.pid); note('job', process.pid); setInterval(() => {}, 1000);\`], { stdio: 'ignore' });
+note('cli', process.pid);
+setInterval(() => {}, 1000);`);
+  let job;
+  const turn = s.run({ registered: () => (job ? [job] : []) });
+  const names = ['cli', 'child', 'grandchild', 'orphan', 'job', 'worker'];
+  const pids = [];
+  try {
+    for (const n of names) pids.push(await s.pid(n));
+    job = pids[4];
+    await sleepMs(500);
+    assert.deepEqual(pids.map(runs), names.map(() => true));
+    const t = Date.now();
+    s.ac.abort();
+    const r = await turn;
+    const took = Date.now() - t;
+    assert.match(r.error, /已停止|Stopped/);
+    // The one that ignores SIGTERM held the output open until it was made to end, not until the time limit of the turn.
+    assert.ok(took >= 4000 && took < 6900, `${took} ms`);
+    await W.End.allEnded();
+    await sleepMs(300);
+    assert.deepEqual(Object.fromEntries(names.map((n, i) => [n, runs(pids[i])])), { cli: false, child: false, grandchild: false, orphan: false, job: true, worker: true });
+  } finally {
+    endAll(pids);
+  }
+});
+
+test('停止一個背景程序（Linux）：連同它開出來的程式結束，不理會結束訊號也一樣；同一個群組裡的其他程式不受影響', { skip: POSIX_ONLY }, async () => {
+  const s = standIn(`
+const job = (name, more) => spawn(process.execPath, ['-e', more + "const c = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); require('fs').writeFileSync(" + JSON.stringify(path.join(__dirname, name + '-worker')) + ", String(c.pid)); setInterval(() => {}, 1000);"], { stdio: 'ignore' });
+note('stop', job('stop', "process.on('SIGTERM', () => {});").pid);
+note('other', job('other', '').pid);
+setInterval(() => {}, 1000);`);
+  const turn = s.run();
+  const pids = [];
+  try {
+    for (const n of ['stop', 'stop-worker', 'other', 'other-worker']) pids.push(await s.pid(n));
+    await sleepMs(500);
+    // Its start, as the system keeps it, reads the same each time and differs from another program's.
+    const marks = await Promise.all([W.startMark(pids[0]), W.startMark(pids[0]), W.startMark(process.pid)]);
+    assert.ok(marks[0] && marks[0] === marks[1] && marks[0] !== marks[2], marks.join(' / '));
+    assert.equal(await W.killPid(pids[0], () => [pids[0], pids[2]]), true);
+    await sleepMs(300);
+    assert.deepEqual(pids.map(runs), [false, false, true, true]);
+  } finally {
+    s.ac.abort();
+    await turn;
+    endAll(pids);
+  }
+});
+
+test('關閉 Aivenue（Linux）：不管怎麼結束，它開的 CLI 都跟著結束，登記過的背景程序留著', { skip: POSIX_ONLY }, async () => {
+  const core = path.join(programDir(), 'core.cjs');
+  fs.writeFileSync(core, bundled.outputFiles[0].text);
+  // A CLI that ignores SIGTERM and started a job; then the process ends without stopping anything.
+  const cli = "process.on('SIGTERM', () => {}); const c = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); console.log(c.pid); setInterval(() => {}, 1000);";
+  const hub = `const W = require(${JSON.stringify(core)}); let job;
+const c = W.spawnCli({ file: process.execPath, prefixArgs: [], display: 'cli' }, ['-e', ${JSON.stringify(cli)}], { stdio: ['ignore', 'pipe', 'ignore'] }, () => [job]);
+c.stdout.on('data', (d) => { job = Number(d); console.log(c.pid + ' ' + job); setTimeout(() => process.exit(0), 200); });`;
+  const out = execFileSync(process.execPath, ['-e', hub], { encoding: 'utf8', timeout: 20000 });
+  const pids = out.trim().split(' ').map(Number);
+  try {
+    assert.equal(pids.length, 2, out);
+    await sleepMs(300);
+    assert.deepEqual(pids.map(runs), [false, true]);
+  } finally {
+    endAll(pids);
+  }
 });
 
 test('訊息時間：今天只顯示時分；今年較早的加上月日；更早的加上年；午夜是 00 不是 24', () => {
@@ -1556,6 +1824,102 @@ test('失敗的編輯：壓縮後的「自己做過的事」也分開列出確�
 test('Windows 檔案提醒：只在 Windows 回傳；其他平台是空字串，prompt 不變', () => {
   assert.match(W.P.windowsFilesRule('win32'), /^\n\nWINDOWS FILES: when you read a file known to be UTF-8 with Windows PowerShell 5\.1, use `Get-Content -Encoding UTF8`\. For a partial change prefer `apply_patch`/);
   for (const p of ['linux', 'darwin', 'freebsd']) assert.equal(W.P.windowsFilesRule(p), '');
+});
+
+// ---------- Windows 上叫 nul 的檔案 ----------
+
+test('丟掉輸出的提醒：只在 Windows，100 個字元以內，三種 shell 都寫到；其他平台是空字串', () => {
+  const rule = W.P.discardOutputRule('win32');
+  assert.ok(rule.length < 100, `${rule.length}`);
+  assert.match(rule, /\/dev\/null in bash \(nul makes a file\), \$null in PowerShell, NUL in cmd/);
+  for (const p of ['linux', 'darwin']) assert.equal(W.P.discardOutputRule(p), '');
+});
+
+test('叫 nul 的檔案只在 Windows 會被找出來刪掉：任何資料夾、任何大小寫；別的檔案、資料夾、連結指到的地方不動；Linux 與 macOS 上完全不碰', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-nul-'));
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-nul-out-'));
+  // The \\?\ form makes such a file on Windows too; elsewhere the path stays as it is.
+  const put = (...p) => fs.writeFileSync(path.toNamespacedPath(path.join(...p)), 'x');
+  const all = (d) => fs.readdirSync(d, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => path.relative(d, path.join(e.parentPath, e.name)).replace(/\\/g, '/')).filter((f) => !f.startsWith('link/')).sort();
+  for (const d of ['src/deep', 'node_modules/pkg', 'nul-dir']) fs.mkdirSync(path.join(dir, d), { recursive: true });
+  put(dir, 'nul');
+  put(dir, 'src', 'deep', 'NUL');
+  put(dir, 'node_modules', 'pkg', 'Nul');
+  for (const keep of ['null', 'annul', 'nul-dir/a.txt']) put(dir, keep);
+  put(outside, 'nul');
+  fs.symlinkSync(outside, path.join(dir, 'link'), 'junction');
+  const before = all(dir);
+  for (const p of ['linux', 'darwin']) {
+    await W.Nul.deleteNulFiles(dir, p);
+    assert.equal(W.Nul.isNulFile('nul', p), false);
+  }
+  assert.deepEqual(all(dir), before);
+  await W.Nul.deleteNulFiles(dir, 'win32');
+  assert.deepEqual(all(dir), ['annul', 'nul-dir/a.txt', 'null']);
+  assert.deepEqual(all(outside), ['nul']);
+  for (const [f, is] of [['a/nul', true], ['a\\NUL', true], ['nul', true], ['a/nul.txt', false], ['nul/a', false], ['anul', false]]) assert.equal(W.Nul.isNulFile(f, 'win32'), is, f);
+  for (const d of [dir, outside]) fs.rmSync(d, { recursive: true, force: true });
+});
+
+/** A repository with one commit; `git` runs in it. */
+function repoIn(dir) {
+  const repo = path.join(dir, 'proj');
+  fs.mkdirSync(repo, { recursive: true });
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args], { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  git('init', '-q');
+  fs.writeFileSync(path.join(repo, 'a.txt'), 'a');
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'build/\n');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'first');
+  return { repo, git };
+}
+
+test('隔離副本建立到一半失敗：副本資料夾、git 裡的登記和分支都清掉；同名的分支原本就在時不動它', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-half-'));
+  const { repo, git } = repoIn(dir);
+  const home = path.join(dir, 'home');
+  // Adding this file fails (its filter does), after the copy and its branch were made.
+  git('config', 'filter.broken.clean', 'false');
+  git('config', 'filter.broken.required', 'true');
+  fs.writeFileSync(path.join(repo, '.gitattributes'), '*.bad filter=broken\n');
+  fs.writeFileSync(path.join(repo, 'x.bad'), 'x');
+  await assert.rejects(W.Copy.createWorktree(repo, home, 'r1'), /git add: .*filter/s);
+  assert.equal(fs.existsSync(path.join(home, 'worktrees', 'r1')), false);
+  assert.equal(git('branch', '--list', 'aivenue/*'), '');
+  assert.equal(git('worktree', 'list').trim().split('\n').length, 1);
+  assert.equal(fs.readFileSync(path.join(repo, 'x.bad'), 'utf8'), 'x');
+  // A branch of that name with an earlier result: the copy cannot be made, and the branch is not this call's to delete.
+  fs.rmSync(path.join(repo, 'x.bad'));
+  git('branch', 'aivenue/r2');
+  await assert.rejects(W.Copy.createWorktree(repo, home, 'r2'), /already exists/);
+  assert.match(git('branch', '--list', 'aivenue/*'), /aivenue\/r2/);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('叫 nul 的檔案不會擋住隔離副本：專案裡原有的不帶過去也不動它；副本裡的刪掉後，套用、保留、捨棄都成功（其他系統它是一般檔案，照樣帶過去、套用回來）', async () => {
+  const win = process.platform === 'win32';
+  const put = (text, ...p) => fs.writeFileSync(path.toNamespacedPath(path.join(...p)), text);
+  for (const action of ['applyWorktree', 'keepWorktree', 'removeWorktree']) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-nulcopy-'));
+    const { repo, git } = repoIn(dir);
+    put('mine', repo, 'nul');
+    const wt = await W.Copy.createWorktree(repo, path.join(dir, 'home'), 'r1');
+    assert.equal(fs.readdirSync(wt.path).includes('nul'), !win);
+    fs.writeFileSync(path.join(wt.path, 'new.txt'), 'n');
+    fs.mkdirSync(path.join(wt.path, 'sub'));
+    put('left by 2>nul', wt.path, 'sub', 'nul');
+    // In an ignored folder too: git does not add it, but cannot remove the folder with it.
+    fs.mkdirSync(path.join(wt.path, 'build'));
+    put('left by 2>nul', wt.path, 'build', 'NUL');
+    await W.Copy[action](wt);
+    assert.equal(fs.existsSync(wt.path), false, action);
+    assert.equal(fs.readFileSync(path.toNamespacedPath(path.join(repo, 'nul')), 'utf8'), 'mine', action);
+    assert.equal(git('worktree', 'list').trim().split('\n').length, 1, action);
+    assert.equal(git('branch', '--list', 'aivenue/*').trim(), action === 'keepWorktree' ? 'aivenue/r1' : '', action);
+    if (action === 'applyWorktree') assert.deepEqual([fs.existsSync(path.join(repo, 'new.txt')), fs.existsSync(path.join(repo, 'sub'))], [true, !win]);
+    if (action === 'keepWorktree') assert.equal(git('ls-tree', '-r', '--name-only', 'aivenue/r1').includes('sub/nul'), !win);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ---------- wait_for 檢查指令的輸出：依實際位元組解碼，不強制轉 UTF-8 ----------

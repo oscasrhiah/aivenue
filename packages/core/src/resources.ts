@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { CheckShell, ConditionWait, GpuDetail } from './types';
 import { childEnv, decodeShellOutput } from './proc';
+import { endProcesses } from './endProcesses';
 
 /** A GPU as nvidia-smi reports it. */
 export interface GpuInfo {
@@ -258,19 +259,14 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
-/** Stop a background process and its children (one an agent registered for Aivenue to clean up). */
-export function killPid(pid: number): void {
-  if (!pidAlive(pid)) return;
-  if (isWin) spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-  else {
-    try {
-      process.kill(-pid, 'SIGTERM');
-    } catch {
-      try {
-        process.kill(pid, 'SIGTERM');
-      } catch {
-        // already gone
-      }
-    }
-  }
+/**
+ * Stop a background process an agent registered, with what it started, but (on Linux and macOS) not the others that are
+ * `registered`. True when it is gone. PID 1 and Aivenue's own are never stopped, whatever was registered.
+ */
+export async function killPid(pid: number, registered?: () => number[]): Promise<boolean> {
+  if (pid <= 1 || pid === process.pid) return false;
+  if (!isWin) return endProcesses(pid, registered);
+  await new Promise((done) => spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', done).on('close', done));
+  for (let i = 0; i < 20 && pidAlive(pid); i++) await new Promise((r) => setTimeout(r, 100));
+  return !pidAlive(pid);
 }
