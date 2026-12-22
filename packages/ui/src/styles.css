@@ -3253,6 +3253,12 @@ textarea.code {
   background: var(--hover-bg);
 }
 
+/* The preset in use, marked as a menu's option in use is. */
+.chip-btn.on {
+  background: var(--accent-soft);
+  border-color: var(--accent-text);
+}
+
 .chip-check {
   position: relative;
   display: inline-flex;
@@ -9999,6 +10005,7 @@ label > input[type="radio"] {
   .settings-nav a.active,
   .perm-item.on,
   .cat-item.on,
+  .chip-btn.on,
   .chip-check.on,
   .seg button.on {
     outline: 2px solid Highlight;

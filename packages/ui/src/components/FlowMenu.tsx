@@ -35,11 +35,11 @@ export function usePresets(again?: unknown) {
  * user's own setup is left for another flow, that setup, to be kept for coming back. Whole-computer access a preset
  * brings asks first, as it does in the permission list. Returns the picker and the dialog to render.
  */
-export function useFlowPick(draft: Settings, before: Setup | undefined, presets: WorkflowPreset[] | undefined, providers: ProviderInfo[], onChange: (d: Settings, own?: Settings) => void) {
+export function useFlowPick(draft: Settings, before: Setup | undefined, providers: ProviderInfo[], onChange: (d: Settings, own?: Settings) => void) {
   const [asking, setAsking] = useState<() => void>();
   const pick = (choice: FlowPick) => {
     const next = pickFlow(draft, choice, { before, reviewer: otherReviewer(draft, providers) });
-    const go = () => onChange(next, ownLeft(draft, choice, presets));
+    const go = () => onChange(next, ownLeft(draft, choice));
     if (next.permission === 'full' && draft.permission !== 'full') setAsking(() => go);
     else go();
   };
@@ -83,18 +83,27 @@ function whoWorks(t: T, c: Setup | Settings, providers: ProviderInfo[]): string 
 
 /**
  * The menu's entries, the one in use marked: the user's own setup (「原本的設定」 while another flow is on and that setup
- * is remembered), the two flow modes, the saved presets. One that also changes the permission says to what.
+ * is remembered), the two flow modes, the saved presets. One that also changes the permission or the isolation says so.
  */
 export function flowEntries(t: T, draft: Settings, before: Setup | undefined, presets: WorkflowPreset[], providers: ProviderInfo[], running?: 'build' | 'review'): Entry[] {
   const inUse = flowInUse(draft, presets);
-  const back = inUse !== 'custom' && !!before;
+  // (A preset deleted while it is in use is not the user's own setup either.)
+  const back = (inUse !== 'custom' || !!draft.preset) && !!before;
   const level = (c: Setup | Settings) => c.permission ?? 'auto';
   const setup = (pick: FlowPick) => {
     const next = pickFlow(draft, pick, { before: back ? before : undefined });
-    return `${whoWorks(t, next, providers)}${level(next) === level(draft) ? '' : t(`；權限改成「${permissionLabel(t, level(next))}」`, `; permission becomes "${permissionLabel(t, level(next))}"`)}`;
+    const apart = next.isolation === 'worktree';
+    return [
+      whoWorks(t, next, providers),
+      level(next) !== level(draft) && t(`權限改成「${permissionLabel(t, level(next))}」`, `permission becomes "${permissionLabel(t, level(next))}"`),
+      // (A workflow at work keeps the one it started with.)
+      !running && apart !== (draft.isolation === 'worktree') && (apart ? t('改用隔離模式', 'turns isolation on') : t('不用隔離模式', 'turns isolation off')),
+    ]
+      .filter(Boolean)
+      .join(t('；', '; '));
   };
   return [
-    { pick: 'custom', label: back ? t('原本的設定', 'Your own setup') : t('自訂', 'Custom'), hint: setup('custom'), icon: UserPen, on: inUse === 'custom' },
+    { pick: 'custom', label: back ? t('原本的設定', 'Your own setup') : t('自訂', 'Custom'), hint: setup('custom'), icon: UserPen, on: inUse === 'custom' && !back },
     {
       pick: 'standard',
       label: t('標準', 'Standard'),
@@ -140,7 +149,7 @@ export function FlowButton({ className, title, label, draft, before, providers, 
   const list = useRef<HTMLDivElement>(null);
   const note = useId();
   const [presets] = usePresets(open);
-  const { pick, dialog } = useFlowPick(draft, before, presets, providers, (d, own) => onChange?.(d, own));
+  const { pick, dialog } = useFlowPick(draft, before, providers, (d, own) => onChange?.(d, own));
   useEffect(() => {
     if (!open) return;
     const close = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);

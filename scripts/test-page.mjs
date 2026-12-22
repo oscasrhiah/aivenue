@@ -1170,6 +1170,20 @@ test('存成或刪除常用組合時檔案讀不到：視窗裡寫出原因，�
   await p.until(`${names} === '' && !(${said})`);
 });
 
+test('工作流設定視窗標出用著的常用組合，這時「自訂」可以選，選了就換回原本的設定', onPage, async () => {
+  const own = { cwd: '/work/app', plan: stage, implement: { ...stage, author: { provider: 'claude' } }, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' }, permission: 'auto' };
+  const { cwd: _cwd, ...config } = { ...own, plan: { ...stage, enabled: false }, implement: stage };
+  const p = await open({ runs: [], providers: PROVIDERS, presets: [{ id: '17', name: '快速修改', config }], settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', draft: own } });
+  await p.click('.composer .wf-folder');
+  const now = "[...document.querySelectorAll('.wf-modal .flow-radio [aria-checked=true], .wf-modal .preset [aria-pressed=true]')].map((b) => b.textContent.trim()).join()";
+  await p.until(`document.querySelector('.wf-modal .preset .chip-btn') && ${now} === '自訂'`);
+  await p.at("document.querySelector('.wf-modal .preset .chip-btn').click()");
+  await p.until(`${now} === '快速修改'`);
+  await p.at("[...document.querySelectorAll('.wf-modal .flow-radio [role=radio]')].find((b) => b.textContent.trim() === '自訂').click()");
+  await p.until(`${now} === '自訂'`);
+  assert.deepEqual(await p.at('(({ plan, implement }) => [plan.enabled, implement.author.provider])(window.hub.settings.draft)'), [true, 'claude']);
+});
+
 // No page shows this view at the moment, so it is drawn without a browser.
 test('只能看的工作流設定也分層：同樣收成一行並寫出值，可以展開，裡面的控制項不能改', async () => {
   const b = await build({ stdin: { contents: `export { RoleSettings } from './packages/ui/src/components/RoleSettings';`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', write: false, logLevel: 'silent', jsx: 'automatic', external: ['react', 'react-dom', 'react/jsx-runtime', 'lucide-react'] });

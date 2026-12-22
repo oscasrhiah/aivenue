@@ -1164,7 +1164,7 @@ export function RoleSettings({
   const presetAlert = (method: string) => presetError?.method === method && <div className="err-text small" role="alert">{presetError.text}</div>;
   // A change away from the standard layout drops the mode mark, so the settings then show as custom.
   const set = (patch: Partial<RoleDraft>) => onChange(editFlow(draft, patch));
-  const { pick, dialog } = useFlowPick(draft, before, presets, providers, onChange);
+  const { pick, dialog } = useFlowPick(draft, before, providers, onChange);
   const mode = flowModeOf(draft);
   const sub = draft.subagents;
   const auto = isAuto(draft) && !readOnly;
@@ -1281,7 +1281,8 @@ export function RoleSettings({
               className="flow-radio"
               labelledBy={flowTitle}
               hints="chosen"
-              value={mode}
+              // On a preset none of the three: its chip below is marked, and "Custom" can be chosen to come back.
+              value={draft.preset ? undefined : mode}
               onChange={pick}
               choices={[
                 {
@@ -1323,7 +1324,7 @@ export function RoleSettings({
           <div className="presets">
             {presets.map((p) => (
               <span key={p.id} className="preset">
-                <button className="chip-btn" onClick={() => pick(p)}>
+                <button className={cx('chip-btn', draft.preset === p.id && 'on')} aria-pressed={draft.preset === p.id} onClick={() => pick(p)}>
                   {p.name}
                 </button>
                 <button className="icon-btn tiny" title={t(`刪除組合「${p.name}」`, `Delete the preset "${p.name}"`)} onClick={() => changePresets('presets.delete', { id: p.id })} aria-label={t(`刪除組合「${p.name}」`, `Delete the preset "${p.name}"`)}>
