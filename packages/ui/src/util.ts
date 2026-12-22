@@ -1,7 +1,7 @@
 import type { AgentRole, AgentRunInfo, AgentStatus, ProviderInfo, StageRun, WorkflowRun, WorkflowStatus, WorkflowSummary } from '../../core/src/types';
 import type { T } from './i18n';
 import { ROLE_PERSON } from '../../core/src/rolePerson';
-import { resetsAt } from '../../core/src/quotaWait';
+import { resetsAt, withTimes } from '../../core/src/quotaWait';
 export { workedFrom } from '../../core/src/quotaWait';
 import { taskTitle } from '../../core/src/taskTitle';
 
@@ -74,6 +74,9 @@ export function waitKind(run: Pick<WorkflowRun, 'status' | 'pending' | 'approval
 
 /** When the quota resets that a workflow waits for, after which it goes on by itself; undefined while it waits for you, too, or an agent works. */
 export const resetAt = (run: Pick<WorkflowRun, 'status' | 'pending' | 'approvals' | 'agents'>): number | undefined => (waitKind(run) ? undefined : resetsAt(run));
+
+/** What a question or one of its answers says, with the reset it names as the page writes times. */
+export const timedText = (x: { timed?: string }, text: string): string => (x.timed ? withTimes(x.timed, (at) => msgTime(at)) : text);
 
 /** …in words, the same in the header, the chat list, the progress panel and on an agent's card. */
 export const resetWord = (t: T, at: number): string => t(`等額度重置 ${msgTime(at)}`, `Quota resets ${msgTime(at)}`);

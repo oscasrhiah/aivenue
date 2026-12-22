@@ -1,4 +1,5 @@
 import { L } from './i18n';
+import { heldBy } from './quotaWait';
 import type { AppSettings, Notice, WorkflowRun } from './types';
 
 /*
@@ -67,12 +68,14 @@ const atWork = (run: WorkflowRun) => !!run.pending?.auto || (run.status === 'run
 
 /** What the app asks before its window closes: how many workflows are at work, and what becomes of them. Undefined: none is. */
 export function closeQuestion(runs: Iterable<WorkflowRun>, autoResume: boolean): { message: string; detail: string; buttons: [close: string, cancel: string] } | undefined {
-  const n = [...runs].filter(atWork).length;
+  const busy = [...runs].filter(atWork);
+  const n = busy.length;
   if (!n) return undefined;
   return {
     message: L(`還有 ${n} 個工作流在執行`, n === 1 ? '1 workflow is still running' : `${n} workflows are still running`),
     detail: autoResume
-      ? L('關閉後會停下來。一天內再開啟 Aivenue 時會自己接續；沒有接續的，在對話裡按「接續」。', 'Closing stops the work. Opened again within a day, Aivenue resumes it by itself; if it does not, press Resume in the chat.')
+      ? L('關閉後會停下來。一天內再開啟 Aivenue 時會自己接續；沒有接續的，在對話裡按「接續」。', 'Closing stops the work. Opened again within a day, Aivenue resumes it by itself; if it does not, press Resume in the chat.') +
+        (busy.some(heldBy) ? L('等額度重置的不限一天：再開啟時接著等，時間到了就自己繼續。', ' What waits for a quota reset goes on at any time: it waits on, and continues by itself once the quota has reset.') : '')
       : L('關閉後會停下來。下次開啟 Aivenue 時，在對話裡按「接續」才會繼續。', 'Closing stops the work. To go on after opening Aivenue again, press Resume in the chat.'),
     buttons: [L('關閉', 'Close'), L('取消', 'Cancel')],
   };

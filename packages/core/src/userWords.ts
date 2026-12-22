@@ -7,9 +7,12 @@
  * In prompts: the earlier messages, whole (never cut inside a message), oldest first with their times, newest kept
  * first when they do not all fit — and then an explicit "incomplete" line naming what is left out and how to read it.
  */
-import type { UserWords, WorkflowRun } from './types';
+import type { SharedNote, UserWords, WorkflowRun } from './types';
 
-/** This message's own words: the request that started it, and the messages sent while it ran. */
+/** Whether a note keeps words of the user that are no message of their own: given with 「繼續」, or written at a question. */
+export const isUserNote = (run: WorkflowRun, n: SharedNote): boolean => n.agentId === 'user' && !n.carried && !run.userMessages?.some((m) => m.ts === n.ts || (m.text && n.text.startsWith(m.text)));
+
+/** This message's own words: the request that started it, the messages sent while it ran, and what was said with 「繼續」 or at a question. */
 export function ownUserWords(run: WorkflowRun): UserWords[] {
   const request: UserWords = {
     id: `g:${run.id}`,
@@ -20,7 +23,8 @@ export function ownUserWords(run: WorkflowRun): UserWords[] {
     ...(run.config.userTextNote ? { note: run.config.userTextNote } : run.config.userText === undefined && run.config.continueFrom ? { note: 'saved before the user\'s words were kept apart: may include context Aivenue added' } : {}),
   };
   const messages: UserWords[] = (run.userMessages ?? []).map((m) => ({ id: `u:${m.ts}`, runId: run.id, ts: m.ts, text: m.text.trim(), kind: 'message' }));
-  return [request, ...messages].filter((w) => w.text);
+  const notes: UserWords[] = (run.notes ?? []).filter((n) => isUserNote(run, n)).map((n) => ({ id: `n:${n.id}`, runId: run.id, ts: n.ts, text: n.text, kind: 'message' }));
+  return [request, ...messages, ...notes].filter((w) => w.text);
 }
 
 /** Every piece of the user's words in the conversation up to and including this message, oldest first. */

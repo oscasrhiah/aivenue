@@ -102,8 +102,8 @@ function GeneralPane() {
             <Hint
               className="setting-desc"
               text={t(
-                'Aivenue 更新或重新啟動時還在執行的工作流，啟動後自動從中斷的階段與輪次接著做。只接續一天內中斷的，在等額度重置的則不限；每段對話只接續最新的一則；暫停中的不會自動接續，按「繼續」才接著做。選「手動接續」時，自己按「接續」。',
-                'Workflows still running when Aivenue was updated or restarted go on by themselves from the stage and round they stopped in. Only those interrupted within a day, or at any time when they wait for a quota reset, and only the newest message of each conversation; paused ones wait until you press Continue. With Manual, press Resume yourself.',
+                'Aivenue 更新或重新啟動時還在執行的工作流，啟動後自動從中斷的階段與輪次接著做。只接續一天內中斷的，在等額度重置的則不限；每段對話只接續最新的一則；暫停中的不會自動接續，按「繼續」才接著做；你停止了 agent、還沒說接下來怎麼做的，按「接續」才接著做。選「手動接續」時，自己按「接續」。',
+                'Workflows still running when Aivenue was updated or restarted go on by themselves from the stage and round they stopped in. Only those interrupted within a day, or at any time when they wait for a quota reset, and only the newest message of each conversation; paused ones wait until you press Continue, and those whose agent you stopped without saying what next until you press Resume. With Manual, press Resume yourself.',
               )}
             />
           </div>

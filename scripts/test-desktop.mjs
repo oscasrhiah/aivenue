@@ -46,6 +46,8 @@ async function start(o = {}) {
       app.emit('will-quit', { preventDefault: () => (kept = true) });
       if (!kept) d.did.push('quit');
     },
+    // (It starts once this one has ended.)
+    relaunch: (o) => d.did.push(['start again', o?.execPath].filter(Boolean).join(': ')),
   });
   class BrowserWindow extends EventEmitter {
     focused = true;
@@ -216,4 +218,33 @@ test('桌面版：有工作流在執行時，關閉視窗先問一次；取消�
   d.asked[0].fail(new Error('no dialog'));
   await tick();
   assert.equal(d.win.gone, true);
+});
+
+test('桌面版：剛關閉、還在等 agent 的 CLI 結束時又開一次：收尾完就重新開啟，按幾次都只開一個；免安裝版開的是它自己的檔案；視窗還在時只是帶到前面', async () => {
+  const own = process.env.PORTABLE_EXECUTABLE_FILE;
+  try {
+    for (const portable of [undefined, 'D:\\tools\\Aivenue-portable.exe']) {
+      if (portable) process.env.PORTABLE_EXECUTABLE_FILE = portable;
+      else delete process.env.PORTABLE_EXECUTABLE_FILE;
+      const d = await start();
+      d.did.length = 0;
+      d.app.emit('second-instance');
+      assert.deepEqual(d.did, ['focus', 'flash false']);
+      let over;
+      d.closing = new Promise((r) => (over = r));
+      d.win.close();
+      await tick();
+      // The icon clicked twice: each new process finds this one still there, tells it, and ends.
+      d.app.emit('second-instance');
+      d.app.emit('second-instance');
+      await tick();
+      assert.deepEqual(d.did.slice(2), ['hub closed'], 'not before this one is done');
+      over();
+      await tick();
+      assert.deepEqual(d.did.slice(2), ['hub closed', portable ? `start again: ${portable}` : 'start again', 'quit']);
+    }
+  } finally {
+    if (own === undefined) delete process.env.PORTABLE_EXECUTABLE_FILE;
+    else process.env.PORTABLE_EXECUTABLE_FILE = own;
+  }
 });
