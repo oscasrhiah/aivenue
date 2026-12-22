@@ -3980,6 +3980,11 @@ test('按「繼續」時或在詢問裡寫的話：共用筆記整理過之後�
   assert.deepEqual(W.memoryBatch(run, eventsOf, 1000).batch.map((i) => i.ref).filter((x) => /^[nu]:/.test(x)), ['n:n1', 'u:21', 'n:n2'], 'what is condensed');
   run.memory = { summary: 'condensed', upto: 1000, updatedAt: 1000 };
   assert.deepEqual(notesOf(run), ['不要動正式資料庫']);
+  // Words that begin like a message sent long before are not that message's note. (0.4.3 wrote that one some ms after it.)
+  const alike = { ...run, userMessages: [{ ts: 21, text: '好' }, { ts: 9000, text: '改用英文' }], notes: [note('n2', 25, { text: '好；檔案：a' }), note('n4', 5000, { text: '好，但不要動正式資料庫' })] };
+  assert.deepEqual(notesOf(alike), ['好，但不要動正式資料庫']);
+  // …and in the next message they stand where they were said, before what was sent later.
+  assert.deepEqual(W.conversationUserWords(alike).map((w) => w.id), ['g:r', 'u:21', 'n:n4', 'u:9000']);
   // The next message of the conversation. (A message's own note, with its files, is not one more.)
   assert.deepEqual(W.ownUserWords(run).map((w) => [w.id, w.text]), [['g:r', 'g'], ['u:21', 'also update the README'], ['n:n3', '不要動正式資料庫']]);
   const next = { ...sharedRun('/p').run, id: 'r2', createdAt: 2000 };
