@@ -120,6 +120,9 @@ import { CODEGRAPH_TOOLS, type CodeGraphService, type CodeGraphStatus, type Code
 /** Whether its isolated copy may have been left half made: the record knows none, and no agent has worked there. */
 const copyUnfinished = (run: WorkflowRun) => run.config.isolation === 'worktree' && !run.worktree && !Object.keys(run.agents).length;
 
+/** Whether its work went with an isolated copy the user discarded, and is to be done again (in a new copy, once there is one). */
+const workLost = (run: WorkflowRun) => run.worktree?.state === 'discarded' || !!run.worktree?.redo;
+
 const unended = (run: WorkflowRun) => (run.processes ?? []).filter(stillRuns).map((p) => p.pid);
 
 export interface OrchestratorDeps {
@@ -753,9 +756,9 @@ export class Orchestrator {
    * Where an interrupted workflow goes on: the stage that was running, without the round that was cut off. A round the
    * reviewer sent back keeps its review, so the author goes straight to fixing it; a submitted round without a review
    * is handed back to the author to confirm. Goal verification measures again. Undefined: it cannot go on (an independent
-   * review whose report is in but was no result).
+   * review whose report is in but was no result). `lost`: its work went with the isolated copy the user discarded.
    */
-  private resumePoint(run: WorkflowRun): ResumeFrom | undefined {
+  private resumePoint(run: WorkflowRun, lost = false): ResumeFrom | undefined {
     // Independent review: a finished review is the result; one cut off starts again, still as the reviewer.
     if (run.config.review) {
       const st = run.stages.implement;
@@ -774,8 +777,8 @@ export class Orchestrator {
     const running = order.filter((k) => run.stages[k]?.status === 'running' && !(k === 'verify' && sentBack));
     // Several "running" (a re-plan after an earlier implementation): the one whose newest round started last.
     let stage = running.sort((a, b) => this.lastStart(run, b) - this.lastStart(run, a))[0] ?? order.find((k) => run.stages[k]?.status === 'pending');
-    // Its work went with the isolated copy the user discarded: it is done again, whatever was found about it.
-    if (stage && stage !== 'plan' && run.worktree?.state === 'discarded' && run.stages.implement.rounds.length) {
+    // It is done again, whatever was found about it.
+    if (lost && stage !== 'plan' && run.stages.implement.rounds.length) {
       if (!run.stages.implement.rounds.at(-1)!.review) run.stages.implement.rounds.pop();
       return { stage: 'implement', entry: afterRestart({}) };
     }
@@ -847,7 +850,7 @@ export class Orchestrator {
     const wasStopped = !!stopped;
     // It waited for a quota reset: the rest of that comes first (heldUntilReset), and only then the round is taken up again.
     const held = this.heldFor(run);
-    const from = held ? undefined : this.resumePoint(run);
+    const from = held ? undefined : this.resumePoint(run, workLost(run));
     if (!from && !held) throw new Error(L('這個工作流沒有可以接續的階段，請送出新訊息接著做', 'There is no stage to resume; send a new message to go on'));
     // The time since is not time it worked, nor time without progress.
     const idle = Math.max(0, now() - ((stopped ? run.endedAt : run.interruptedAt) ?? now()));
@@ -1960,7 +1963,7 @@ export class Orchestrator {
    * Resumed while a main agent waited for a quota reset: the rest of that comes first, with the card as before, as far as
    * the settings can do what it offers. Only then is the round that was cut off taken up: Aivenue may close again meanwhile.
    */
-  private async heldUntilReset(run: WorkflowRun, { account, at, info }: { account: string; at: number; info: AgentRunInfo }): Promise<ResumeFrom> {
+  private async heldUntilReset(run: WorkflowRun, { account, at, info }: { account: string; at: number; info: AgentRunInfo }, lost: boolean): Promise<ResumeFrom> {
     // (Not one held for its sub-agent's account.)
     const own = info.provider === account;
     const abort = { id: 'abort', label: L('停止工作流', 'Stop the workflow') };
@@ -1980,7 +1983,7 @@ export class Orchestrator {
     }
     if (dec.optionId === 'abort') throw new Cancelled();
     if (dec.optionId.startsWith('switch:')) this.moveRole(run, info, dec.optionId.slice(7));
-    const from = this.resumePoint(run);
+    const from = this.resumePoint(run, lost);
     if (!from) throw new Error(L('這個工作流沒有可以接續的階段，請送出新訊息接著做', 'There is no stage to resume; send a new message to go on'));
     const stage = from.stage !== 'done' && run.stages[from.stage];
     if (stage) stage.status = 'running';
@@ -3904,14 +3907,14 @@ export class Orchestrator {
     this.gitStamps.set(run.id, gitStamp(run.config.cwd));
     // Resumed after its copy was discarded or kept: it goes on in a new one, not straight in the project.
     const left = run.worktree?.state === 'discarded' || run.worktree?.state === 'kept' ? run.worktree : undefined;
-    const lost = left?.state === 'discarded';
+    const lost = workLost(run);
     if (run.config.isolation === 'worktree' && (!run.worktree || left) && from?.stage !== 'done') {
       try {
         // Closed while it was being made: anew, what is there of it goes first.
         if ((from ?? held) && copyUnfinished(run)) await removeLeftCopy(this.d.dataDir, run.id, run.config.cwd);
         const name = left ? await nextCopy(run.config.cwd, this.d.dataDir, run.id) : run.id;
         const wt = left?.state === 'kept' ? await fromKept(left, name) : await createWorktree(run.config.cwd, this.d.dataDir, name);
-        run.worktree = { path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, filters: wt.filters, origCwd: run.config.cwd, cwd: wt.cwd, state: 'active' };
+        run.worktree = { path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, filters: wt.filters, origCwd: run.config.cwd, cwd: wt.cwd, state: 'active', ...(lost && held ? { redo: true as const } : {}) };
         run.config.cwd = wt.cwd;
         // (A CLI finds its conversations by folder, and one of the discarded copy knows files that are gone.)
         if (left) for (const st of Object.values(run.stages)) if (st) st.authorSessionId = st.reviewerSessionId = undefined;
@@ -3936,7 +3939,8 @@ export class Orchestrator {
     // Beside the rest of the start; done before an agent can change anything.
     const recorded = run.config.dryRun && !(from ?? held) ? undefined : this.recordStart(run, goesOn);
     try {
-      if (held) from = await this.heldUntilReset(run, held);
+      if (held) from = await this.heldUntilReset(run, held, lost);
+      delete run.worktree?.redo;
       const entry = from?.entry;
       if (lost && entry) from = { ...from!, entry: { ...entry, prompt: (alone) => `${entry.prompt(alone)}\n\n${P.copyDiscarded()}` } };
       if (run.config.attachments?.length && !from) {

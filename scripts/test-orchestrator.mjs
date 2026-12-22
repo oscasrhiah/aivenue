@@ -4047,6 +4047,41 @@ test('重新啟動後額度晚一點才讀到：調高上限照樣不用再等�
   }
 });
 
+test('隔離副本在等額度重置時捨棄了再接續：重置後先重做實作，再驗收，不會先拿空的副本驗收；等的時候又重新啟動一次也一樣', async () => {
+  for (const again of [false, true]) {
+    const { q, windows } = quota(100);
+    const s = setup({ windows });
+    gitProject(s.cwd);
+    const did = [];
+    const script = (fails) => ({
+      executor: [async (o, secret, a) => (did.push(`executor${/discarded the isolated copy/.test(a.prompt) ? ', told' : ''}`), fs.writeFileSync(path.join(a.cwd, 'work.txt'), '1'), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))],
+      verifier: [async (o, secret, a) => (did.push(`verifier, ${fs.existsSync(path.join(a.cwd, 'work.txt')) ? 'the work is there' : 'nothing there'}`), fails ? ended('', { exitCode: 1, error: LIMIT }) : void (await o.callTool(secret, 'submit_verification', verdict('met', true))))],
+    });
+    fakeAgents(s.orch, script(true));
+    const id = s.orch.start(config(s.cwd, { ...noPlan, isolation: 'worktree', implement: { enabled: true, author: { provider: 'fake2' }, reviewer: null, maxRounds: 2, humanGate: false }, verify: { enabled: true, by: 'independent', verifier: { provider: 'fake' } } })).id;
+    const r = await waitPending(s.orch, id);
+    s.orch.decide(id, r.pending.id, 'wait');
+    await until(() => r.pending?.auto);
+    let n = reopen({ ...s, id, r, q, windows });
+    fakeAgents(n.orch, script(false));
+    await n.orch.worktreeAction(id, 'discard');
+    n.orch.resumeInterrupted(id);
+    await until(() => n.r.pending?.auto);
+    if (again) {
+      n = reopen(n);
+      fakeAgents(n.orch, script(false));
+      n.orch.autoResume();
+      await until(() => n.r.pending?.auto);
+    }
+    did.length = 0;
+    q.used = 1;
+    clockAt(n.orch, q.at + 60000);
+    assert.equal((await finished(n.orch, id)).status, 'completed', n.r.error);
+    assert.deepEqual(did, ['executor, told', 'verifier, the work is there'], again ? 'started again meanwhile' : 'once');
+    assert.equal(n.r.worktree.redo, undefined);
+  }
+});
+
 // ---------- 工作流用掉多少額度：開始與結束時的讀數 ----------
 
 /** Accounts with a made-up quota; `last`: the hub's last reading of each, `at`: when a new one is from, `asked`: whose quota was read anew. */

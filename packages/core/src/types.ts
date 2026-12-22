@@ -1802,8 +1802,11 @@ export interface WorkflowRun {
   screenshots?: { path: string; url: string; agentId: string; width: number; height: number; ts: number }[];
   /** Actions waiting for the user's approval, also those no agent waits for any more (`abandoned`). */
   approvals?: ApprovalRequest[];
-  /** Worktree isolation: where the agents work and what happened to the result. */
-  worktree?: { path: string; branch: string; baseCommit: string; repo: string; filters?: string; origCwd: string; cwd: string; state: 'active' | 'applied' | 'discarded' | 'kept'; note?: string };
+  /**
+   * Worktree isolation: where the agents work and what happened to the result. `redo`: a new copy in place of a discarded
+   * one, made while the workflow still waits for a quota reset; the work is done again there first.
+   */
+  worktree?: { path: string; branch: string; baseCommit: string; repo: string; filters?: string; origCwd: string; cwd: string; state: 'active' | 'applied' | 'discarded' | 'kept'; note?: string; redo?: true };
   /** `chat` entries are shown as divider lines in the conversation. */
   log: { ts: number; text: string; level: 'info' | 'warn' | 'error'; chat?: boolean }[];
   /**
