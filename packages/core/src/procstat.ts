@@ -75,7 +75,7 @@ function memoryMB(pid: number): number | undefined {
 }
 
 /** Whether a registered process still runs. Once it was seen to have ended, a program under its PID is another one. */
-export const stillRuns = (p: Pick<TrackedProcess, 'pid' | 'endedAt'>): boolean => !p.endedAt && pidAlive(p.pid);
+export const stillRuns = (p: Pick<TrackedProcess, 'pid' | 'endedAt' | 'alive'>): boolean => p.alive !== false && !p.endedAt && pidAlive(p.pid);
 
 /** Last size seen per watched target, for the speed (and from it the time left). */
 const samples = new Map<string, { bytes: number; at: number; speed?: number }>();

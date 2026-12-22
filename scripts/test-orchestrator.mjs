@@ -6556,6 +6556,71 @@ test('停止前先確認 PID 還是登記的那個程式：已經換成別的就
   }
 });
 
+test('電腦重新開機後，登記的 PID 已經是別的程式：重新開啟 Aivenue 時改成已結束，不會還寫執行中；真的還在跑的照舊；接續的工作流裡，在等它的 agent 會被告知', async () => {
+  const { orch, cwd, dir } = setup();
+  const [kept, taken] = [await longJob(cwd, 'kept'), await longJob(cwd, 'taken')];
+  const got = {};
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => {
+        await o.callTool(secret, 'track_process', { pid: kept[0], purpose: 'dev server', cleanup: 'keep' });
+        await o.callTool(secret, 'track_process', { pid: taken[0], purpose: 'train', cleanup: 'keep', notify_when_done: true });
+        got.ready = true;
+        await new Promise((res) => a.signal.addEventListener('abort', res));
+        return { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: '已停止' };
+      },
+    ],
+  });
+  try {
+    const id = orch.start(implOnly(cwd)).id;
+    const row = (o, pid) => o.runs.get(id).processes.find((p) => p.pid === pid);
+    await until(() => got.ready && row(orch, kept[0]).startMark && row(orch, taken[0]).startMark);
+    orch.suspendAll();
+    await orch.executions.get(id);
+    const file = path.join(orch.d.store.dirOf(id), 'run.json');
+    // The same PIDs after a restart of the computer: the one was started at another time than what was registered. One
+    // that an older version registered has no such mark, but the program under its PID started long after.
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const reopen = async (status, change) => {
+      const run = structuredClone(saved);
+      Object.assign(run, { status, updatedAt: 4321, stoppedAt: undefined });
+      change(run.processes.find((p) => p.pid === taken[0]));
+      fs.writeFileSync(file, JSON.stringify(run));
+      const again = setup({ dir }).orch;
+      assert.equal(row(again, taken[0]).alive, true, 'the start does not wait for the look');
+      await until(() => row(again, taken[0]).alive === false);
+      assert.deepEqual([row(again, kept[0]).alive, row(again, kept[0]).endedAt, again.runs.get(id).updatedAt], [true, undefined, 4321]);
+      // Looked at in its window: still ended.
+      assert.equal(again.inspectProcess(id, taken[0]).alive, false);
+      return again;
+    };
+    const over = await reopen('completed', (p) => Object.assign(p, { startMark: 'another start', checkedAt: 1234 }));
+    assert.equal(row(over, taken[0]).endedAt, 1234, 'when it was last seen');
+    over.suspendAll();
+    (await reopen('completed', (p) => Object.assign(p, { startMark: undefined, startedAt: Date.now() - 7200000 }))).suspendAll();
+    // Cut off and going on: the new implementer takes the job over and hears that it has ended.
+    const goes = await reopen('running', (p) => Object.assign(p, { startMark: 'another start' }));
+    const prompts = [];
+    fakeAgents(goes, {
+      executor: [
+        async (o, secret, a) => {
+          prompts.push(await o.callTool(secret, 'post_note', { text: 'going on', kind: 'fact' }));
+          return prompts.length > 1 ? void (await o.callTool(secret, 'submit_work', { summary: 'done' })) : { lastSeq: 1, exitCode: 0, resumed: false, finalText: 'waiting', sessionId: 's1' };
+        },
+        async (o, secret, a) => (prompts.push(a.prompt), void (await o.callTool(secret, 'submit_work', { summary: 'done' }))),
+      ],
+    });
+    goes.resumeInterrupted(id);
+    const r = await finished(goes, id);
+    assert.equal(r.status, 'completed', r.error);
+    assert.match(prompts[0], /You took over the background job[\s\S]*already ended/);
+    assert.match(prompts[1], /\(train\)|train/);
+    assert.deepEqual([kept, taken].flat().map(isRunning), [true, true, true, true], 'nothing was stopped');
+  } finally {
+    endJobs([...kept, ...taken]);
+  }
+});
+
 test('停止到一半刪掉對話，紀錄不會又寫回磁碟；關閉 Aivenue 時，工作流的背景程序留著給下次接續', async () => {
   const { orch, cwd } = setup();
   let id;

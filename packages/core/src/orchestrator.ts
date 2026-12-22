@@ -105,7 +105,7 @@ import { taskTitle } from './taskTitle';
 import type { GraphifyService } from './graphify';
 import { CODEGRAPH_TOOLS, type CodeGraphService, type CodeGraphStatus, type CodeGraphTool } from './codegraph';
 
-const unended = (run: WorkflowRun) => (run.processes ?? []).filter((p) => !p.endedAt).map((p) => p.pid);
+const unended = (run: WorkflowRun) => (run.processes ?? []).filter(stillRuns).map((p) => p.pid);
 
 export interface OrchestratorDeps {
   registry: ProviderRegistry;
@@ -510,6 +510,7 @@ export class Orchestrator {
     }, 60000);
     this.capTimer.unref?.();
     this.checkLeftProcesses(true);
+    setImmediate(() => void this.checkTakenPids());
   }
 
   // ---------- public API ----------
@@ -6003,7 +6004,7 @@ export class Orchestrator {
     }
     for (const p of run.processes ?? []) {
       if (p.agentId !== info.id || p.cleanup !== 'agent' || p.endedAt) continue;
-      p.alive = pidAlive(p.pid);
+      p.alive = stillRuns(p);
       p.checkedAt = now();
       if (p.alive) this.log(run, L(`${this.label(info)} 結束了，但它負責清理的程序 ${p.pid}（${p.purpose}）還在執行`, `${this.label(info)} ended but process ${p.pid} (${p.purpose}) it was to clean up is still running`), 'warn', true);
     }
@@ -6011,20 +6012,33 @@ export class Orchestrator {
 
   /** Processes of workflows that are over (one kept running, one just stopped): recorded as ended once they are gone. */
   private checkLeftProcesses(atStart = false) {
-    for (const run of this.runs.values()) {
-      if (this.watchdogs.has(run.id)) continue;
-      // One that may go on where it was cut off: its agent still has to be told, so the end is recorded then (watch).
-      const goesOn = run.status === 'interrupted';
-      const gone = (run.processes ?? []).filter((p) => (goesOn ? p.alive !== false : !p.endedAt) && !pidAlive(p.pid));
-      if (!gone.length) continue;
-      for (const p of gone) {
-        // (Known before, or gone while Aivenue was closed: when it was last looked at, not now.)
-        if (!goesOn) p.endedAt = atStart || !p.alive ? (p.checkedAt ?? run.updatedAt) : now();
-        p.alive = false;
+    for (const run of this.runs.values()) if (!this.watchdogs.has(run.id)) this.recordGone(run, (run.processes ?? []).filter((p) => !pidAlive(p.pid)), atStart);
+  }
+
+  /**
+   * After the computer was restarted, a PID in use says little: a registered process whose PID another program has by now
+   * has ended. Looked up one after another beside the start, which waits for none of it (half a second each on Windows).
+   */
+  private async checkTakenPids() {
+    for (const run of [...this.runs.values()])
+      for (const p of run.processes ?? []) {
+        if (this.closing) return;
+        if (stillRuns(p) && (await this.isRegistered(p)) === false) this.recordGone(run, [p], true);
       }
-      // Nothing new in the conversation: an old one must not look like a recent one.
-      this.touch(run, run.updatedAt);
+  }
+
+  private recordGone(run: WorkflowRun, processes: TrackedProcess[], atStart: boolean) {
+    // One that goes on, or may where it was cut off: its agent still has to be told, so the end is recorded then (watch).
+    const goesOn = ['interrupted', 'running', 'paused', 'waiting_human'].includes(run.status);
+    const gone = processes.filter((p) => (goesOn ? p.alive !== false : !p.endedAt));
+    if (!gone.length) return;
+    for (const p of gone) {
+      // (Known before, or gone while Aivenue was closed: when it was last looked at, not now.)
+      if (!goesOn) p.endedAt = atStart || !p.alive ? (p.checkedAt ?? run.updatedAt) : now();
+      p.alive = false;
     }
+    // Nothing new in the conversation: an old one must not look like a recent one.
+    this.touch(run, run.updatedAt);
   }
 
   /** The run ended: every lock goes, open waits are cancelled, processes Aivenue owns are stopped. */
