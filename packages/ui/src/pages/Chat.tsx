@@ -10,6 +10,7 @@ import { navigate, useWide } from '../App';
 import { AgentMap } from '../components/AgentMap';
 import { WorkDetailWindow, WorkPanel, type WorkDetail } from '../components/WorkPanel';
 import { GraphWindow, useGraphViews } from '../components/GraphWindow';
+import { DamagedRecord } from '../components/Damaged';
 import { DeniedActions } from '../components/DeniedActions';
 import { AgentTurn } from '../components/AgentTurn';
 import { deleteConversation, PreflightList, RunMenu, useMenuKeys } from '../components/RunTools';
@@ -26,7 +27,7 @@ import { followUpGoal } from '../followUp';
 import { chatLines, deliverableRows, resultText, verificationStates, workItems, type ChatLine, type VerificationState } from '../timeline';
 import { CheckRows } from '../components/Checks';
 import { FinalWho, ReviewResult, reviewShown } from '../components/ReviewResult';
-import { cx, duration, folderName, fullTime, modelLabel, providerName, recentFolders, roleLabel, saidOwner, waitKind, waitWord, wfStatus, type WaitKind } from '../util';
+import { cx, duration, folderName, fullTime, modelLabel, msgTime, providerName, recentFolders, roleLabel, saidOwner, waitKind, waitWord, wfStatus, type WaitKind } from '../util';
 import { Markdown } from '../components/Markdown';
 import { CopyButton } from '../components/CopyButton';
 import { headClickToggles, isFolded, previewLine, setFolded } from '../finalFold';
@@ -1566,6 +1567,26 @@ export function Chat({ id }: { id?: string }) {
       </div>
     );
 
+  // A record that cannot be read: this whole chat's (there is no workflow to show), or its first message's.
+  const lost = summaries.find((s) => s.damaged && s.id === (run ? threadKey : id));
+  if (lost && !run)
+    return (
+      <div className="chat">
+        <div className="chat-deleted">
+          <h1 className="home-title">{lost.title}</h1>
+          <DamagedRecord w={lost}>{t('這段對話的紀錄讀不出來，所以看不到內容。', 'The record of this chat could not be read, so there is nothing to show.')}</DamagedRecord>
+          <div className="row gap">
+            <button className="btn primary" onClick={() => navigate('new')}>
+              {t('開新對話', 'Start a new chat')}
+            </button>
+            <button className="btn danger" onClick={() => void deleteConversation(t, [lost.id]).then((gone) => gone && navigate('new'))}>
+              {t('刪除對話…', 'Delete chat…')}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+
   return (
     <div className={cx('chat', panel && 'paneled')}>
       {run && (
@@ -1687,6 +1708,7 @@ export function Chat({ id }: { id?: string }) {
           >
             <div className="column" ref={column}>
               <FullAccessBanner run={run} />
+              {lost && <DamagedRecord w={lost}>{t(`這段對話的第一則訊息（${msgTime(lost.createdAt)}）讀不出來。`, `The first message of this chat (${msgTime(lost.createdAt)}) could not be read.`)}</DamagedRecord>}
               {earlier.map((r, i) => (
                 <EarlierMessage key={r.id} run={r} before={earlier.slice(0, i)} providers={providers} onImage={setLightbox} />
               ))}

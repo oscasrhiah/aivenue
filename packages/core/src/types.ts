@@ -1791,6 +1791,8 @@ export interface WorkflowSummary {
    * waits) or another decision. The chat list says it in the same word as the chat's header.
    */
   waiting?: 'question' | 'approval' | 'decision';
+  /** Its record cannot be read: the folder its files are in. There is no workflow to get, only this entry. */
+  damaged?: string;
 }
 
 // ---------- Hub <-> UI protocol ----------

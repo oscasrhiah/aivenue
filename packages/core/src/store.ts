@@ -1,7 +1,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { L } from './i18n';
 import { trackWaiting } from './promptStats';
-import { writeAtomic } from './sharedFile';
+import { setAside, writeAtomic } from './sharedFile';
 import type { AgentEvent, RunHost, WorkflowPreset, WorkflowRun, WorkflowSummary } from './types';
 import { requestContext } from './windows';
 
@@ -42,8 +43,27 @@ const readText = (file: string) => {
   }
 };
 
-/** Persists workflow runs (run.json) and per-agent event logs (events/<agentId>.jsonl). */
+/** A date and time as the page writes them: "2026/12/22 23:15". */
+const when = (ts: number) => {
+  const d = new Date(ts);
+  const two = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${two(d.getHours())}:${two(d.getMinutes())}`;
+};
+
+/** When a workflow was started, from its id ("20261222231500-…", UTC). */
+const startOf = (id: string) => {
+  const m = /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)-/.exec(id);
+  return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : undefined;
+};
+
+/**
+ * Persists workflow runs (run.json) and per-agent event logs (events/<agentId>.jsonl). Beside run.json, run.prev.json is
+ * the run as it was at its last change of stage or at its end: put onto the disk there and then, for when a crash or a
+ * power loss leaves run.json damaged.
+ */
 export class RunStore {
+  /** Workflows whose record cannot be read, nor the copy beside it: listed as damaged. There is no run of them to save, so nothing is ever written over their files. */
+  readonly damaged = new Map<string, WorkflowSummary>();
   private runsDir: string;
   private presetsFile: string;
   private events = new Map<string, AgentEvent[]>();
@@ -73,9 +93,59 @@ export class RunStore {
     return path.join(this.runsDir, id);
   }
 
+  /** A run as saved in its folder: damaged when neither run.json nor the copy beside it can be read, undefined when the folder has none. */
+  private load(id: string): WorkflowRun | 'damaged' | undefined {
+    const file = path.join(this.runDir(id), 'run.json');
+    let text: string | undefined;
+    try {
+      text = fs.readFileSync(file, 'utf8');
+    } catch (e) {
+      // (Held by another program, say: it may be whole, so it is not replaced by the older copy.)
+      if (!['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '')) return 'damaged';
+    }
+    const run = text === undefined ? undefined : parseRun(text);
+    if (run) return run;
+    const copy = parseRun(readText(path.join(this.runDir(id), 'run.prev.json')));
+    if (!copy) return text === undefined ? undefined : 'damaged';
+    // The other hub's: left as it is, for that hub.
+    if ((copy.host ?? 'app') !== this.host) return copy;
+    if (text !== undefined) {
+      try {
+        setAside(file);
+      } catch {
+        return 'damaged';
+      }
+    }
+    const until = when(copy.updatedAt);
+    (copy.log ??= []).push({ ts: Date.now(), level: 'warn', chat: true, text: L(`這段對話的紀錄檔讀不出來，已改用備份，內容到 ${until} 為止；讀不出來的檔案改名留在紀錄資料夾`, `This chat's record could not be read; its backup is used instead, which goes up to ${until}. The unreadable file was renamed and kept in the records folder`) });
+    this.saveLoaded(copy);
+    return copy;
+  }
+
+  /** Save a run as it was brought up to date when loaded. One that cannot be saved now (a full disk) is listed all the same. */
+  private saveLoaded(run: WorkflowRun) {
+    try {
+      this.saveNow(run);
+    } catch {
+      // its next change saves it
+    }
+  }
+
   /** Whether a run just saved can be read back (the dry run's check). Reads that one file and changes nothing. */
   readable(id: string): boolean {
     return parseRun(readText(path.join(this.runDir(id), 'run.json')))?.id === id;
+  }
+
+  /**
+   * A damaged run in the list: its date is all that is known. Cut short, the file may still say whose it is; when nothing
+   * does (all zeros, as a power loss can leave it), both hubs list it, so that it is missing in neither.
+   */
+  private listDamaged(id: string) {
+    const dir = this.runDir(id);
+    const host = /"host":"(app|vscode)"/.exec(readText(path.join(dir, 'run.json')) + readText(path.join(dir, 'run.prev.json')))?.[1];
+    if (host && host !== this.host) return;
+    const at = startOf(id) ?? fs.statSync(dir).mtimeMs;
+    this.damaged.set(id, { id, threadId: id, title: `${L('紀錄損壞', 'Damaged record')} ${when(at)}`, status: 'interrupted', createdAt: at, updatedAt: at, cwd: '', damaged: dir });
   }
 
   loadAll(): WorkflowRun[] {
@@ -83,7 +153,9 @@ export class RunStore {
     for (const id of fs.readdirSync(this.runsDir)) {
       try {
         if (!SAFE_ID.test(id)) continue;
-        const run = JSON.parse(fs.readFileSync(path.join(this.runDir(id), 'run.json'), 'utf8')) as WorkflowRun;
+        const run = this.load(id);
+        if (run === 'damaged') this.listDamaged(id);
+        if (!run || run === 'damaged') continue;
         // Another host's workflow (the VS Code extension's, or the app's): not this hub's to list, resume or write.
         if ((run.host ?? 'app') !== this.host) continue;
         // The folder name is the id: an id inside the file must not point anywhere else.
@@ -103,11 +175,11 @@ export class RunStore {
           // What it waited for from the user until then counts as waiting; the time it was closed does not.
           trackWaiting({ ...run, approvals: undefined }, run.interruptedAt);
           for (const a of Object.values(run.agents)) if (a.status === 'running' || a.status === 'paused' || a.status === 'queued') Object.assign(a, { status: 'cancelled', waiting: undefined, activity: undefined, endedAt: a.endedAt ?? run.interruptedAt });
-          this.saveNow(run);
+          this.saveLoaded(run);
         }
         out.push(run);
       } catch {
-        // corrupt or partial run dir
+        // its folder went meanwhile
       }
     }
     return out.sort((a, b) => b.createdAt - a.createdAt);
@@ -214,9 +286,25 @@ export class RunStore {
     this.waiting.delete(run.id);
     fs.mkdirSync(this.runDir(run.id), { recursive: true });
     const file = path.join(this.runDir(run.id), 'run.json');
-    fs.writeFileSync(file + '.tmp', JSON.stringify(run));
-    fs.renameSync(file + '.tmp', file);
+    const text = JSON.stringify(run);
+    const stage = JSON.stringify([run.status, run.endedAt, ...Object.values(run.stages ?? {}).map((st) => [st?.status, st?.rounds?.length])]);
+    if (this.lastStage.get(run.id) === stage) {
+      fs.writeFileSync(file + '.tmp', text);
+      fs.renameSync(file + '.tmp', file);
+      return;
+    }
+    // Another stage, round or state, or the end: onto the disk now, with a copy that the saves until the next one leave alone.
+    try {
+      writeAtomic(path.join(this.runDir(run.id), 'run.prev.json'), text);
+    } catch {
+      // only a spare: the record itself is what must be saved
+    }
+    writeAtomic(file, text);
+    this.lastStage.set(run.id, stage);
   }
+
+  /** Each run's stages, rounds and state as last put onto the disk with its copy. */
+  private lastStage = new Map<string, string>();
 
   /** App shutdown: write what is waiting to be saved, then keep the files as they are. */
   freeze(runs: WorkflowRun[]): void {
@@ -226,18 +314,22 @@ export class RunStore {
 
   appendEvent(runId: string, agentId: string, e: AgentEvent, isUpdate: boolean): void {
     const key = `${runId}/${agentId}`;
+    const dir = path.join(this.runDir(runId), 'events');
+    const file = path.join(dir, `${agentId}.jsonl`);
     let list = this.events.get(key);
+    let start = '';
     if (!list) {
-      list = [];
+      // Goes on after what is saved; a line a crash cut short is ended first, so the new one is not glued to it.
+      list = this.getEvents(runId, agentId);
       this.events.set(key, list);
+      if (list.length && !readText(file).endsWith('\n')) start = '\n';
     }
     if (isUpdate) {
       const i = list.findIndex((x) => x.seq === e.seq);
       if (i >= 0) list[i] = { ...e };
     } else list.push({ ...e });
-    const dir = path.join(this.runDir(runId), 'events');
     fs.mkdirSync(dir, { recursive: true });
-    fs.appendFile(path.join(dir, `${agentId}.jsonl`), JSON.stringify(e) + '\n', () => undefined);
+    fs.appendFile(file, start + JSON.stringify(e) + '\n', () => undefined);
   }
 
   getEvents(runId: string, agentId: string): AgentEvent[] {
@@ -245,17 +337,22 @@ export class RunStore {
     const key = `${runId}/${agentId}`;
     const mem = this.events.get(key);
     if (mem) return mem;
-    try {
-      const bySeq = new Map<number, AgentEvent>();
-      for (const line of fs.readFileSync(path.join(this.runDir(runId), 'events', `${agentId}.jsonl`), 'utf8').split('\n')) {
-        if (!line.trim()) continue;
+    const bySeq = new Map<number, AgentEvent>();
+    let lost = 0;
+    let at: number | undefined;
+    for (const line of readText(path.join(this.runDir(runId), 'events', `${agentId}.jsonl`)).split('\n')) {
+      if (!line.trim()) continue;
+      try {
         const e = JSON.parse(line) as AgentEvent;
         bySeq.set(e.seq, e);
+        if (!lost) at = e.ts + 1;
+      } catch {
+        lost++;
       }
-      return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
-    } catch {
-      return [];
     }
+    // Said in the record itself, right after the last line before the first one lost. (An agent's own events start at 1.)
+    if (lost) bySeq.set(0, { seq: 0, ts: at ?? [...bySeq.values()][0]?.ts ?? Date.now(), kind: 'info', text: L(`這份紀錄有 ${lost} 行讀不出來，已略過`, `${lost} line(s) of this record could not be read and were left out`) });
+    return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
   }
 
   /** Free in-memory event lists of a finished run (they stay on disk). */
@@ -270,7 +367,11 @@ export class RunStore {
     if (t) clearTimeout(t);
     this.saveTimers.delete(runId);
     this.waiting.delete(runId);
+    // The copy first: should the rest fail half way (a file in use), what is left does not open as this workflow again.
+    fs.rmSync(path.join(this.runDir(runId), 'run.prev.json'), { force: true });
     fs.rmSync(this.runDir(runId), { recursive: true, force: true });
+    this.lastStage.delete(runId);
+    this.damaged.delete(runId);
   }
 
   static summary(run: WorkflowRun): WorkflowSummary {

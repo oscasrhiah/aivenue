@@ -4284,6 +4284,164 @@ test('刪除還在等存檔的對話：等待中的存檔不會在刪除之後�
   assert.equal(fs.existsSync(folder), false);
 });
 
+/** "2026/3/4 13:06", as Aivenue writes it. */
+const shortTime = (ts) => {
+  const d = new Date(ts);
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+};
+/** A finished run as a store keeps it. */
+const savedRun = (id, over = {}) => ({ id, host: 'app', config: { title: 'my chat', goal: 'do it', cwd: '/p', plan: {}, implement: {} }, status: 'completed', createdAt: 1000, updatedAt: 2000, endedAt: 2000, stages: { plan: { key: 'plan', status: 'skipped', rounds: [] }, implement: { key: 'implement', status: 'approved', rounds: [] } }, steps: [], agents: {}, log: [], ...over });
+
+test('agent 紀錄有一行不完整（當掉時寫到一半）：其他筆照樣讀得到，並註明有幾行讀不到；之後寫的新紀錄不會黏在壞行後面', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-records-'));
+  const store = new RunStore(path.join(dir, 'home'));
+  store.saveNow(savedRun('r1'));
+  const file = path.join(store.dirOf('r1'), 'events', 'a1.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const line = (seq) => JSON.stringify({ seq, ts: 1000 + seq, kind: 'message', text: `step ${seq}` });
+  const whole = Array.from({ length: 200 }, (_, i) => line(i + 1)).join('\n') + '\n';
+  // The last line a few bytes short, without its line break.
+  fs.writeFileSync(file, whole.slice(0, -6));
+  const said = (list) => list.filter((e) => e.kind === 'message').map((e) => e.seq);
+  const notes = (list) => list.filter((e) => e.kind === 'info').map((e) => e.text);
+  let got = store.getEvents('r1', 'a1');
+  assert.equal(said(got).length, 199);
+  assert.equal(notes(got).length, 1);
+  assert.match(notes(got)[0], /(^|\D)1(\D|$)/, 'how many lines');
+  assert.equal(new Set(got.map((e) => e.seq)).size, got.length, 'the note has a number of its own');
+  assert.ok(got.find((e) => e.kind === 'info').ts > got.find((e) => e.seq === 199).ts, 'and stands where the record breaks off');
+  // The next record goes on a line of its own, and what was there before stays in view, also in this same store.
+  store.appendEvent('r1', 'a1', JSON.parse(line(201)), false);
+  store.appendEvent('r1', 'a1', { ...JSON.parse(line(201)), text: 'step 201, done' }, true);
+  await until(() => fs.readFileSync(file, 'utf8').includes('done'));
+  for (const s of [store, new RunStore(path.join(dir, 'home'))]) {
+    got = s.getEvents('r1', 'a1');
+    assert.deepEqual([said(got).length, said(got).at(-1), notes(got).length], [200, 201, 1]);
+    assert.equal(got.at(-1).text, 'step 201, done');
+  }
+  // A whole record says nothing.
+  store.appendEvent('r1', 'a2', JSON.parse(line(1)), false);
+  await until(() => fs.existsSync(path.join(path.dirname(file), 'a2.jsonl')));
+  assert.deepEqual(notes(new RunStore(path.join(dir, 'home')).getEvents('r1', 'a2')), []);
+});
+
+test('run.json 壞掉：改用換階段時留下的那一份，對話裡寫明到什麼時候為止；壞掉的檔案改名留著，不會被蓋掉', async () => {
+  const { orch, cwd, dir } = setup();
+  fakeAgents(orch, {});
+  const r = await settle(orch, orch.start(config(cwd)).id);
+  assert.equal(r.status, 'completed', r.error);
+  const folder = orch.d.store.dirOf(r.id);
+  const file = path.join(folder, 'run.json');
+  // Changed after it ended (renamed), then half of the file is lost.
+  orch.rename(r.id, 'renamed later');
+  orch.d.store.flush();
+  const half = fs.readFileSync(file, 'utf8').slice(0, 900);
+  fs.writeFileSync(file, half);
+  const copy = JSON.parse(fs.readFileSync(path.join(folder, 'run.prev.json'), 'utf8'));
+  assert.equal(copy.endedAt, r.endedAt, 'the copy is of its end, not of a save before it');
+  orch.suspendAll();
+  const again = setup({ dir });
+  const back = again.orch.runs.get(r.id);
+  assert.equal(back?.status, 'completed');
+  assert.equal(Object.keys(back.agents).length, Object.keys(r.agents).length);
+  const warned = back.log.filter((l) => l.level === 'warn' && l.chat && /讀不出來|could not be read/.test(l.text));
+  assert.equal(warned.length, 1, JSON.stringify(back.log.slice(-3)));
+  // Up to when it goes: the end of the workflow.
+  assert.ok(warned[0].text.includes(shortTime(copy.updatedAt)), warned[0].text);
+  const broken = fs.readdirSync(folder).filter((f) => f.startsWith('run.json.broken-'));
+  assert.equal(broken.length, 1);
+  assert.equal(fs.readFileSync(path.join(folder, broken[0]), 'utf8'), half, 'kept as it was');
+  // Whole again: the next start warns no more.
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).id, r.id);
+  const third = setup({ dir });
+  assert.equal(third.orch.runs.get(r.id).log.filter((l) => /讀不出來|could not be read/.test(l.text)).length, 1);
+  assert.equal(fs.readdirSync(folder).filter((f) => f.startsWith('run.json.broken-')).length, 1);
+});
+
+test('存檔失敗也不會弄丟對話：run.json 不見了但備份還在，照樣用備份開；開啟時硬碟寫不進去，對話仍在清單上；刪除時先刪備份，刪一半不會又冒出來', async () => {
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { renameSync, rmSync } = nfs;
+  const first = await working();
+  const folder = path.dirname(first.file);
+  try {
+    // Left while it worked, and the disk is full at the next start: listed all the same.
+    nfs.renameSync = () => {
+      throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+    };
+    assert.equal(setup({ dir: first.dir }).orch.runs.get(first.id)?.status, 'interrupted');
+    nfs.renameSync = renameSync;
+    // Damaged, and the disk gets full right after the damaged file was moved away: the copy is still used, now and later.
+    fs.writeFileSync(first.file, '{"id":"');
+    let moved = false;
+    nfs.renameSync = (from, to) => {
+      if (moved) throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+      moved = true;
+      return renameSync(from, to);
+    };
+    assert.equal(setup({ dir: first.dir }).orch.runs.get(first.id)?.status, 'interrupted');
+    nfs.renameSync = renameSync;
+    assert.equal(fs.existsSync(first.file), false);
+    const again = setup({ dir: first.dir });
+    assert.equal(again.orch.runs.get(first.id)?.status, 'interrupted');
+    assert.ok(fs.existsSync(first.file), 'written anew from the copy');
+    assert.equal(again.orch.runs.get(first.id).log.filter((l) => /已改用備份|backup is used/.test(l.text)).length, 1);
+    // Deleting stops half way (a file in use): what is left never opens as the chat again.
+    nfs.rmSync = (p, o) => {
+      if (path.resolve(p) !== path.resolve(folder)) return rmSync(p, o);
+      rmSync(first.file);
+      throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+    };
+    assert.throws(() => again.orch.delete(first.id), /EBUSY/);
+    nfs.rmSync = rmSync;
+    assert.ok(fs.existsSync(folder));
+    assert.deepEqual(setup({ dir: first.dir }).orch.summaries(), []);
+  } finally {
+    Object.assign(nfs, { renameSync, rmSync });
+  }
+});
+
+test('run.json 和留下的那一份都讀不出來：對話留在清單上標成紀錄損壞（標題有日期），檔案原封不動，可以刪除；看得出是另一邊的就不列，看不出是誰的兩邊都列', () => {
+  const { orch, dir } = setup();
+  const runs = path.join(dir, 'home', 'runs');
+  const id = '20260304050607-abc123';
+  const put = (name, files) => {
+    fs.mkdirSync(path.join(runs, name), { recursive: true });
+    for (const [f, text] of Object.entries(files)) fs.writeFileSync(path.join(runs, name, f), text);
+  };
+  put(id, { 'run.json': '\0'.repeat(500), 'run.prev.json': '{"id":"' });
+  // VS Code's: a file cut short still says whose it is.
+  put('20260304050608-abc123', { 'run.json': JSON.stringify(savedRun('20260304050608-abc123', { host: 'vscode' })).slice(0, 120) });
+  // No record at all (a chat that never got to its first save, or was deleted half way): not one.
+  put('20260304050609-abc123', { 'start-files.json': '{}' });
+  // Whole JSON, but not a workflow.
+  put('20260304050610-abc123', { 'run.json': '{"id":"x"}' });
+  orch.suspendAll();
+  const app = setup({ dir }).orch;
+  assert.equal(app.runs.size, 0);
+  const listed = app.summaries();
+  assert.deepEqual(listed.map((s) => s.id), ['20260304050610-abc123', id]);
+  const lost = listed[1];
+  assert.equal(lost.damaged, path.join(runs, id), 'where its files are');
+  assert.equal(lost.createdAt, Date.UTC(2026, 2, 4, 5, 6, 7));
+  assert.match(lost.title, /^(紀錄損壞|Damaged record)/);
+  assert.ok(lost.title.includes(shortTime(lost.createdAt)), lost.title);
+  assert.deepEqual(setup({ dir, host: 'vscode' }).orch.summaries().map((s) => s.id), ['20260304050610-abc123', '20260304050608-abc123', id]);
+  // Nothing writes to it, whatever is asked of it.
+  assert.throws(() => app.rename(id, 'x'), /讀不出來|could not be read/);
+  app.d.store.flush();
+  app.suspendAll();
+  assert.equal(fs.readFileSync(path.join(runs, id, 'run.json'), 'utf8'), '\0'.repeat(500));
+  assert.deepEqual(fs.readdirSync(path.join(runs, id)).sort(), ['run.json', 'run.prev.json']);
+  // Deleting works, and tells every window.
+  const { orch: last } = setup({ dir });
+  const pushed = [];
+  last.d.push = (m) => pushed.push(m);
+  last.delete(id);
+  assert.equal(fs.existsSync(path.join(runs, id)), false);
+  assert.deepEqual(last.summaries().map((s) => s.id), ['20260304050610-abc123']);
+  assert.deepEqual(pushed.map((m) => m.topic), ['deleted', 'workflows']);
+});
+
 // ---------- Independent review (flow mode "review") ----------
 
 /** A git repository in `cwd` with two commits; returns their hashes. */

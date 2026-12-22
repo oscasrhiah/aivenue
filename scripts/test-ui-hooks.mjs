@@ -113,6 +113,16 @@ test('另一個視窗刪除對話：已開著這段對話的頁面清掉它並�
   assert.deepEqual(globalThis.hookStates[2], []);
 });
 
+test('對話第一則的紀錄讀不出來：清單的標題用讀得到的那一則；整段都讀不出來才寫紀錄損壞', () => {
+  const { api } = standInHub({});
+  const w = (id, over) => ({ id, threadId: 'a', title: id, status: 'completed', createdAt: 1, updatedAt: 1, cwd: '', ...over });
+  const lost = w('a', { title: '紀錄損壞 2026/3/4', status: 'interrupted', damaged: 'C:\\runs\\a' });
+  const [both] = api.groupThreads([lost, w('b', { title: 'my chat', createdAt: 2 })]);
+  assert.deepEqual([both.title, both.id, both.damaged, both.ids], ['my chat', 'b', undefined, ['a', 'b']]);
+  const [alone] = api.groupThreads([lost]);
+  assert.deepEqual([alone.title, alone.damaged], [lost.title, lost.damaged]);
+});
+
 test('側欄收合存在設定裡（不是頁面自己的 localStorage）：App 與 VS Code 各自一份，改一邊不動另一邊；重新開啟後讀回', async () => {
   const fs = await import('node:fs');
   const os = await import('node:os');

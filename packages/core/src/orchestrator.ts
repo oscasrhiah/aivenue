@@ -459,7 +459,7 @@ export class Orchestrator {
   // ---------- public API ----------
 
   summaries(): WorkflowSummary[] {
-    return [...this.runs.values()].sort((a, b) => b.createdAt - a.createdAt).map(RunStore.summary);
+    return [...[...this.runs.values()].map(RunStore.summary), ...this.d.store.damaged.values()].sort((a, b) => b.createdAt - a.createdAt);
   }
 
   /** Auto mode: pick providers per role from what is ready (by default, as the registry says right now). */
@@ -1613,8 +1613,8 @@ export class Orchestrator {
 
   delete(id: string): void {
     const run = this.runs.get(id);
-    if (!run) return;
-    if (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human') throw new Error(L('請先停止這個工作流', 'Stop this workflow first'));
+    if (!run && !this.d.store.damaged.has(id)) return;
+    if (run && (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human')) throw new Error(L('請先停止這個工作流', 'Stop this workflow first'));
     this.runs.delete(id);
     this.d.store.delete(id);
     // Every window: the list, and a page open on this workflow (it shows it was deleted).
@@ -1629,7 +1629,7 @@ export class Orchestrator {
    */
   rename(id: string, title: string): WorkflowSummary {
     const run = this.runs.get(id);
-    if (!run) throw new Error(L('找不到這個對話', 'No such chat'));
+    if (!run) throw new Error(this.d.store.damaged.has(id) ? L('這段對話的紀錄讀不出來，不能重新命名', "This chat's record could not be read, so it cannot be renamed") : L('找不到這個對話', 'No such chat'));
     const name = String(title ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
     if (!name) throw new Error(L('名稱不能是空的', 'The name cannot be empty'));
     const thread = run.config.threadId ?? run.id;
