@@ -4755,6 +4755,155 @@ test('重新啟動後接續：檔案清單仍包含中斷前改的檔案；已�
   assert.throws(() => orch.readOutput(path.join(first.cwd, 'one.txt')), /現在不在/);
 });
 
+// ---------- 這則訊息改了哪幾行（changes.ts） ----------
+
+/** The working folder made a git project with these files committed. */
+function gitProject(cwd, files) {
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  git('init', '-q');
+  git('config', 'core.autocrlf', 'false');
+  for (const [f, text] of Object.entries(files)) fs.writeFileSync(path.join(cwd, f), text);
+  git('add', '-A');
+  git('commit', '-q', '-m', 'first');
+  return git;
+}
+const linesOf = (c) => (c.diff ?? '').split('\n').filter((l) => /^[+-]/.test(l));
+const work = (fn) => async (o, secret) => {
+  await fn(o);
+  await o.callTool(secret, 'submit_work', { summary: 'done' });
+};
+
+test('這則訊息改了哪幾行：只算這次工作流開始之後的，執行中看到目前為止的；下一則訊息和它自己開始時比；不是 git 專案時說明原因', async () => {
+  const { orch, cwd } = setup();
+  gitProject(cwd, { 'a.txt': '1\n2\n3\n' });
+  fs.appendFileSync(path.join(cwd, 'a.txt'), 'mine\n');
+  const got = {};
+  fakeAgents(orch, {
+    executor: [
+      work(async (o) => {
+        const id = [...o.runs.keys()][0];
+        fs.writeFileSync(path.join(cwd, 'a.txt'), '1\nB\n3\nmine\n');
+        fs.writeFileSync(path.join(cwd, 'secret.txt'), 'x');
+        // Still working: its file is listed from the edit it made.
+        Object.values(o.runs.get(id).agents).at(-1).stats.filesChanged.push('a.txt');
+        got.live = await o.fileChange(id, 'a.txt');
+        got.other = await o.fileChange(id, '../a.txt').catch((e) => e.message);
+        got.unlisted = await o.fileChange(id, 'secret.txt').catch((e) => e.message);
+        fs.appendFileSync(path.join(cwd, 'a.txt'), 'end\n');
+      }),
+      work(() => fs.writeFileSync(path.join(cwd, 'a.txt'), '1\nB\n3\nmine\nby hand\nsecond\n')),
+    ],
+  });
+  const first = await finished(orch, orch.start(config(cwd)).id);
+  assert.equal(first.status, 'completed', first.error);
+  assert.deepEqual(linesOf(got.live), ['-2', '+B']);
+  assert.deepEqual([got.other, got.unlisted], ['not an output of any run', 'not an output of any run']);
+  assert.deepEqual(first.changes, {});
+  assert.deepEqual(linesOf(await orch.fileChange(first.id, 'a.txt')), ['-2', '+B', '+end']);
+  fs.writeFileSync(path.join(cwd, 'a.txt'), '1\nB\n3\nmine\nby hand\n');
+  const next = await finished(orch, orch.start(config(cwd, { continueFrom: first.id })).id);
+  assert.deepEqual(linesOf(await orch.fileChange(next.id, 'a.txt')), ['+second']);
+  assert.deepEqual(linesOf(await orch.fileChange(first.id, 'a.txt')), ['-2', '+B', '+end']);
+
+  const plain = setup();
+  fakeAgents(plain.orch, { executor: [work(() => fs.writeFileSync(path.join(plain.cwd, 'b.txt'), 'b'))] });
+  const r = await finished(plain.orch, plain.orch.start(config(plain.cwd)).id);
+  assert.match(r.changes.why, /不是 git 專案/);
+  assert.deepEqual(await plain.orch.fileChange(r.id, 'b.txt'), { none: true, note: r.changes.why });
+  // One from before this was kept.
+  plain.orch.runs.set('old', { ...r, id: 'old', changes: undefined });
+  assert.match((await plain.orch.fileChange('old', 'b.txt')).note, /沒有留下開始時的內容/);
+});
+
+test('中斷、停止後接續：仍和這則訊息第一次開始時比；停止的工作流也看得到改了哪幾行；接在後面的訊息開始後，不再需要的內容會清掉', async () => {
+  const first = setup();
+  gitProject(first.cwd, { 'a.txt': '1\n2\n3\n' });
+  fs.writeFileSync(path.join(first.cwd, 'idle.txt'), 'not in git, never changed\n');
+  const at = path.join(first.cwd, 'a.txt');
+  let wrote;
+  const cut = new Promise((res) => (wrote = res));
+  fakeAgents(first.orch, {
+    executor: [
+      async () => {
+        fs.writeFileSync(at, 'one\n2\n3\n');
+        wrote();
+        await new Promise(() => {});
+      },
+    ],
+  });
+  const id = first.orch.start(withSubs(first.cwd)).id;
+  await cut;
+  first.orch.d.store.saveNow(first.orch.runs.get(id));
+  // Aivenue opens again: cut off, its changes can be seen before it goes on.
+  const { orch } = setup({ dir: first.dir });
+  orch.runs.get(id).outputs = [{ path: 'a.txt', abs: at, status: 'modified', size: 8 }];
+  assert.deepEqual(linesOf(await orch.fileChange(id, 'a.txt')), ['-1', '+one']);
+  let second;
+  const stopHere = new Promise((res) => (second = res));
+  fakeAgents(orch, {
+    executor: [
+      async (_o, _s, a) => {
+        fs.writeFileSync(at, 'one\ntwo\n3\n');
+        second();
+        return cutOff(a, 's1');
+      },
+      work(() => fs.writeFileSync(at, 'one\ntwo\nthree\n')),
+    ],
+  });
+  assert.deepEqual(orch.autoResume(), [id]);
+  await stopHere;
+  orch.cancel(id);
+  const stopped = await finished(orch, id);
+  assert.equal(stopped.status, 'cancelled');
+  assert.deepEqual(linesOf(await orch.fileChange(id, 'a.txt')), ['-1', '-2', '+one', '+two']);
+  const kept = path.join(orch.d.store.dirOf(id), 'changes');
+  assert.ok(fs.existsSync(path.join(kept, 'start.json')), 'it may go on');
+  orch.resumeInterrupted(id);
+  const r = await finished(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual(linesOf(await orch.fileChange(id, 'a.txt')), ['-1', '-2', '-3', '+one', '+two', '+three']);
+  assert.ok(!fs.existsSync(path.join(kept, 'start.json')));
+
+  // Stopped, and a later message follows: it cannot go on any more.
+  fakeAgents(orch, { executor: [async (_o, _s, a) => cutOff(a, 's2'), work(() => {})] });
+  const next = orch.start(withSubs(first.cwd, { continueFrom: id })).id;
+  const nextKept = path.join(orch.d.store.dirOf(next), 'changes');
+  await until(() => Object.values(orch.runs.get(next).agents).some((a) => a.status === 'running'));
+  orch.cancel(next);
+  await finished(orch, next);
+  assert.equal(fs.readdirSync(path.join(nextKept, 'bytes')).length, 2, 'idle.txt and a.txt as they were at its start');
+  await finished(orch, orch.start(withSubs(first.cwd, { continueFrom: next })).id);
+  assert.deepEqual(fs.readdirSync(nextKept).sort(), ['bytes', 'end.json']);
+  assert.deepEqual(fs.readdirSync(path.join(nextKept, 'bytes')), []);
+});
+
+test('停止後馬上刪除對話：收尾的步驟不會把它的紀錄寫回來', async () => {
+  const { orch, cwd } = setup();
+  gitProject(cwd, { 'a.txt': '1\n' });
+  let wrote;
+  const ready = new Promise((res) => (wrote = res));
+  fakeAgents(orch, {
+    executor: [
+      async (_o, _s, a) => {
+        fs.writeFileSync(path.join(cwd, 'a.txt'), '2\n');
+        wrote();
+        return cutOff(a, 's1');
+      },
+    ],
+  });
+  const id = orch.start(withSubs(cwd)).id;
+  await ready;
+  orch.cancel(id);
+  await settle(orch, id);
+  const ending = orch.executions.get(id);
+  assert.ok(ending, 'it still finishes up');
+  orch.delete(id);
+  assert.ok(!orch.runs.has(id));
+  await ending;
+  await new Promise((res) => setTimeout(res, 600));
+  assert.ok(!fs.existsSync(orch.d.store.dirOf(id)));
+});
+
 // ---------- 訊息：等待、失敗、改計畫、額度上限時也不會漏掉或誤導 ----------
 
 /** A turn of this conversation that a pause, a stop or a cap cut off. */

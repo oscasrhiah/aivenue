@@ -115,7 +115,7 @@ const RUNNABLE = /\.(exe|com|bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|hta|msi|msp
 
 /** Calls that change nothing: a repeat simply runs again. Every other call runs once per client operation id. */
 const READ_ONLY = new Set([
-  'host.info', 'settings.get', 'usage.get', 'quota.antigravity.status', 'files.read', 'changes.copy', 'changes.copyFile', 'capabilities.get', 'capabilities.presets',
+  'host.info', 'settings.get', 'usage.get', 'quota.antigravity.status', 'files.read', 'changes.copy', 'changes.copyFile', 'changes.file', 'capabilities.get', 'capabilities.presets',
   'extensions.list', 'extensions.packSkills', 'github.status', 'skills.read', 'providers.list', 'providers.templates', 'providers.models',
   'catalog.list', 'presets.list', 'assign.preview', 'workflows.list', 'workflows.get', 'agents.events', 'workflows.search',
   'workflows.preflight', 'workflows.memory', 'workflows.cost', 'workflows.sharedContext', 'memory.projects', 'memory.list',
@@ -288,6 +288,8 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     },
     'attachments.discard': (p: { attachment: Attachment }) => attachments.discard(p.attachment),
     'files.read': (p: { path: string }) => orchestrator.readOutput(p.path),
+    // One file's changed lines since a message's workflow started.
+    'changes.file': (p: { id: string; path: string }) => orchestrator.fileChange(p.id, p.path),
     // What an isolated copy would bring into the project, and one of its files' changed lines.
     'changes.copy': (p: { id: string }) => orchestrator.copyChanges(p.id),
     'changes.copyFile': (p: { id: string; path: string; from?: string }) => orchestrator.copyFileChange(p.id, p.path, p.from),

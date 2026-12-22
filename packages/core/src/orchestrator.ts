@@ -97,7 +97,7 @@ import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneL
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
 import { applyWorktree, createWorktree, gitStamp, keepWorktree, removeWorktree, safeGit } from './worktree';
-import { copyChanges, copyFileChange } from './changes';
+import { copyChanges, copyFileChange, forgetStart, liveChange, recordEnd, recordStart, savedChange } from './changes';
 import * as P from './prompts';
 import { advisorPairing } from './advisorPairing';
 import { taskTitle } from './taskTitle';
@@ -269,6 +269,11 @@ const outcomeLabel = (o: Verification['outcome']) => ({ met: L('目標達成', '
 const roundLimitOf = (n: number | undefined) => (n === 0 ? 0 : Math.max(1, n ?? 3));
 const advisorCallsOf = (a: { maxCalls?: number }) => (a.maxCalls === 0 ? 0 : Math.max(1, a.maxCalls ?? 5));
 const repeatLimitOf = (v: { repeatLimit?: number } | undefined) => (v?.repeatLimit === 0 ? 0 : Math.max(2, v?.repeatLimit ?? 3));
+
+/** A workflow an agent may still work for. */
+const LIVE: ReadonlySet<WorkflowRun['status']> = new Set(['running', 'paused', 'waiting_human']);
+/** A folder's path to compare (Windows does not tell upper case from lower case). */
+const folderKey = (p: string) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p));
 
 const now = () => Date.now();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -1614,7 +1619,10 @@ export class Orchestrator {
     if (!run) return;
     if (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human') throw new Error(L('請先停止這個工作流', 'Stop this workflow first'));
     this.runs.delete(id);
-    this.d.store.delete(id);
+    // Stopped just now, it still finishes up and saves itself once more: its records go after that.
+    const ending = this.executions.get(id);
+    if (ending) void ending.finally(() => this.d.store.delete(id));
+    else this.d.store.delete(id);
     // Every window: the list, and a page open on this workflow (it shows it was deleted).
     this.d.push({ topic: 'deleted', data: { id } });
     this.d.push({ topic: 'workflows', data: this.summaries() });
@@ -2505,15 +2513,47 @@ export class Orchestrator {
     return files;
   }
 
-  /** Recompute what changed in the working folder since the run started. */
-  private updateOutputs(run: WorkflowRun) {
+  /** Recompute what changed in the working folder since the run started; returns its files as they are now. */
+  private updateOutputs(run: WorkflowRun): Snapshot | undefined {
     const base = this.baselines.get(run.id);
-    if (!base) return;
+    if (!base) return undefined;
     const now = snapshot(run.config.cwd);
     run.outputs = diffSnapshots(run.config.cwd, base, now);
     run.outputsTruncated = base.truncated || now.truncated;
     run.outputsPartial = !!(base.unreadable || now.unreadable || now.leadsOut) || undefined;
     this.touch(run);
+    return now;
+  }
+
+  /** Before any agent works in the folder: keep what it holds, to show line by line what changes (changes.ts). */
+  private async recordStart(run: WorkflowRun, goesOn: boolean): Promise<void> {
+    const began = goesOn && Object.keys(run.agents).length > 0;
+    // One that began without it (in an earlier version): how its files were then is not known any more.
+    if (began && (!run.changes || run.changes.why)) return;
+    // A stopped message this one follows cannot go on any more: what was kept of its start for that is dropped.
+    const thread = run.config.threadId ?? run.id;
+    for (const r of this.runs.values()) if (r !== run && r.status === 'cancelled' && (r.config.threadId ?? r.id) === thread) void forgetStart(this.changesDir(r)).catch(() => undefined);
+    const { why, left } = await recordStart(this.changesDir(run), run.config.cwd, { goesOn: began });
+    run.changes = why ? { why } : {};
+    if (left) this.log(run, L(`有 ${left.toLocaleString()} 個檔案太大、太多或讀不到，沒有留下開始時的內容：之後看不到它們改了哪幾行`, `${left.toLocaleString()} file(s) were too big, too many or not readable: their content at the start was not kept, so their changed lines cannot be shown`));
+    this.touch(run);
+  }
+
+  /** It is over: keep the files that changed, as they were and as they are now. */
+  private async recordEnd(run: WorkflowRun, now?: Snapshot): Promise<void> {
+    const base = this.baselines.get(run.id);
+    if (!base || !now || !run.changes || run.changes.why) return;
+    const why = await recordEnd(this.changesDir(run), run.config.cwd, base, now, run.outputs ?? [], { goesOn: run.status === 'cancelled' }).catch((e) => L(`沒有留下改動的內容，所以沒有比較：${(e as Error).message}`, `What changed could not be kept, so there is no comparison: ${(e as Error).message}`));
+    run.changes = why ? { why } : {};
+  }
+
+  /** Workflows of the same folder that are over and still finish up (their files are being compared): what this one changes is not theirs. */
+  private othersFinish(run: WorkflowRun): Promise<unknown> | undefined {
+    const ends = [...this.executions].filter(([id]) => {
+      const r = id === run.id ? undefined : this.runs.get(id);
+      return r && !LIVE.has(r.status) && folderKey(r.config.cwd) === folderKey(run.config.cwd);
+    });
+    return ends.length ? Promise.race([Promise.all(ends.map(([, done]) => done)), sleep(15000)]) : undefined;
   }
 
   /** True when the path is a file some run produced (so the UI may preview / open it), or one in its folder that an agent still at work changed. */
@@ -2596,6 +2636,19 @@ export class Orchestrator {
     return { text: head.toString('utf8'), truncated: buf.length > head.length };
   }
 
+  /** One file's changed lines since this message's workflow started; while it runs (or was cut off), up to now. */
+  async fileChange(id: string, file: string): Promise<FileChange> {
+    const run = this.runs.get(id);
+    if (!run) throw new Error(L('找不到工作流', 'Workflow not found'));
+    if (!run.changes || run.changes.why) return { none: true, note: run.changes?.why ?? L('這則訊息的工作流沒有留下開始時的內容，所以沒有比較。', "This message's workflow kept no content from its start, so there is no comparison.") };
+    const cwd = run.config.cwd;
+    const base = this.baselines.get(id) ?? (run.status === 'interrupted' ? this.startFiles(run, true) : undefined);
+    const abs = path.resolve(cwd, file);
+    if (!base) return (await savedChange(this.changesDir(run), cwd, file)) ?? { none: true, note: L('這個檔案在這則訊息裡沒有改動。', 'This message did not change this file.') };
+    if (!isInside(cwd, abs) || !(this.isOutputFile(abs) || run.outputs?.some((o) => path.resolve(o.abs) === abs))) throw new Error('not an output of any run');
+    return liveChange(this.changesDir(run), cwd, base, path.relative(cwd, abs));
+  }
+
   /** The run's folder for what it changed (changes.ts). */
   private changesDir = (run: WorkflowRun) => path.join(this.d.store.dirOf(run.id), 'changes');
 
@@ -2658,7 +2711,11 @@ export class Orchestrator {
         return;
       }
     }
+    const others = this.othersFinish(run);
+    if (others) await others;
     this.baselines.set(run.id, this.startFiles(run, !!from));
+    // Beside the rest of the start; done before an agent can change anything.
+    const recorded = run.config.dryRun && !from ? undefined : this.recordStart(run, !!from);
     try {
       if (run.config.attachments?.length && !from) {
         const { attachments, warnings } = await this.d.attachments.prepare(run.config.attachments);
@@ -2685,6 +2742,7 @@ export class Orchestrator {
       }
       await this.graphifyStart(run);
       await this.memoryStart(run, !from);
+      await recorded;
       this.startWatchdog(run);
       await this.cycle(run, from);
       run.status = 'completed';
@@ -2724,7 +2782,7 @@ export class Orchestrator {
       this.endRunResources(run);
       // The idle countdown of the CLIs it kept starts now.
       this.pool.ownerEnded(run.id);
-      this.updateOutputs(run);
+      await this.recordEnd(run, this.updateOutputs(run));
       this.graphifyEnd(run);
       this.baselines.delete(run.id);
       run.pending = undefined;

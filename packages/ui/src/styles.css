@@ -1865,6 +1865,14 @@ details[open] > summary .fold-chev {
   white-space: nowrap;
 }
 
+/* The two views of a file and how many lines changed. */
+.diff-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+}
+
 .diff-note {
   margin: 0;
   line-height: var(--lh-body);

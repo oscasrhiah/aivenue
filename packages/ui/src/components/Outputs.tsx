@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Ico } from '../icons';
-import type { OutputFile, WorkflowRun } from '../../../core/src/types';
+import type { FileChange, OutputFile, WorkflowRun } from '../../../core/src/types';
 import { fileUrl, hub } from '../api';
 import { useT } from '../i18n';
-import { cx } from '../util';
-import { Window } from './DetailWindows';
+import { cx, msgTime } from '../util';
+import { DiffLines, LineCount } from './Diff';
+import { Dialog, Seg } from './Kit';
 import { Markdown } from './Markdown';
 
 /** A picture the page shows itself (an SVG is shown as its text: it can hold scripts). */
@@ -26,14 +27,33 @@ function Content({ path, data }: { path: string; data: FileText }) {
   );
 }
 
-/** One file in a window of its own (the work panel's rows): its content, to open it, to find it in its folder. */
-export function FileWindow({ path, abs, onClose }: { path: string; abs: string; onClose: () => void }) {
+/**
+ * One file in a window of its own: which lines the message's workflow changed (first, when that is known), its content,
+ * to open it, to find it in its folder.
+ */
+export function FileWindow({ run, path, abs, onClose }: { run: WorkflowRun; path: string; abs: string; onClose: () => void }) {
   const t = useT();
+  const [change, setChange] = useState<FileChange>();
   const [data, setData] = useState<FileText>();
-  useEffect(() => void readFile(abs).then(setData), [abs]);
+  const [view, setView] = useState<'change' | 'content'>('change');
+  useEffect(() => {
+    let live = true;
+    hub.call<FileChange>('changes.file', { id: run.id, path }).then(
+      (c) => live && setChange(c),
+      (e: Error) => live && setChange({ none: true, note: e.message }),
+    );
+    void readFile(abs).then((d) => live && setData(d));
+    return () => {
+      live = false;
+    };
+  }, [run.id, path, abs]);
+  const name = path.replace(/\\/g, '/');
+  const compared = !!change && !change.none;
   return (
-    <Window
-      title={path.replace(/\\/g, '/')}
+    <Dialog
+      title={name}
+      size="xl"
+      back="detail-back"
       onClose={onClose}
       foot={
         <>
@@ -46,12 +66,43 @@ export function FileWindow({ path, abs, onClose }: { path: string; abs: string; 
         </>
       }
     >
-      {data ? <Content path={path} data={data} /> : <span className="muted small">{t('讀取中…', 'Reading…')}</span>}
-    </Window>
+      {compared && (
+        <div className="diff-head">
+          <Seg
+            label={t('顯示', 'Show')}
+            value={view}
+            onChange={setView}
+            choices={[
+              { value: 'change', label: t('變更', 'Changes') },
+              { value: 'content', label: t('內容', 'Content') },
+            ]}
+          />
+          {view === 'change' && <LineCount add={change.add} del={change.del} />}
+        </div>
+      )}
+      {!change ? (
+        <span className="muted small">{t('讀取中…', 'Reading…')}</span>
+      ) : compared && view === 'change' ? (
+        <>
+          <p className="diff-note muted small">
+            {t(`和這則訊息的工作流開始時比較，也就是 ${msgTime(run.createdAt)}。`, `Compared with when this message's workflow started, ${msgTime(run.createdAt)}.`)}
+            {['running', 'paused', 'waiting_human'].includes(run.status) && t('工作流還在進行，這是到目前為止的改動。', ' The workflow is still running: these are the changes so far.')}
+            {change.later && t('工作流結束後這個檔案又改過，這裡是工作流結束時的樣子。', ' The file was changed again since the workflow ended: this is how the workflow left it.')}
+          </p>
+          <DiffLines change={change} name={name} />
+        </>
+      ) : (
+        <>
+          {change.none && <p className="diff-note muted small">{change.note}</p>}
+          {data ? <Content path={path} data={data} /> : <span className="muted small">{t('讀取中…', 'Reading…')}</span>}
+        </>
+      )}
+    </Dialog>
   );
 }
 
-function Row({ f, onImage }: { f: OutputFile; onImage: (src: string) => void }) {
+/** `onDiff`: opens which lines changed (none when that is not known, or for a picture or a whole folder). */
+function Row({ f, onImage, onDiff }: { f: OutputFile; onImage: (src: string) => void; onDiff?: () => void }) {
   const t = useT();
   const [preview, setPreview] = useState<FileText | null>(null);
   const isImg = !f.count && isImage(f.path);
@@ -74,19 +125,28 @@ function Row({ f, onImage }: { f: OutputFile; onImage: (src: string) => void }) 
           {f.count ? <span className="muted"> {t(` · ${f.count.toLocaleString()} 個檔案`, ` · ${f.count.toLocaleString()} files`)}</span> : null}
         </span>
         <span className="muted tiny">{fileSize(f.size)}</span>
-        {!gone && (
+        {(!gone || onDiff) && (
           <span className="out-actions">
-            {!isImg && !f.count && (
+            {onDiff && (
+              <button className="link" onClick={onDiff}>
+                {t('看差異', 'View changes')}
+              </button>
+            )}
+            {!gone && !isImg && !f.count && (
               <button className="link" onClick={toggle} aria-expanded={!!preview}>
                 {preview ? t('收起', 'Hide') : t('預覽', 'Preview')}
               </button>
             )}
-            <button className="link" onClick={() => hub.call('files.open', { path: f.abs })}>
-              {t('開啟', 'Open')}
-            </button>
-            <button className="link" onClick={() => hub.call('files.open', { path: f.abs, reveal: true })}>
-              {t('所在資料夾', 'Folder')}
-            </button>
+            {!gone && (
+              <>
+                <button className="link" onClick={() => hub.call('files.open', { path: f.abs })}>
+                  {t('開啟', 'Open')}
+                </button>
+                <button className="link" onClick={() => hub.call('files.open', { path: f.abs, reveal: true })}>
+                  {t('所在資料夾', 'Folder')}
+                </button>
+              </>
+            )}
           </span>
         )}
       </div>
@@ -103,6 +163,8 @@ export function Outputs({ run, onImage }: { run: WorkflowRun; onImage: (src: str
   const t = useT();
   const [all, setAll] = useState(false);
   const [open, setOpen] = useState(false);
+  const [file, setFile] = useState<OutputFile>();
+  const compared = !!run.changes && !run.changes.why;
   const list = run.outputs ?? [];
   if (!list.length) return null;
   const shown = all ? list : list.slice(0, 12);
@@ -119,9 +181,12 @@ export function Outputs({ run, onImage }: { run: WorkflowRun; onImage: (src: str
       </button>
       {open && (
         <div className="outputs-list">
-          <div className="outputs-caption muted small">{t('這次產生或修改的檔案', 'Files created or changed in this run')}</div>
+          <div className="outputs-caption muted small">
+            {t('這次產生或修改的檔案', 'Files created or changed in this run')}
+            {run.changes?.why && <div>{run.changes.why}</div>}
+          </div>
           {shown.map((f) => (
-            <Row key={f.path} f={f} onImage={onImage} />
+            <Row key={f.path} f={f} onImage={onImage} onDiff={compared && !f.count && !isImage(f.path) ? () => setFile(f) : undefined} />
           ))}
           {list.length > shown.length && (
             <button className="link" onClick={() => setAll(true)}>
@@ -130,6 +195,7 @@ export function Outputs({ run, onImage }: { run: WorkflowRun; onImage: (src: str
           )}
         </div>
       )}
+      {file && <FileWindow run={run} path={file.path} abs={file.abs} onClose={() => setFile(undefined)} />}
       {run.outputsTruncated && <div className="muted tiny">{t('資料夾檔案太多，只比對了前 5 萬個檔案。', 'Folder too large; only the first 50,000 files were compared.')}</div>}
     </div>
   );

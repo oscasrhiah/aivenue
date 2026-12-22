@@ -749,9 +749,10 @@ export const procAlive = (p: TrackedProcess) => p.alive !== false && !p.endedAt;
 
 /**
  * A file of the work panel. `edited`: an agent still at work changed it; the folder is compared when its turn ends.
- * `folder`: the working folder it is in, when that is not the last message's.
+ * `folder`: the working folder it is in, when that is not the last message's. `run`: the last message that changed it;
+ * `compared`: what it changed there is kept line by line.
  */
-export type WorkFile = Omit<OutputFile, 'status' | 'size'> & { status: OutputFile['status'] | 'edited'; size?: number; folder?: string };
+export type WorkFile = Omit<OutputFile, 'status' | 'size'> & { status: OutputFile['status'] | 'edited'; size?: number; folder?: string; run?: string; compared?: boolean };
 
 /**
  * The files a conversation made (its messages oldest first), each once as it is now: one made in a message and changed
@@ -770,6 +771,7 @@ export function workFiles(runs: WorkflowRun[]): WorkFile[] {
     const cwd = run.config.cwd;
     const folder = fullPath('.', cwd) === last ? undefined : cwd;
     const own = new Set<string>();
+    const from = { run: run.id, compared: !!run.changes && !run.changes.why };
     // Of the folders with nothing left in them the inner ones first: the outer one stands for them too.
     const outputs = [...(run.outputs ?? [])].sort((a, b) => Number(!!a.emptied) - Number(!!b.emptied) || (a.emptied ? b.path.length - a.path.length : 0));
     for (const o of outputs) {
@@ -799,7 +801,7 @@ export function workFiles(runs: WorkflowRun[]): WorkFile[] {
       }
       if (o.status === 'added' && !before) made.add(key);
       if (o.status === 'deleted' && made.has(key)) files.delete(key);
-      else files.set(key, { ...o, folder, status: made.has(key) ? 'added' : o.status === 'added' ? 'modified' : o.status });
+      else files.set(key, { ...o, ...from, folder, status: made.has(key) ? 'added' : o.status === 'added' ? 'modified' : o.status });
     }
     const root = `${fullPath('.', cwd)}/`;
     for (const a of Object.values(run.agents).filter(isLive))
@@ -808,7 +810,7 @@ export function workFiles(runs: WorkflowRun[]): WorkFile[] {
         // Only in the working folder: what the comparison covers.
         if (!key?.startsWith(root) || own.has(key)) continue;
         const rel = fullPath(f, undefined) ? f.replace(/\\/g, '/').slice(root.length) : f;
-        files.set(key, { path: rel, abs: `${cwd.replace(/[\\/]+$/, '')}/${rel}`, folder, status: 'edited' });
+        files.set(key, { path: rel, abs: `${cwd.replace(/[\\/]+$/, '')}/${rel}`, ...from, folder, status: 'edited' });
       }
   }
   const order = { edited: 0, added: 1, modified: 2, deleted: 3 };

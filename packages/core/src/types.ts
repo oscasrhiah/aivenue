@@ -1187,8 +1187,15 @@ export interface ChangedFile {
 export interface FileChange {
   /** The changed lines with a few around them: hunks of a unified diff, each line starting with a space, + or -. */
   diff?: string;
+  /** Lines added and removed, also those not shown. */
+  add?: number;
+  del?: number;
   /** Why there are no lines to show, or that not all of them are here. */
   note?: string;
+  /** There is no comparison for this file (`note` says why): its content is shown as before. */
+  none?: boolean;
+  /** The file was changed again after the workflow ended: what is shown is how the workflow left it. */
+  later?: boolean;
 }
 
 export type AttachmentKind = 'text' | 'image' | 'image-other' | 'pdf' | 'office' | 'legacy-office' | 'notebook' | 'archive' | 'audio' | 'video' | 'binary';
@@ -1620,6 +1627,8 @@ export interface WorkflowRun {
   outputsTruncated?: boolean;
   /** Some of the folder was not compared (it could not be read, or lies behind a link that leads out of it). */
   outputsPartial?: boolean;
+  /** What it changed is kept line by line (changes.ts), or `why` not. None for a workflow from before this was kept. */
+  changes?: { why?: string };
   /** Shared notes board (`post_note`), visible to every later agent and in the conversation. */
   notes?: SharedNote[];
   /** The compacted shared memory: what notes and agent results up to `upto` were condensed into. */

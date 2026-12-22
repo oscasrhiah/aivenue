@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { ChangedFile, FileChange } from './types';
+import type { ChangedFile, FileChange, OutputFile } from './types';
 import { L } from './i18n';
+import { SKIP, type Snapshot } from './outputs';
 import { decodeShellOutput } from './proc';
-import { assertIntact, noFilters, safeGit, type Worktree } from './worktree';
+import { assertIntact, gitStamp, noFilters, safeGit, type Worktree } from './worktree';
 
 /*
  * What a workflow changed, line by line. Everything here only looks at the user's repository: git works on a copy of
@@ -18,10 +20,10 @@ const MAX_TEXT = 5 * 1024 * 1024;
 const MAX_LINES = 2000;
 const MAX_LINE = 1000;
 
-/** Git in a folder, its output as it is; an error says what git said. \`env\`: on top of what every call gets. */
-async function run(cwd: string, args: string[], o: { env?: Record<string, string>; input?: string; encoding?: BufferEncoding; ok?: number[] } = {}): Promise<string> {
+/** Git in a folder, its output as it is; an error says what git said. `env`: on top of what every call gets. */
+async function run(cwd: string, args: string[], o: { env?: Record<string, string>; input?: string; encoding?: BufferEncoding; ok?: number[]; timeoutMs?: number } = {}): Promise<string> {
   // A blob a partial clone lacks is not fetched from the network just to look (git before 2.44 ignores this).
-  const r = await safeGit(cwd, args, { input: o.input, encoding: o.encoding, env: { GIT_NO_LAZY_FETCH: '1', ...o.env } });
+  const r = await safeGit(cwd, args, { input: o.input, encoding: o.encoding, timeoutMs: o.timeoutMs, env: { GIT_NO_LAZY_FETCH: '1', ...o.env } });
   if (r.error) throw new Error(r.error);
   if (!(o.ok ?? [0]).includes(r.code ?? -1)) throw new Error((r.stderr || r.stdout).trim().split('\n').slice(-3).join(' / ') || L('git 沒有完成', 'git did not finish'));
   return r.stdout;
@@ -96,7 +98,8 @@ export function fileChange(bytes: string): FileChange {
     lines.length > MAX_LINES && L(`改動很多，只顯示前 ${MAX_LINES.toLocaleString()} 行。`, `Many changes: only the first ${MAX_LINES.toLocaleString()} lines are shown.`),
     long && L(`很長的行只顯示前 ${MAX_LINE.toLocaleString()} 個字。`, `Of a very long line only the first ${MAX_LINE.toLocaleString()} characters are shown.`),
   ].filter(Boolean).join(L('', ' '));
-  return { diff, ...(note ? { note } : {}) };
+  const count = (sign: string) => lines.reduce((n, l) => n + Number(l[0] === sign), 0);
+  return { diff, add: count('+'), del: count('-'), ...(note ? { note } : {}) };
 }
 
 // ---------- an isolated copy: what 「套用」 would bring into the project ----------
@@ -135,5 +138,389 @@ export function copyFileChange(wt: Copy, dir: string, file: { path: string; from
   return inTurn(dir, async () => {
     assertIntact(wt);
     return fileChange(await diffCopy(wt, dir, await noFilters(wt.path), ['-U3', '--ignore-cr-at-eol'], [...(file.from ? [file.from] : []), file.path], 'latin1'));
+  });
+}
+
+// ---------- a workflow in the folder itself: its files before and after ----------
+
+/*
+ * At the start: a copy of the index, which names the content of every tracked file nobody had touched, and the bytes of
+ * the files git sees as changed or untracked. At the end the files that changed since are kept as they were and as they
+ * are, in plain files, and everything else of the start is dropped. (`git add` into an index and an object folder of
+ * its own would not do for this: it takes 8 seconds for 5,000 untracked files where copying them takes one, changes
+ * their line ends, runs the filter programs, which write into the user's .git (Git LFS), and stops at a locked file.)
+ *
+ *   start.index, start.json   the start (Start), until the workflow is over
+ *   end.json                  the changed files (End)
+ *   bytes/<name>              the content of one file, before or after
+ */
+
+/** The most kept of the files not in git (and of the content before, and after): what does not fit is left out and said. */
+const MAX_KEPT = 200 * 1024 * 1024;
+const MAX_FILES = 20000;
+/** The start waits for this at most. */
+const START_MS = 15000;
+
+/**
+ * What was at a path: a file (`copy`: the name its bytes are kept under; `mode` as it was, or only whether it could be
+ * run), a link and where it pointed, or nothing (null).
+ */
+type State = { size: number; mtime?: number; mode?: number; exec?: boolean; copy?: string } | { link: string } | null;
+/** Why the content of a file is not known. */
+type Why = 'ignored' | 'big' | 'unreadable' | 'filter' | 'unsure';
+interface Start {
+  cwd: string;
+  /** The git configuration then (gitStamp, hashed: it can hold addresses with a password). */
+  stamp: string;
+  kept: Record<string, State>;
+  left: Record<string, Why>;
+}
+/** A file that changed. `why`: what is missing of `from` or `to`. `inexact`: `from` is its text as git has it, not byte for byte what was there. */
+export interface Change {
+  path: string;
+  from?: State;
+  to?: State;
+  why?: Why;
+  inexact?: boolean;
+}
+interface End {
+  cwd: string;
+  changes: Change[];
+}
+
+const whyText = (w: Why): string =>
+  ({
+    ignored: L('這個檔案沒有納入 git，例如被 .gitignore 排除，沒有留下開始時的內容，所以沒有比較。', 'This file is not in git (.gitignore leaves it out, for example): its content at the start was not kept, so there is no comparison.'),
+    big: L('這個檔案太大，或沒有納入 git 的檔案太多，沒有留下它的內容，所以沒有比較。', 'This file is too big, or there are too many files outside git: its content was not kept, so there is no comparison.'),
+    unreadable: L('當時讀不到這個檔案，沒有留下它的內容，所以沒有比較。', 'This file could not be read then: its content was not kept, so there is no comparison.'),
+    filter: L('git 存這個檔案時會先轉換它，例如 Git LFS，沒有留下原本的內容，所以沒有比較。', 'Git converts this file when storing it (Git LFS, for example): its original content was not kept, so there is no comparison.'),
+    unsure: L('無法確定這個檔案開始時的內容，所以沒有比較。', 'Its content at the start is not known for certain, so there is no comparison.'),
+  })[w];
+
+const sha = (s: string) => createHash('sha256').update(s).digest('hex');
+/** Paths are kept with forward slashes, as git writes them; the lists of files have the system's. */
+const slashed = (p: string) => (path.sep === '\\' ? p.replace(/\\/g, '/') : p);
+const bytesOf = (dir: string, s: { copy?: string }) => path.join(dir, 'bytes', s.copy!);
+let serial = 0;
+const newName = () => `${Date.now().toString(36)}-${(serial++).toString(36)}`;
+
+async function readJson<T>(dir: string, name: string): Promise<T | undefined> {
+  try {
+    return JSON.parse(await fsp.readFile(path.join(dir, name), 'utf8')) as T;
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeJson(dir: string, name: string, value: Start | End): Promise<void> {
+  await fsp.writeFile(path.join(dir, `${name}.tmp`), JSON.stringify(value));
+  await fsp.rename(path.join(dir, `${name}.tmp`), path.join(dir, name));
+}
+
+/** Eight at a time: thousands of small files are then copied about as fast as the disk goes. */
+async function each<T>(list: T[], fn: (x: T) => Promise<void>): Promise<void> {
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(8, list.length) }, async () => {
+    while (i < list.length) await fn(list[i++]);
+  }));
+}
+
+/** Looks a path up as the file system would: on Windows in whatever case git or the disk has it. */
+function lookup<T>(entries: Iterable<[string, T]>): (p: string) => T | undefined {
+  const exact = new Map(entries);
+  if (process.platform !== 'win32') return (p) => exact.get(p);
+  const any = new Map([...exact].map(([k, v]) => [k.toLowerCase(), v]));
+  return (p) => (exact.has(p) ? exact.get(p) : any.get(p.toLowerCase()));
+}
+
+/** Copies the files at these paths, the small ones first, while they fit into `room`; the rest is in `left`. */
+async function keepFiles(dir: string, cwd: string, paths: string[], room: { bytes: number; files: number }, late: () => boolean = () => false): Promise<{ kept: Record<string, State>; left: Record<string, Why> }> {
+  // (No prototype: a file may well be called "constructor".)
+  const kept: Record<string, State> = Object.create(null);
+  const left: Record<string, Why> = Object.create(null);
+  const files: { p: string; st: fs.Stats }[] = [];
+  const check = () => {
+    if (late()) throw new Error(L('資料夾太大，開始前來不及讀完', 'The folder is too big to be read before the start'));
+  };
+  await each(paths, async (p) => {
+    check();
+    const abs = path.join(cwd, p);
+    try {
+      const st = await fsp.lstat(abs);
+      if (st.isSymbolicLink()) kept[p] = { link: await fsp.readlink(abs) };
+      else if (st.isFile()) files.push({ p, st });
+      else if (st.isDirectory()) kept[p] = null;
+      else left[p] = 'unreadable';
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT' || (e as NodeJS.ErrnoException).code === 'ENOTDIR') kept[p] = null;
+      else left[p] = 'unreadable';
+    }
+  });
+  await fsp.mkdir(path.join(dir, 'bytes'), { recursive: true, mode: 0o700 });
+  const fit = files.sort((a, b) => a.st.size - b.st.size).filter(({ p, st }) => {
+    if (room.files < 1 || st.size > room.bytes) return void (left[p] = 'big');
+    room.files--;
+    room.bytes -= st.size;
+    return true;
+  });
+  await each(fit, async ({ p, st }) => {
+    check();
+    const copy = newName();
+    try {
+      await fsp.copyFile(path.join(cwd, p), path.join(dir, 'bytes', copy), fs.constants.COPYFILE_FICLONE);
+      kept[p] = { size: st.size, mtime: st.mtimeMs, mode: st.mode & 0o777, copy };
+    } catch {
+      left[p] = 'unreadable';
+    }
+  });
+  return { kept, left };
+}
+
+/** Removes the contents nothing refers to any more. */
+async function trim(dir: string): Promise<void> {
+  const [start, end] = await Promise.all([readJson<Start>(dir, 'start.json'), readJson<End>(dir, 'end.json')]);
+  const used = new Set([...Object.values(start?.kept ?? {}), ...(end?.changes ?? []).flatMap((c) => [c.from, c.to])].map((s) => (s && 'copy' in s ? s.copy : undefined)));
+  await each(await fsp.readdir(path.join(dir, 'bytes')).catch(() => []), async (f) => {
+    if (!used.has(f)) await fsp.rm(path.join(dir, 'bytes', f), { force: true });
+  });
+}
+
+/**
+ * Keeps what the folder holds before a workflow changes anything. Says `why` there will be no comparison, if there
+ * will be none, and how many files were `left` out. `goesOn`: it was started before; then its first start stays the
+ * one it is compared with.
+ */
+export function recordStart(dir: string, cwd: string, o: { goesOn?: boolean } = {}): Promise<{ why?: string; left?: number }> {
+  return inTurn(dir, async () => {
+    const none = (why: string, en: string) => ({ why: L(`${why}，沒有留下開始時的內容，所以沒有比較。`, `${en}: its content at the start was not kept, so there is no comparison.`) });
+    const stamp = gitStamp(cwd);
+    if (!stamp) return none('這個資料夾不是 git 專案', 'This folder is not a git project');
+    let earlier: Change[] = [];
+    if (o.goesOn) {
+      if ((await readJson<Start>(dir, 'start.json'))?.cwd === cwd) return {};
+      // In another folder than it began in (its isolated copy was applied): what is known of the files it changed stays.
+      const end = await readJson<End>(dir, 'end.json');
+      if (end?.cwd !== cwd) return none('這個工作流是先前開始的', 'This workflow had started earlier');
+      earlier = end.changes;
+    }
+    try {
+      const until = Date.now() + START_MS;
+      const late = () => Date.now() > until;
+      const index = path.join(dir, 'start.index');
+      const [plain] = await Promise.all([noFilters(cwd), copyIndex(cwd, index)]);
+      const env = { GIT_INDEX_FILE: index };
+      const [changed, others] = await Promise.all([
+        run(cwd, [...plain, 'diff-files', '--name-only', '-z', '--relative', '--ignore-submodules=all', '--', '.'], { env, timeoutMs: START_MS }),
+        run(cwd, ['ls-files', '-o', '--exclude-standard', '-z'], { env, timeoutMs: START_MS }),
+      ]);
+      // As the list of files does: no dependency folders, no nested repository (its name ends in "/"), no Windows `nul`.
+      const listed = (out: string) => [...new Set(zlist(out))].filter((p) => !p.endsWith('/') && !p.split('/').some((d) => SKIP.has(d)) && !(process.platform === 'win32' && /(^|\/)nul$/i.test(p)));
+      const room = { bytes: MAX_KEPT, files: MAX_FILES };
+      const a = await keepFiles(dir, cwd, listed(changed), room, late);
+      const b = await keepFiles(dir, cwd, listed(others), room, late);
+      const kept = { ...a.kept, ...b.kept };
+      for (const c of earlier) if (c.from !== undefined && !c.inexact) kept[c.path] = c.from;
+      const left = { ...a.left, ...b.left };
+      await writeJson(dir, 'start.json', { cwd, stamp: sha(stamp), kept, left });
+      return { left: Object.keys(left).length };
+    } catch (e) {
+      await fsp.rm(path.join(dir, 'start.json'), { force: true });
+      await trim(dir).catch(() => undefined);
+      return none((e as Error).message, (e as Error).message);
+    }
+  });
+}
+
+/** Files git had as they were: the text of a blob with the line ends the file had, told by its size. */
+function asWritten(blob: Buffer, size: number): { bytes: Buffer; exact: boolean } {
+  if (blob.length === size) return { bytes: blob, exact: true };
+  const crlf = Buffer.from(blob.toString('latin1').replace(/\r?\n/g, '\r\n'), 'latin1');
+  return crlf.length === size ? { bytes: crlf, exact: true } : { bytes: blob, exact: false };
+}
+
+/**
+ * What the files at these paths were at the start. Only this decides whether one is new: it was in no list then, neither
+ * the folder's nor git's (one .gitignore left out then, and no longer does, was there all along).
+ */
+async function before(dir: string, cwd: string, start: Start, base: Snapshot, paths: string[]): Promise<Change[]> {
+  const env = { GIT_INDEX_FILE: path.join(dir, 'start.index') };
+  const kept = lookup(Object.entries(start.kept));
+  const left = lookup(Object.entries(start.left));
+  const only = paths.length <= 20 ? ['--', ...paths.map((p) => `:(literal${process.platform === 'win32' ? ',icase' : ''})${p}`)] : [];
+  const asked = paths.some((p) => kept(p) === undefined && !left(p));
+  const [stage, others] = asked ? await Promise.all([run(cwd, ['ls-files', '-s', '-v', '-z', ...only], { env }), run(cwd, ['ls-files', '-o', '--exclude-standard', '-z', ...only], { env })]) : ['', ''];
+  const tracked = lookup(zlist(stage).flatMap((l): [string, { tag: string; mode: string; sha: string }][] => {
+    const m = /^(\S) (\d+) ([0-9a-f]+) 0\t([\s\S]+)$/.exec(l);
+    return m ? [[m[4], { tag: m[1], mode: m[2], sha: m[3] }]] : [];
+  }));
+  const free = lookup(zlist(others).map((p): [string, boolean] => [p, true]));
+  const out: Change[] = [];
+  let blobs: { c: Change; sha: string; mode: string; size: number }[] = [];
+  for (const p of paths) {
+    const c: Change = { path: p };
+    out.push(c);
+    const size = base.files.get(p.split('/').join(path.sep))?.size;
+    const t = tracked(p);
+    if (kept(p) !== undefined) c.from = kept(p);
+    else if (left(p)) c.why = left(p);
+    else if (t) {
+      // One the user told git to take as unchanged (a lower-case letter) or as not there (S): git cannot say what it held.
+      if (t.tag !== 'H' || !/^1[02]0/.test(t.mode) || (size === undefined && t.mode !== '120000')) c.why = 'unsure';
+      else blobs.push({ c, sha: t.sha, mode: t.mode, size: size ?? 0 });
+    } else if (size !== undefined) c.why = 'ignored';
+    else if (base.truncated || base.unreadable) c.why = 'unsure';
+    else if (free(p)) c.from = null;
+    else c.why = 'ignored';
+  }
+  if (!blobs.length) return out;
+  // A file git converts when storing it: its size proves nothing then, and getting it back would run the program.
+  const attrs = zlist(await run(cwd, ['check-attr', '--cached', '-z', '--stdin', 'filter', 'ident', 'working-tree-encoding'], { env, input: blobs.map((b) => `${b.c.path}\0`).join('') }));
+  const converted = new Set<string>();
+  for (let i = 0; i + 2 < attrs.length; i += 3) if (attrs[i + 2] !== 'unspecified' && attrs[i + 2] !== 'unset') converted.add(attrs[i]);
+  let room = MAX_KEPT;
+  blobs = blobs.sort((a, b) => a.size - b.size).filter((b, i) => {
+    if (converted.has(b.c.path)) b.c.why = 'filter';
+    else if (i >= MAX_FILES || (room -= b.size) < 0) b.c.why = 'big';
+    return !b.c.why;
+  });
+  await fsp.mkdir(path.join(dir, 'bytes'), { recursive: true, mode: 0o700 });
+  while (blobs.length) {
+    // About 32 MB at a time go through memory.
+    let bytes = 0;
+    const over = blobs.findIndex((b) => (bytes += b.size) > 32 * 1048576);
+    const some = blobs.splice(0, over < 0 ? blobs.length : Math.max(1, over));
+    const data = Buffer.from(await run(cwd, ['cat-file', '--batch'], { input: some.map((b) => `${b.sha}\n`).join(''), encoding: 'latin1' }), 'latin1');
+    let at = 0;
+    for (const b of some) {
+      const head = data.indexOf(10, at);
+      const n = /^[0-9a-f]+ blob (\d+)$/.exec(data.toString('latin1', at, head))?.[1];
+      at = head + 1;
+      if (n === undefined) {
+        b.c.why = 'unsure';
+        continue;
+      }
+      const blob = data.subarray(at, at + Number(n));
+      at += Number(n) + 1;
+      if (b.mode === '120000') {
+        b.c.from = { link: blob.toString('utf8') };
+        continue;
+      }
+      const { bytes: was, exact } = asWritten(blob, b.size);
+      const copy = newName();
+      await fsp.writeFile(path.join(dir, 'bytes', copy), was, { mode: 0o600 });
+      b.c.from = { size: was.length, exec: b.mode === '100755', copy };
+      if (!exact) b.c.inexact = true;
+    }
+  }
+  return out;
+}
+
+const CONFIG_CHANGED = () => L('git 設定在工作流進行中被改動，為了安全沒有執行 git，所以沒有比較。', 'The git configuration changed during the workflow: Aivenue did not run git, for safety, so there is no comparison.');
+
+/**
+ * Keeps what changed in the folder since the start: those files as they were and as they are. `base`, `now`: its files
+ * at the start and now; `rows`: the list shown (the files of a folder shown as one row are not kept as they are now).
+ * `goesOn`: the workflow may go on from here, so the whole start stays.
+ */
+export function recordEnd(dir: string, cwd: string, base: Snapshot, now: Snapshot, rows: OutputFile[], o: { goesOn?: boolean } = {}): Promise<string | undefined> {
+  return inTurn(dir, async () => {
+    const start = await readJson<Start>(dir, 'start.json');
+    if (!start || start.cwd !== cwd) return L('開始時的內容已經不在了，所以沒有比較。', 'What was kept at the start is no longer there, so there is no comparison.');
+    const forget = () => Promise.all(['start.json', 'start.index'].map((f) => fsp.rm(path.join(dir, f), { force: true })));
+    if (sha(gitStamp(cwd)) !== start.stamp) {
+      await Promise.all([forget(), fsp.rm(path.join(dir, 'end.json'), { force: true })]);
+      await trim(dir);
+      return CONFIG_CHANGED();
+    }
+    const changed: { p: string; status: OutputFile['status'] }[] = [];
+    for (const [f, at] of now.files) {
+      const was = base.files.get(f);
+      if (!was || was.size !== at.size || was.mtimeMs !== at.mtimeMs) changed.push({ p: slashed(f), status: was ? 'modified' : 'added' });
+    }
+    for (const f of base.files.keys()) if (!now.files.has(f)) changed.push({ p: slashed(f), status: 'deleted' });
+    const changes = await before(dir, cwd, start, base, changed.map((c) => c.p));
+    const folders = rows.filter((r) => r.count);
+    const single = changed.filter((c) => !folders.some((r) => r.status === c.status && c.p.startsWith(r.path)));
+    const { kept, left } = await keepFiles(dir, cwd, single.map((c) => c.p), { bytes: MAX_KEPT, files: MAX_FILES });
+    for (const c of changes) {
+      const at = now.files.get(c.path.split('/').join(path.sep));
+      c.to = c.path in kept ? kept[c.path] : at ? { size: at.size, mtime: at.mtimeMs } : left[c.path] ? undefined : null;
+      if (left[c.path]) c.why ??= left[c.path];
+    }
+    await writeJson(dir, 'end.json', { cwd, changes });
+    if (!o.goesOn) await forget();
+    await trim(dir);
+    return undefined;
+  });
+}
+
+/** Whether two states hold the same: the same bytes, the same link, nothing on both sides. */
+async function same(dir: string, a: State, b: State): Promise<boolean> {
+  if (!a || !b) return a === b;
+  if ('link' in a || 'link' in b) return 'link' in a && 'link' in b && a.link === b.link;
+  return a.size === b.size && !!a.copy && !!b.copy && (await fsp.readFile(bytesOf(dir, a))).equals(await fsp.readFile(bytesOf(dir, b)));
+}
+
+/** The changed lines between a file's two states, or a sentence. */
+async function compare(dir: string, c: Change): Promise<FileChange> {
+  if (c.from === undefined || c.to === undefined) return { none: true, note: whyText(c.why ?? 'unreadable') };
+  const sides = [c.from, c.to];
+  const [was, is] = sides.map((s) => (s && 'link' in s ? s.link : undefined));
+  if (was !== undefined || is !== undefined)
+    return { note: L(`${[was !== undefined && `開始時是指向 ${was} 的連結`, is !== undefined && `現在是指向 ${is} 的連結`].filter(Boolean).join('，')}。`, `${[was !== undefined && `At the start a link to ${was}`, is !== undefined && `now a link to ${is}`].filter(Boolean).join(', ')}.`) };
+  if (sides.some((s) => s && !('copy' in s && s.copy))) return { none: true, note: whyText(c.why ?? 'big') };
+  if (await same(dir, c.from, c.to)) return { note: L('內容和開始時相同，只有寫入時間變了。', 'Its content is the same as at the start: only the time it was written changed.') };
+  const [a, b] = sides.map((s) => (s ? `bytes/${(s as { copy: string }).copy}` : '/dev/null'));
+  return fileChange(await run(dir, ['-c', `core.bigFileThreshold=${MAX_TEXT}`, 'diff', '--no-index', '-U3', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-cr-at-eol', '--', a, b], { encoding: 'latin1', ok: [0, 1] }));
+}
+
+/** Whether a path still holds what was recorded: at a look the same size and time, else the same bytes. */
+async function holds(dir: string, abs: string, s: State): Promise<boolean> {
+  const st = await fsp.lstat(abs).catch(() => undefined);
+  if (!st || st.isDirectory() || !s) return !s && (!st || st.isDirectory());
+  if ('link' in s) return st.isSymbolicLink() && (await fsp.readlink(abs)) === s.link;
+  if (!st.isFile() || st.size !== s.size) return false;
+  return st.mtimeMs === s.mtime || (!!s.copy && (await fsp.readFile(abs)).equals(await fsp.readFile(bytesOf(dir, s))));
+}
+
+/**
+ * One file's changes in a workflow that is over: from its start to its end (`later`: the file in `cwd` was changed again
+ * since). Undefined: it changed nothing there.
+ */
+export function savedChange(dir: string, cwd: string, p: string): Promise<FileChange | undefined> {
+  return inTurn(dir, async () => {
+    const end = await readJson<End>(dir, 'end.json');
+    const c = end && lookup(end.changes.map((x): [string, Change] => [x.path, x]))(slashed(p));
+    if (!c) return undefined;
+    const later = end.cwd === cwd && c.to !== undefined && !(await holds(dir, path.join(cwd, c.path), c.to));
+    return { ...(await compare(dir, c)), ...(later ? { later } : {}) };
+  });
+}
+
+/** One file's changes in a workflow that still runs: from its start to now. */
+export function liveChange(dir: string, cwd: string, base: Snapshot, p: string): Promise<FileChange> {
+  return inTurn(dir, async () => {
+    const start = await readJson<Start>(dir, 'start.json');
+    if (!start) return { none: true, note: whyText('unsure') };
+    if (sha(gitStamp(cwd)) !== start.stamp) return { none: true, note: CONFIG_CHANGED() };
+    const [c] = await before(dir, cwd, start, base, [slashed(p)]);
+    const { kept } = await keepFiles(dir, cwd, [c.path], { bytes: MAX_KEPT, files: 1 });
+    c.to = kept[c.path];
+    try {
+      return await compare(dir, c);
+    } finally {
+      // Made for this look only.
+      const mine = [c.to, lookup(Object.entries(start.kept))(c.path) === undefined ? c.from : undefined];
+      for (const s of mine) if (s && 'copy' in s && s.copy) await fsp.rm(bytesOf(dir, s), { force: true });
+    }
+  });
+}
+
+/** A workflow that can no longer go on (a later message followed it): the rest of its start is dropped. */
+export function forgetStart(dir: string): Promise<void> {
+  return inTurn(dir, async () => {
+    if (!fs.existsSync(path.join(dir, 'start.json'))) return;
+    await Promise.all(['start.json', 'start.index'].map((f) => fsp.rm(path.join(dir, f), { force: true })));
+    await trim(dir);
   });
 }
