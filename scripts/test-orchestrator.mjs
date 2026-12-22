@@ -6178,6 +6178,36 @@ test('關閉 Aivenue 時有一段對話存不進去：其他對話照樣存好�
   assert.deepEqual(saved.map((r) => [r.status, typeof r.stoppedAt]), [['running', 'number'], ['running', 'undefined'], ['running', 'number']]);
 });
 
+/** Another program holds this file: it cannot be read until released. */
+function hold(file) {
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { readFileSync } = nfs;
+  nfs.readFileSync = (f, ...rest) => {
+    if (path.resolve(String(f)) === path.resolve(file)) throw Object.assign(new Error('EBUSY: resource busy or locked, open'), { code: 'EBUSY' });
+    return readFileSync(f, ...rest);
+  };
+  return () => (nfs.readFileSync = readFileSync);
+}
+
+test('啟動時 run.json 被別的程式占用：不拿較舊的備份蓋掉它，也不改名；清單上說現在讀不出來', async () => {
+  const s = setup();
+  fakeAgents(s.orch, {});
+  const { id } = await settle(s.orch, s.orch.start(config(s.cwd)).id);
+  s.orch.rename(id, 'the newer title');
+  s.orch.suspendAll();
+  const file = path.join(s.orch.d.store.dirOf(id), 'run.json');
+  const was = fs.readFileSync(file, 'utf8');
+  const release = hold(file);
+  try {
+    const app = setup({ dir: s.dir }).orch;
+    assert.equal(app.summaries().find((x) => x.id === id)?.damaged, path.dirname(file));
+  } finally {
+    release();
+  }
+  assert.equal(fs.readFileSync(file, 'utf8'), was);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)).filter((f) => f.includes('broken')), []);
+});
+
 test('run.json 和留下的那一份都讀不出來：對話留在清單上標成紀錄損壞（標題有日期），檔案原封不動，可以刪除；看得出是另一邊的就不列，看不出是誰的兩邊都列', () => {
   const { orch, dir } = setup();
   const runs = path.join(dir, 'home', 'runs');

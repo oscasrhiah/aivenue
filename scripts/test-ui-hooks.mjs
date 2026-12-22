@@ -732,6 +732,31 @@ test('存檔的那一刻有別的程式正在讀設定檔（Windows 不讓人換
   }
 });
 
+test('設定檔正由 0.4.3 寫到一半（它直接寫在原檔上）：等它寫完再改，不當成壞檔搬走，它寫的內容還在', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { CapabilityStore, secrets } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-half-way-'));
+  const file = path.join(dir, 'capabilities.json');
+  const caps = new CapabilityStore(dir, secrets());
+  caps.setInstructions({ executor: 'mine' });
+  const whole = JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), instructions: { executor: 'from 0.4.3' } });
+  fs.writeFileSync(file, whole);
+  const { readFileSync } = nfs;
+  let half = 2;
+  nfs.readFileSync = (f, ...rest) => (String(f) === file && half-- > 0 ? whole.slice(0, 40) : readFileSync(f, ...rest));
+  try {
+    caps.setInstructions({ planner: 'short' });
+  } finally {
+    nfs.readFileSync = readFileSync;
+  }
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')).instructions, { executor: 'from 0.4.3', planner: 'short' });
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => f.includes('broken')), []);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 /** The presets (RunStore) and the API keys (FileSecretStore, here without encryption) on a data folder of its own. */
 async function presetsAndKeys() {
   const fs = await import('node:fs');
