@@ -1334,8 +1334,10 @@ export interface AgentRunInfo {
   stats: { events: number; tools: number; commands: number; filesChanged: string[]; filesMaybeChanged?: string[] };
   /** Spend the CLI reported for it (USD), for the cost limit. */
   costUsd?: number;
-  /** Last time it showed any sign of life (an event from its CLI). */
+  /** Last time it showed any sign of life (an event from its CLI, a call to Aivenue, the start of its turn). */
   lastEventAt?: number;
+  /** When this turn of it reached 10 minutes without one: the user is told, once per turn. */
+  stalledAt?: number;
   /** The user closed it (a stopped or finished sub-agent hidden from the agent map). */
   closed?: boolean;
   /** A sub-agent its parent handed off instead of waiting for it: who takes over its result. */
@@ -1928,6 +1930,24 @@ export interface WorkflowSummary {
   copyLeft?: boolean;
 }
 
+/** What happened to a workflow that the user may not see right now: it waits for them, an agent of it is silent, or it is over (attention.ts). */
+export interface Notice {
+  /** The workflow, its conversation, and that one's title in the chat list. */
+  id: string;
+  threadId: string;
+  title: string;
+  kind: 'question' | 'approval' | 'decision' | 'stalled' | 'completed' | 'incomplete' | 'failed';
+  /** The kind in words ("等你核准"). Only this and the title are shown outside the page: no command, no file content. */
+  text: string;
+}
+
+/** A newer Aivenue on its release page: a higher version, or a later build of this one (`rebuilt`). */
+export interface UpdateInfo {
+  version: string;
+  rebuilt?: boolean;
+  url: string;
+}
+
 // ---------- Hub <-> UI protocol ----------
 
 export interface RpcRequest {
@@ -1949,6 +1969,8 @@ export type PushMessage =
   | { topic: 'workflows'; data: WorkflowSummary[] }
   /** A workflow deleted (in any window): a page that shows it says so, instead of keeping it as if it were there. */
   | { topic: 'deleted'; data: { id: string } }
+  | { topic: 'notice'; data: Notice }
+  | { topic: 'update'; data: UpdateInfo | null }
   | { topic: 'agentEvent'; data: { workflowId: string; agentId: string; event: AgentEvent } }
   | { topic: 'providers'; data: ProviderInfo[] }
   | { topic: 'settings'; data: AppSettings }

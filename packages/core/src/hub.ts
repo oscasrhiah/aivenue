@@ -8,7 +8,8 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { AttachmentStore } from './attachments';
 import type { ExtensionId, PackSkillId, PonytailLevel } from './types';
 import type { MemoryPatch } from './memoryStore';
-import type { AppSettings, Attachment, CapabilitiesConfig, HostInfo, InstructionRole, McpServerConfig, ProviderSpec, PushMessage, RestoreRow, RpcRequest, RpcResponse, WorkflowConfig, WorkflowPreset } from './types';
+import type { AppSettings, Attachment, CapabilitiesConfig, HostInfo, InstructionRole, McpServerConfig, Notice, ProviderSpec, PushMessage, RestoreRow, RpcRequest, RpcResponse, WorkflowConfig, WorkflowPreset } from './types';
+import { closeQuestion, mayNotify, noticer } from './attention';
 import { CapabilityStore } from './capabilities';
 import { GithubService } from './github';
 import { AntigravityQuota } from './antigravityQuota';
@@ -28,6 +29,7 @@ import { ProviderRegistry } from './providers/registry';
 import { RunStore, runRef } from './store';
 import { NOT_REPLAYED } from './replay';
 import { FileSecretStore, type SecretStore } from './secrets';
+import { UpdateCheck } from './updates';
 import { holdOsLock, lockName } from './osLock';
 import { OpLog } from './opLog';
 import { refreshPathCache } from './proc';
@@ -49,6 +51,10 @@ export interface HostHooks {
   openExternal?: (url: string) => Promise<void> | void;
   /** The page's theme as shown (light or dark, after "system" is resolved): the desktop app matches its window icon. */
   setAppearance?: (a: { dark: boolean }) => void;
+  /** Something happened to a workflow (as far as the user's setting lets it out): shown outside the page, unless they are looking at it. */
+  notify?: (n: Notice) => void;
+  /** How many conversations wait for the user, whenever that changes. */
+  setWaiting?: (count: number) => void;
 }
 
 export interface HubOptions {
@@ -73,6 +79,8 @@ export interface HubOptions {
   windows?: WindowRegistry;
   /** How often the connection of a running tool call gets a space, so it is not given up on (default 1 minute; tests set less). */
   callBeatMs?: number;
+  /** Stands in for asking GitHub about the latest release (tests). */
+  askRelease?: () => Promise<Pick<Response, 'ok' | 'json'>>;
 }
 
 /** Another hub already serves this data folder and side. */
@@ -91,6 +99,8 @@ export interface Hub {
   orchestrator: Orchestrator;
   /** Windows connected (the shared VS Code hub) and workflows still going. */
   status(): { windows: number; active: number };
+  /** What to ask before the app's window closes (attention.ts); undefined when no workflow is at work. */
+  closeQuestion(): ReturnType<typeof closeQuestion>;
   close(): Promise<void>;
 }
 
@@ -124,6 +134,7 @@ const READ_ONLY = new Set([
   'catalog.list', 'presets.list', 'assign.preview', 'workflows.list', 'workflows.get', 'agents.events', 'workflows.search',
   'workflows.preflight', 'workflows.memory', 'workflows.cost', 'workflows.sharedContext', 'memory.projects', 'memory.list',
   'resources.gpus', 'resources.gpuDetail', 'processes.inspect', 'graphify.status', 'graphify.graph', 'codegraph.status', 'codegraph.graph',
+  'update.get',
 ]);
 
 /** Constant-time token check. */
@@ -223,7 +234,10 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     dataDir,
     bridgePath: opts.bridgePath,
     hubUrl: () => baseUrl,
-    push,
+    push: (m) => {
+      push(m);
+      outside(m);
+    },
     github: () => github.promptInfo(githubMcpOn()),
     securityAudit: () => extensions.securityAuditSkill(),
     ghFixCi: () => extensions.ghFixCiSkill(),
@@ -233,6 +247,23 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     servedBy: (provider, model, from, to) => (provider === 'omniroute' ? extensions.servedBy(model ?? registry.defaults(provider).model, from, to) : Promise.resolve(undefined)),
   });
   attachments.owns = (runId) => orchestrator.runs.has(runId);
+  // What happens while nobody looks is told outside the page too. (A shell that cannot, e.g. a window just closed, stops no workflow.)
+  const newsOf = noticer(orchestrator.runs);
+  let waiting = 0;
+  const outside = (m: PushMessage) => {
+    try {
+      if (m.topic === 'workflow')
+        for (const n of newsOf(m.data)) {
+          push({ topic: 'notice', data: n });
+          if (mayNotify(settings.get().notify, n.kind)) opts.hooks.notify?.(n);
+        }
+      if (m.topic !== 'workflows') return;
+      const count = new Set(m.data.filter((w) => w.waiting && !w.resumesAt).map((w) => w.threadId)).size;
+      if (count !== waiting) opts.hooks.setWaiting?.((waiting = count));
+    } catch (e) {
+      console.warn(`[notify] ${(e as Error).message}`);
+    }
+  };
   // Settings → General: how long kept CLIs stay idle after their workflow ended.
   orchestrator.setCliIdleMinutes(settings.get().cliIdleMinutes ?? 5);
   // Workflows an update or a restart cut off go on by themselves (Settings → General can turn it off).
@@ -253,6 +284,10 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
   }, 3000);
   followTimer.unref();
 
+  const version = opts.version ?? (typeof __AIVENUE_VERSION__ === 'string' ? __AIVENUE_VERSION__ : '0.1.0');
+  const build = typeof __AIVENUE_BUILD__ === 'string' ? __AIVENUE_BUILD__ : 'dev';
+  const updates = new UpdateCheck({ dataDir, host: opts.hooks.host, version, build, on: () => settings.get().checkUpdates !== false, tell: (data) => push({ topic: 'update', data }), ask: opts.askRelease });
+
   const graphFolder = (cwd: unknown): string => {
     if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || !orchestrator.isRunFolder(cwd)) throw new Error(L('這不是任何對話的工作資料夾', 'Not the working folder of any chat'));
     return cwd;
@@ -263,8 +298,8 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
       host: opts.hooks.host,
       defaultCwd: opts.hooks.defaultCwd?.(),
       dataDir,
-      version: opts.version ?? (typeof __AIVENUE_VERSION__ === 'string' ? __AIVENUE_VERSION__ : '0.1.0'),
-      build: typeof __AIVENUE_BUILD__ === 'string' ? __AIVENUE_BUILD__ : 'dev',
+      version,
+      build,
       canPickFolder: !!opts.hooks.pickFolder,
       canPickFiles: !!opts.hooks.pickFiles,
       secureSecrets: registry.secureSecrets,
@@ -290,8 +325,10 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
       if (p.patch.cliIdleMinutes !== undefined) orchestrator.setCliIdleMinutes(v.cliIdleMinutes ?? 5);
       push({ topic: 'settings', data: v });
       if (p.patch.locale) void registry.checkAll();
+      if (p.patch.checkUpdates !== undefined) void updates.look();
       return v;
     },
+    'update.get': () => updates.newer(),
     'usage.get': (p?: { refresh?: boolean; last?: boolean }) => usage.summary(registry.specs(), { refresh: p?.refresh, last: p?.last }),
     // Antigravity's quota needs a Google sign-in of its own (the CLI's stays in the OS keyring).
     'quota.antigravity.status': () => usage.antigravity!.status(),
@@ -685,7 +722,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
         socket.destroy();
         return;
       }
-      wss.handleUpgrade(req, socket, head, (ws) => opts.windows!.attach(win, ws));
+      wss.handleUpgrade(req, socket, head, (ws) => opts.windows!.attach(win, ws, url.searchParams.has('listens')));
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req, win));
@@ -756,6 +793,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
       windows: opts.windows?.count ?? 0,
       active: [...orchestrator.runs.values()].filter((r) => r.status === 'running' || r.status === 'paused' || r.status === 'waiting_human').length,
     }),
+    closeQuestion: () => closeQuestion(orchestrator.runs.values(), settings.get().autoResume !== false),
     close: () =>
       new Promise((resolve) => {
         // Stop agent processes so no CLI keeps running after the app exits; the workflows stay resumable.
@@ -768,6 +806,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
         usage.flush();
         clearInterval(usageTimer);
         clearInterval(followTimer);
+        updates.close();
         extensions.shutdown();
         graphify.shutdown();
         codegraph.shutdown();

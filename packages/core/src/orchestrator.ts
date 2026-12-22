@@ -241,7 +241,7 @@ type ResumeFrom = { stage: StageKey | 'verify'; entry?: Entry };
 /** A process that runs what a background launch started counts as it only when it started at most this long before it. */
 const LAUNCH_WINDOW_MS = 10 * 60000;
 
-/** A sub-agent with no sign of life this long is reported to its parent as stalled. */
+/** An agent with no sign of life this long: the user is told (attention.ts), and the agent that started it. */
 const STALL_MS = 10 * 60000;
 /** How long the preflight waits for a provider's sign-in check that is still running. */
 const AUTH_WAIT_MS = 30000;
@@ -519,6 +519,8 @@ export class Orchestrator {
   /** Notices for a parent (a sub-agent failed, stalled, was stopped or re-run), added to its next Aivenue tool result. */
   private inbox = new Map<string, string[]>();
   private stallNoted = new Set<string>();
+  /** When each running workflow was last looked at (watch). */
+  private watchedAt = new Map<string, number>();
   private watchdogs = new Map<string, NodeJS.Timeout>();
   private noProgressAskedAt = new Map<string, number>();
   /** Runs stopped by a limit: they end as "incomplete". */
@@ -2369,7 +2371,8 @@ export class Orchestrator {
     if (!this.toolsFor(secret).some((t) => t.name === name)) throw new Error(`Tool ${name} is not available to the ${info.role} role`);
     this.wentOn(info);
     const call: ToolCall = { since: now(), gone: AbortSignal.any([caller, this.agentAborts.get(info.id)?.signal, this.aborts.get(run.id)?.signal].filter((x) => x !== undefined)) };
-    let text = await this.runTool(run, info, name, args, call);
+    // (An answer may take long, an approval above all: how silent the agent is counts from when it gets it.)
+    let text = await this.runTool(run, info, name, args, call).finally(() => (info.lastEventAt = now()));
     // The CLI gave up on this call, or the turn that made it was stopped (a message from the user, a pause): nobody reads
     // its result, so what waits for the agent stays for the next one.
     if (call.gone.aborted) return text;
@@ -4281,6 +4284,9 @@ export class Orchestrator {
     if (wf?.signal.aborted) ac.abort();
     info.status = 'running';
     info.startedAt ??= now();
+    // A turn begins: how long the agent was held before (a pause, a question, a cap) is no silence of it.
+    info.lastEventAt = now();
+    info.stalledAt = undefined;
     info.readonly = mode === 'readonly';
     this.touch(run);
     const secret = randomUUID();
@@ -4818,6 +4824,11 @@ export class Orchestrator {
       while (!over && now() < until && !o.ready?.() && !this.mail.get(info.id)?.length && !call.gone.aborted && !this.stoppedByUser.has(info.id)) {
         // (Not "no progress": the user is not asked about a wait, however long one call of it lasts.)
         run.lastProgressAt = now();
+        // Nor is the agent silent while its call is open: the page, which counts the minutes itself, hears so now and then.
+        if (now() - (info.lastEventAt ?? 0) > 60000) {
+          info.lastEventAt = now();
+          this.touch(run);
+        }
         await sleep(Math.min(250, until - now()));
       }
     };
@@ -6212,6 +6223,7 @@ export class Orchestrator {
     const t = this.watchdogs.get(run.id);
     if (t) clearInterval(t);
     this.watchdogs.delete(run.id);
+    this.watchedAt.delete(run.id);
     this.incompleteWhy.delete(run.id);
     this.resources.release(run.id);
     run.gpuLocks = [];
@@ -6276,10 +6288,17 @@ export class Orchestrator {
           .catch(() => undefined);
       }
     }
-    let changed = false;
+    // The computer slept since the last look (there is one every 15 s): its agents were not silent, they slept too.
+    let changed = now() - (this.watchedAt.get(run.id) ?? now()) > 60000;
+    this.watchedAt.set(run.id, now());
+    if (changed) for (const a of Object.values(run.agents)) if (a.status === 'running') a.lastEventAt = now();
     for (const a of Object.values(run.agents)) {
-      if (a.role !== 'subagent' || a.status !== 'running' || a.waiting || this.stallNoted.has(a.id)) continue;
-      if (now() - (a.lastEventAt ?? a.startedAt ?? now()) < STALL_MS) continue;
+      if (a.status !== 'running' || a.waiting || now() - (a.lastEventAt ?? a.startedAt ?? now()) < STALL_MS) continue;
+      if (!a.stalledAt && !run.approvals?.some((x) => x.agentId === a.id && !x.abandoned)) {
+        a.stalledAt = now();
+        changed = true;
+      }
+      if (a.role !== 'subagent' || this.stallNoted.has(a.id)) continue;
       this.stallNoted.add(a.id);
       this.notifyParent(run, a, `sub-agent ${a.id} (${a.provider}) has shown no activity for ${Math.round(STALL_MS / 60000)} minutes; it may be stuck.`);
       changed = true;

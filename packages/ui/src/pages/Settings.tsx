@@ -10,6 +10,7 @@ import { useDragOrder, type DragProps } from '../components/DragOrder';
 import { CapabilitiesPane } from './Capabilities';
 import { MemoryPane } from './Memory';
 import { Hint, Seg } from '../components/Kit';
+import { UpdateLink } from '../components/UpdateLink';
 
 type Tab = 'general' | 'providers' | 'capabilities' | 'usage' | 'memory';
 
@@ -109,6 +110,39 @@ function GeneralPane() {
           <select aria-label={t('重啟後接續', 'Resume after restart')} value={s.autoResume === false ? 'off' : 'on'} onChange={(e) => saveSettings({ autoResume: e.target.value === 'on' })}>
             <option value="on">{t('自動接續', 'Resume automatically')}</option>
             <option value="off">{t('手動接續', 'Manual')}</option>
+          </select>
+        </section>
+        <section className="setting">
+          <div>
+            <div className="setting-title">{t('通知', 'Notifications')}</div>
+            <Hint
+              className="setting-desc"
+              text={t(
+                '你沒有在看 Aivenue 時通知你：桌面版用系統通知和工作列閃爍，VS Code 用右下角的訊息。內容只有對話名稱和狀態：等你回答、核准或決定，agent 10 分鐘沒有動靜，以及工作流已完成、未完成或失敗。選「只有等你處理時」，工作流結束就不通知。',
+                'Tells you when you are not looking at Aivenue: the app with a system notification and a flashing taskbar button, VS Code with a message in its lower right corner. It holds only the name of the chat and its state: it waits for your answer, approval or decision, an agent has shown no activity for 10 minutes, or the workflow completed, ended incomplete or failed. With Only when needed, the end of a workflow is not announced.',
+              )}
+            />
+          </div>
+          <select aria-label={t('通知', 'Notifications')} value={s.notify ?? 'all'} onChange={(e) => saveSettings({ notify: e.target.value as 'all' | 'waiting' | 'off' })}>
+            <option value="all">{t('全部', 'All')}</option>
+            <option value="waiting">{t('只有等你處理時', 'Only when needed')}</option>
+            <option value="off">{t('關閉', 'Off')}</option>
+          </select>
+        </section>
+        <section className="setting">
+          <div>
+            <div className="setting-title">{t('檢查新版本', 'Check for updates')}</div>
+            <Hint
+              className="setting-desc"
+              text={t(
+                '每天最多向 GitHub 查詢一次，有新版本時在對話清單下方寫一行。只讀取發布頁上的版本和檔案時間，不送出其他資料，也不會自動下載或更新。',
+                'Asks GitHub at most once a day and shows a line under the chat list when a newer version is out. It only reads the version and file times of the release page, sends nothing else, and never downloads or updates by itself.',
+              )}
+            />
+          </div>
+          <select aria-label={t('檢查新版本', 'Check for updates')} value={s.checkUpdates === false ? 'off' : 'on'} onChange={(e) => saveSettings({ checkUpdates: e.target.value === 'on' })}>
+            <option value="on">{t('自動檢查', 'Automatic')}</option>
+            <option value="off">{t('不檢查', 'Never')}</option>
           </select>
         </section>
         {/* A path, not a control: under its name, left-aligned over the whole width. */}
@@ -427,7 +461,7 @@ function BuildInfo({ className }: { className?: string }) {
   const same = !host.build || host.build === ui;
   return (
     <div className={cx('build-info', className)} title={t(`畫面：${ui}\n背景程式：${host.build ?? '?'}`, `Window: ${ui}\nBackground service: ${host.build ?? '?'}`)}>
-      <span>Aivenue {host.version}</span> <span>{t('建置', 'Build')} {host.build ?? ui}</span>
+      <span>Aivenue {host.version}</span> <span>{t('建置', 'Build')} {host.build ?? ui}</span> <UpdateLink />
       {!same && (
         <div className="warn-text">
           {t('畫面和背景程式不是同一個建置：請重新載入視窗。VS Code 用 Developer: Reload Window。', 'The window and the background service are different builds: reload the window. In VS Code: Developer: Reload Window.')}

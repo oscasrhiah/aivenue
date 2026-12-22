@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from 'react';
-import { BookOpen, ChevronDown, ChevronRight, CircleCheck, CircleDashed, CircleHelp, CircleStop, CircleX, CornerDownRight, Hand, Handshake, Hourglass, LoaderCircle, MessageCircleQuestionMark, Network, Pause, Pin, RefreshCw, RotateCw, Ribbon, Square, TriangleAlert, Undo2, Wrench, X, type LucideIcon, Braces } from 'lucide-react';
+import { BookOpen, ChevronDown, ChevronRight, CircleCheck, CircleDashed, CircleHelp, CircleStop, CircleX, Clock, CornerDownRight, Hand, Handshake, Hourglass, LoaderCircle, MessageCircleQuestionMark, Network, Pause, Pin, RefreshCw, RotateCw, Ribbon, Square, TriangleAlert, Undo2, Wrench, X, type LucideIcon, Braces } from 'lucide-react';
 import { Ico } from '../icons';
 import type { AgentRunInfo, FailureKind, Handoff, IssueResponse, ObservedCheck, ProviderInfo, ReviewIssue, Round, WorkflowRun } from '../../../core/src/types';
 import { fileUrl, hub, useAgentEvents } from '../api';
@@ -9,7 +9,7 @@ import { Clamp } from './Clamp';
 import { SwitchProvider } from './RunTools';
 import { LiveFeed, Transcript, visible } from './Transcript';
 import { Approvals, permissionLabel } from './Safety';
-import { activityCounts, activityLabel, batchCounts, batchesOf, doingNow, isInternal, isLive, liveLine, noCheckRun, readableError, reworkLine, roundOf, talkOf, turnSummary, verdictWords, type Batch, type BatchState } from '../timeline';
+import { activityCounts, activityLabel, batchCounts, batchesOf, doingNow, isInternal, isLive, liveLine, noCheckRun, quietText, readableError, reworkLine, roundOf, talkOf, turnSummary, verdictWords, type Batch, type BatchState } from '../timeline';
 import { Talk } from './Talk';
 import { Markdown } from './Markdown';
 import { CopyButton } from './CopyButton';
@@ -733,6 +733,7 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
   const mine = isLive(agent) ? (run.approvals ?? []).filter((a) => a.agentId === agent.id) : [];
   const talk = talkOf(run, agent);
   const now = liveLine(agent, events, mine.filter((a) => !a.abandoned).length, run.status === 'paused');
+  const quiet = quietText(t, run, agent);
   const noteCount = (run.notes ?? []).filter((n) => n.agentId === agent.id).length;
   const internalCount = new Set(events.filter(isInternal).map((e) => e.seq)).size;
   const live = run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human';
@@ -968,6 +969,12 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
         {now?.kind === 'working' && !events.length && (
           <div className="working">
             <Ico i={LoaderCircle} size={14} className="spark spin" /> {t('啟動中…', 'Starting…')}
+          </div>
+        )}
+        {/* Nothing from it for minutes: right under the last thing it did. */}
+        {quiet && (
+          <div className="working">
+            <Ico i={Clock} size={14} /> {quiet}
           </div>
         )}
         {/* Settings changed after this turn started: said in view, with when they apply. */}

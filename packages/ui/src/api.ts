@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import type { AgentEvent, AppSettings, CapabilitiesConfig, HostInfo, ModelInfo, ProviderInfo, ProviderUsage, PushMessage, ProjectSkillInfo, SkillInfo, WorkflowRun, WorkflowSummary, GithubStatus, ExtensionStatus, PackSkillStatus, GraphifyStatus, CodeGraphStatus } from '../../core/src/types';
+import type { AgentEvent, AppSettings, CapabilitiesConfig, HostInfo, ModelInfo, ProviderInfo, ProviderUsage, PushMessage, ProjectSkillInfo, SkillInfo, UpdateInfo, WorkflowRun, WorkflowSummary, GithubStatus, ExtensionStatus, PackSkillStatus, GraphifyStatus, CodeGraphStatus } from '../../core/src/types';
 import { setPickedColors } from './util';
 import { NOT_REPLAYED } from '../../core/src/replay';
 
@@ -410,6 +410,9 @@ export function useHostInfo(): HostInfo | null {
   }, []);
   return info;
 }
+
+/** A newer Aivenue, when one is out. */
+export const useUpdate = (): UpdateInfo | null => useSynced<UpdateInfo | null>('update.get', undefined, 'update', null)[0];
 
 export function mergeEvent(list: AgentEvent[], e: AgentEvent): AgentEvent[] {
   const last = list[list.length - 1];

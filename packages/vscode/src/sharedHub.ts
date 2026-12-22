@@ -38,16 +38,19 @@ export interface Channel {
   endpoint: Endpoint;
   /** Ask the hub something only a window may (status, shutdown). */
   control<T = unknown>(method: string): Promise<T>;
-  /** Tell the hub this window's project folder, or that it has the focus. */
-  state(s: { cwd?: string; focused?: boolean }): void;
+  /** Tell the hub this window's project folder, whether it is in front, and when it last was. */
+  state(s: { cwd?: string; focused?: boolean; focusedAt?: number }): void;
   onClose(fn: () => void): void;
   close(): void;
 }
 
-/** Open this window's control channel to the hub at `ep`. */
-export function openChannel(ep: Endpoint, windowId: string, handlers: WindowHandlers, timeoutMs = 3000): Promise<Channel> {
+/**
+ * Open this window's control channel to the hub at `ep`. `listens`: Aivenue was not opened in this window; it only hears
+ * what the hub tells every window, and the hub does not stay for it.
+ */
+export function openChannel(ep: Endpoint, windowId: string, handlers: WindowHandlers, timeoutMs = 3000, listens = false): Promise<Channel> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://127.0.0.1:${ep.port}/ws?token=${ep.token}&role=window&window=${encodeURIComponent(windowId)}`);
+    const ws = new WebSocket(`ws://127.0.0.1:${ep.port}/ws?token=${ep.token}&role=window&window=${encodeURIComponent(windowId)}${listens ? '&listens' : ''}`);
     const closers: (() => void)[] = [];
     const waiting = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
     let seq = 0;

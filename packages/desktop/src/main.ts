@@ -1,6 +1,6 @@
-import { app, BrowserWindow, dialog, Menu, nativeTheme, safeStorage, shell } from 'electron';
+import { app, BrowserWindow, dialog, Menu, nativeTheme, Notification, safeStorage, shell } from 'electron';
 import * as path from 'node:path';
-import { defaultDataDir, FileSecretStore, HubBusyError, startHub, type Hub } from '@aivenue/core';
+import { defaultDataDir, FileSecretStore, HubBusyError, startHub, type Hub, type Notice } from '@aivenue/core';
 
 let hub: Hub | undefined;
 let win: BrowserWindow | undefined;
@@ -12,19 +12,74 @@ let win: BrowserWindow | undefined;
 const iconFor = (dark: boolean) => path.join(__dirname, 'ui', dark ? 'icon-dark.png' : 'icon.png');
 let iconDark: boolean | undefined;
 
+// Windows shows an app's notifications, and groups its taskbar button, under this id: the installer's shortcut has it
+// (package.json, build.appId).
+if (process.platform === 'win32') app.setAppUserModelId('dev.aivenue.desktop');
+
+/** The window to the front; `run`: with this workflow's conversation in it. */
+function bringForward(run?: string) {
+  // (Closed already, while the hub waits for the agents' CLIs to end: no window to show.)
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.focus();
+  if (run) void win.webContents.executeJavaScript(`location.hash = ${JSON.stringify(`#/run/${run}`)}`).catch(() => undefined);
+}
+
+/** The notifications on screen or in the system's list, one per conversation. Kept here: one nobody holds loses its click. */
+const notifications = new Map<string, Notification>();
+function clearNotifications() {
+  for (const n of notifications.values()) n.close();
+  notifications.clear();
+}
+
+/** Something happened to a conversation: said only while the window is not in front (the page shows it otherwise). */
+function notify(n: Notice) {
+  if (!win || win.isDestroyed() || win.isFocused()) return;
+  win.flashFrame(true);
+  // Where the system shows none (the portable version on Windows, some Linux desktops), the taskbar and the title say it.
+  if (!Notification.isSupported()) return;
+  notifications.get(n.threadId)?.close();
+  const note = new Notification({ title: n.title, body: n.text });
+  note.on('click', () => bringForward(n.id));
+  notifications.set(n.threadId, note);
+  note.show();
+}
+
+/** The app is on its way out: the user said so, or the system or a signal ends it. Nothing is asked any more. */
+let leaving = false;
+app.on('before-quit', () => (leaving = true));
+
+/** Closing the window stops the workflows at work: asked once. */
+function askToClose(w: BrowserWindow) {
+  let asking = false;
+  // (Windows ends the session: never held up.)
+  w.on('session-end', () => (leaving = true));
+  w.on('close', (e) => {
+    const q = leaving ? undefined : hub?.closeQuestion();
+    if (!q) return;
+    e.preventDefault();
+    if (asking) return;
+    asking = true;
+    void dialog
+      .showMessageBox(w, { type: 'question', title: 'Aivenue', message: q.message, detail: q.detail, buttons: q.buttons, defaultId: 1, cancelId: 1, noLink: true })
+      // (A question that cannot be shown does not keep the window open.)
+      .then(({ response }) => response === 0, () => true)
+      .then((close) => {
+        asking = false;
+        if (!close) return;
+        leaving = true;
+        w.close();
+      });
+  });
+}
+
 // Files that external processes (agent CLIs) must execute cannot live inside app.asar.
 const unpacked = (p: string) => p.replace(`app.asar${path.sep}`, `app.asar.unpacked${path.sep}`);
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
-    // (Closed already, while the hub waits for the agents' CLIs to end: no window to show.)
-    if (win && !win.isDestroyed()) {
-      if (win.isMinimized()) win.restore();
-      win.focus();
-    }
-  });
+  app.on('second-instance', () => bringForward());
 
   app.whenReady().then(async () => {
     Menu.setApplicationMenu(null);
@@ -61,6 +116,7 @@ if (!app.requestSingleInstanceLock()) {
             iconDark = dark;
             win?.setIcon(iconFor(dark));
           },
+          notify,
         },
       });
     } catch (e) {
@@ -82,6 +138,8 @@ if (!app.requestSingleInstanceLock()) {
     if (renameForWindow) {
       app.setPath('userData', app.getPath('userData'));
       app.setName('Aivenue');
+      // (The same for notifications: libnotify is given the app's name once, when they are first asked about.)
+      Notification.isSupported();
     }
     try {
       win = new BrowserWindow({
@@ -98,6 +156,13 @@ if (!app.requestSingleInstanceLock()) {
     } finally {
       if (renameForWindow) app.setName(appName);
     }
+    // Back in front: the taskbar button is still, and what the notifications said is on the page.
+    win.on('focus', () => {
+      win?.flashFrame(false);
+      clearNotifications();
+    });
+    win.on('closed', clearNotifications);
+    askToClose(win);
     win.webContents.setWindowOpenHandler(({ url }) => {
       if (/^https?:\/\//.test(url)) void shell.openExternal(url);
       return { action: 'deny' };

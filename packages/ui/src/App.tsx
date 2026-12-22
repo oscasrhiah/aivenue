@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
-import { CircleX, Hand, LoaderCircle, Menu, MessageCircleQuestionMark, PanelLeftClose, Pause, Pencil, Plus, Search, Settings as SettingsIcon, Signpost, Trash2, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { CircleArrowUp, CircleX, Hand, LoaderCircle, Menu, MessageCircleQuestionMark, PanelLeftClose, Pause, Pencil, Plus, Search, Settings as SettingsIcon, Signpost, Trash2, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useConnection, useHostInfo, useSettings, useThreads, type ThreadSummary } from './api';
 import logoLight from './assets/logo.svg';
 import logoDark from './assets/logo-dark.svg';
@@ -7,9 +7,11 @@ import { AskHost } from './components/Ask';
 import { useOverlayKeys } from './components/Kit';
 import { RenameInput } from './components/Rename';
 import { deleteConversation, MoreMenu } from './components/RunTools';
+import { UpdateLink } from './components/UpdateLink';
 import { saveSettings, SettingsProvider, useDarkTheme, useT } from './i18n';
 import { Chat } from './pages/Chat';
 import { Settings } from './pages/Settings';
+import { setShown, useJustEnded } from './seen';
 import { attention, attentionLabel, cx, matchesFilter, relativeDay, summaryWait, waitWord, wfStatus, type WaitKind } from './util';
 import { Ico } from './icons';
 
@@ -113,6 +115,17 @@ function Connection() {
   );
 }
 
+/** The window's title: what waits for the user, so that the taskbar says it too (the app's window follows its page's title). */
+function PageTitle({ threads }: { threads: ThreadSummary[] }) {
+  const t = useT();
+  const waits = threads.filter((w) => summaryWait(w) && !w.resumesAt);
+  const title = waits.length > 1 ? t(`${waits.length} 段對話等你處理`, `${waits.length} chats wait for you`) : waits.length ? `${waitWord(t, summaryWait(waits[0])!)} · ${waits[0].title}` : 'Aivenue';
+  useEffect(() => {
+    document.title = title;
+  }, [title]);
+  return null;
+}
+
 const WAIT_ICON: Record<WaitKind, LucideIcon> = { question: MessageCircleQuestionMark, approval: Hand, decision: Signpost };
 
 /**
@@ -154,8 +167,11 @@ function SideRow({ w, active, onRename }: { w: ThreadSummary; active: boolean; o
   const t = useT();
   const st = wfStatus(t, w.status);
   const wait = summaryWait(w);
+  // It ended while the user was elsewhere: a dot until it is opened. (Failed or incomplete, its state says so beside it.)
+  const unseen = useJustEnded(w);
+  const justDone = unseen && w.status === 'completed' && t('剛完成', 'Just finished');
   const day = new Date(w.createdAt);
-  const about = [w.title, wait ? waitWord(t, wait) : st.label, w.messages > 1 && t(`${w.messages} 則訊息`, `${w.messages} messages`), w.cwd, `${day.getFullYear()}/${day.getMonth() + 1}/${day.getDate()}`].filter(Boolean).join('\n');
+  const about = [w.title, wait ? waitWord(t, wait) : justDone || st.label, w.messages > 1 && t(`${w.messages} 則訊息`, `${w.messages} messages`), w.cwd, `${day.getFullYear()}/${day.getMonth() + 1}/${day.getDate()}`].filter(Boolean).join('\n');
   const [menu, setMenu] = useState(0);
   const live = w.status === 'running' || w.status === 'paused' || w.status === 'waiting_human';
   const remove = async () => {
@@ -178,6 +194,7 @@ function SideRow({ w, active, onRename }: { w: ThreadSummary; active: boolean; o
     >
       <a href={`#/run/${w.id}`} className={cx('side-item', active && 'active')} aria-current={active ? 'page' : undefined} title={about}>
         <span className="side-item-title">{w.title}</span>
+        {unseen && <span className="side-dot">{justDone && <span className="sr-only">{justDone}</span>}</span>}
         <RowState w={w} />
       </a>
       <MoreMenu
@@ -285,6 +302,7 @@ function Sidebar({ route, open, drawer, onHide, workflows }: { route: Route; ope
         })}
       </div>
       <div className="side-bottom">
+        <UpdateLink className="side-link" icon={CircleArrowUp} />
         <a className={cx('side-link', route.page === 'settings' && 'active')} href="#/settings/general">
           <Ico i={SettingsIcon} className="side-icon" /> {t('設定', 'Settings')}
         </a>
@@ -350,6 +368,9 @@ export function App() {
         setTimeout(() => setSideNote(undefined), 6000);
       });
   };
+  // Which conversation is in view, by its thread (each of its messages is a page of its own).
+  const inView = route.page === 'run' ? (threads.find((w) => w.ids.includes(route.id))?.threadId ?? route.id) : undefined;
+  useEffect(() => setShown(inView), [inView]);
   // Where "back to the conversation" in Settings goes: the last chat page shown.
   const [lastChat, setLastChat] = useState('#/new');
   useEffect(() => {
@@ -388,6 +409,7 @@ export function App() {
   }, [drawer, menu]);
   return (
     <SettingsProvider>
+      <PageTitle threads={threads} />
       <div className={cx('app', route.page === 'settings' && 'in-settings', sideHidden && 'side-hidden')}>
         {/* Settings has its own column (with a way back), so the chat list steps aside. */}
         {route.page !== 'settings' && <Sidebar route={route} open={menu} drawer={drawer} workflows={threads} onHide={() => (wide() ? hideSide(true) : setMenu(false))} />}

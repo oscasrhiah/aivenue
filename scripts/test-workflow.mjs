@@ -42,6 +42,10 @@ const bundled = await build({
       export { parseMarkdown, plain as mdPlain } from './packages/ui/src/markdown';
       export { resolveTarget as shotTarget, readPort, Cdp } from './packages/core/src/screenshot';
       export { doingNow } from './packages/ui/src/timeline';
+      export { quietText } from './packages/ui/src/timeline';
+      export * as Attention from './packages/core/src/attention';
+      export { UpdateCheck } from './packages/core/src/updates';
+      export { setLocale } from './packages/core/src/i18n';
       export { matchesFilter, relativeDay } from './packages/ui/src/util';
       export { feed, preview as feedPreview, liveLine, turnSummary, reworkLine, plainPreview, stepState, isSubmissionText, groupLabel, groupCount, groupNames, checkRow, fullPath, errorPreview, isInternal, deliverableRows, batchesOf, batchCounts, runOverview, byFolder, shortTitle, deliverables, verificationStates, resultText, activityCounts, activityLabel, chatLines, issueCounts, verdictWords, reviseReason, talkOf, talkHead, talkState, workItems } from './packages/ui/src/timeline';
       export { actionsLink, ciDiagnosisBlock, diagnoseCi, failureSnippet, failureFocus, wantsCiDiagnosis } from './packages/core/src/ciDiagnose';
@@ -4483,6 +4487,161 @@ test('等你處理的說法：問題、核准、其他決定各一個詞，頁�
   assert.equal(W.askerOf(zh, { pending: { message: '要換一家嗎？' }, agents: {} }, providers), undefined);
 });
 
+test('視窗外要說的事：問題、核准、決定開始等你，工作流結束，agent 沒有動靜，每件只說一次；你停止的、試跑的、自己等額度重置的、agent 不再等的核准都不說', () => {
+  const { newsIn, happened, noticer, mayNotify } = W.Attention;
+  const run = (o = {}) => ({ id: 'r', status: 'running', createdAt: 1, config: { title: '登入流程' }, agents: {}, ...o });
+  // What happened between two states of one workflow.
+  const from = (a, b) => happened(a && newsIn(run(a)), newsIn(run(b)));
+  const asks = (id, o = {}) => ({ status: 'waiting_human', pending: { id, question: true, ...o } });
+  const cards = (...ids) => ({ approvals: ids.map((id) => ({ id })) });
+  assert.deepEqual(from({}, asks('q1')), ['question']);
+  assert.deepEqual(from(asks('q1'), asks('q1')), [], 'it still waits: said');
+  assert.deepEqual(from(asks('q1'), asks('q2')), ['question'], 'another question');
+  assert.deepEqual(from({}, asks('d1', { question: false })), ['decision']);
+  assert.deepEqual(from({}, cards('a')), ['approval']);
+  assert.deepEqual(from(cards('a'), cards('a', 'b')), ['approval']);
+  assert.deepEqual(from({}, cards('a', 'b')), ['approval'], 'two at one moment: said once');
+  // Another thing waits meanwhile: what waited before is not said again after it.
+  const both = { ...asks('q1'), ...cards('a') };
+  assert.deepEqual([from(cards('a'), both), from(both, cards('a'))], [['question'], []]);
+  // The agent gave up on the call: nobody waits. It asks for the same again: it does.
+  const left = { approvals: [{ id: 'a', abandoned: true }] };
+  assert.deepEqual([from({}, left), from(cards('a'), left), from(left, cards('a'))], [[], [], ['approval']]);
+  // Aivenue decides this one itself after a quota reset; not enough then, it is the user's again.
+  const auto = asks('d1', { question: false, auto: { at: 5, optionId: 'wait' } });
+  assert.deepEqual([from({}, auto), from(auto, asks('d1', { question: false }))], [[], ['decision']]);
+  for (const status of ['completed', 'incomplete', 'failed']) {
+    assert.deepEqual(from({}, { status, ...cards('a') }), [status]);
+    assert.deepEqual(from({ status }, { status }), []);
+    assert.deepEqual(from({}, { status, config: { dryRun: true } }), []);
+  }
+  for (const status of ['cancelled', 'interrupted', 'paused']) assert.deepEqual(from({}, { status }), [], status);
+  // A silent agent, once per turn of it; one that is over is history.
+  const agents = (o) => ({ agents: { x: { id: 'x', status: 'running', ...o } } });
+  assert.deepEqual([from(agents({}), agents({ stalledAt: 7 })), from(agents({ stalledAt: 7 }), agents({ stalledAt: 7 })), from(agents({ stalledAt: 7 }), agents({ stalledAt: 9 }))], [['stalled'], [], ['stalled']]);
+  assert.deepEqual(from({}, agents({ stalledAt: 7, status: 'cancelled' })), []);
+  // The object changes in place; the title is the conversation's; what was there at the start (a restart) is not news.
+  const old = run({ id: 'old', status: 'cancelled', agents: undefined, config: { title: '舊的' } });
+  const first = run({ id: 'one', status: 'completed' });
+  const second = run({ id: 'two', createdAt: 2, config: { title: '再加一個測試', threadId: 'one' } });
+  const runs = new Map([old, first, second].map((r) => [r.id, r]));
+  const news = noticer(runs);
+  assert.deepEqual([news(old), news(first), news(second)], [[], [], []]);
+  Object.assign(second, cards('a'));
+  assert.deepEqual(news(second), [{ id: 'two', threadId: 'one', title: '登入流程', kind: 'approval', text: '等你核准' }]);
+  assert.deepEqual(news(second), []);
+  // One made since then that failed before anybody looked.
+  const quick = run({ id: 'quick', status: 'failed' });
+  runs.set('quick', quick);
+  assert.deepEqual(news(quick).map((n) => n.text), ['失敗']);
+  // The setting: everything, only what is for the user to look at, nothing.
+  const kinds = ['question', 'approval', 'decision', 'stalled', 'completed', 'incomplete', 'failed'];
+  assert.deepEqual([undefined, 'all', 'waiting', 'off'].map((s) => kinds.filter((k) => mayNotify(s, k)).length), [7, 7, 4, 0]);
+  assert.ok(mayNotify('waiting', 'stalled'));
+});
+
+test('關閉前的提問：寫出幾個工作流在執行（自己等額度重置的也算），以及之後怎麼接續，照設定的語言；只有暫停或等你處理的不問', () => {
+  const { closeQuestion } = W.Attention;
+  const run = (status, o = {}) => ({ status, ...o });
+  const idle = [run('completed'), run('interrupted'), run('paused'), run('waiting_human', { pending: { id: 'd' } }), run('running', { approvals: [{ id: 'a' }] })];
+  assert.equal(closeQuestion(idle, true), undefined);
+  // The agent of this card went on without the answer: it is at work.
+  const busy = [...idle, run('running', { approvals: [{ id: 'a', abandoned: true }] }), run('waiting_human', { pending: { id: 'd', auto: { at: 1, optionId: 'x' } } })];
+  const q = closeQuestion(busy, true);
+  assert.equal(q.message, '還有 2 個工作流在執行');
+  assert.match(q.detail, /自己接續/);
+  assert.deepEqual(q.buttons, ['關閉', '取消']);
+  assert.match(closeQuestion(busy, false).detail, /按「接續」才會繼續/);
+  W.setLocale('en');
+  try {
+    assert.equal(closeQuestion([run('running')], true).message, '1 workflow is still running');
+    assert.deepEqual(closeQuestion(busy, false).buttons, ['Close', 'Cancel']);
+  } finally {
+    W.setLocale('zh-TW');
+  }
+});
+
+test('有沒有新版本：版本較高，或同一版的檔案在這個建置兩小時後才上傳（只看自己這種安裝檔）；測試版與草稿不算；一天最多問一次，兩邊共用；問不到就安靜地晚點再問', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-update-'));
+  const file = path.join(dir, 'update.json');
+  const HOUR = 3600_000;
+  const made = Date.UTC(2026, 10, 21, 9, 50);
+  const asked = [];
+  let answer;
+  const check = (o = {}) => {
+    const said = [];
+    const u = new W.UpdateCheck({ dataDir: dir, host: 'desktop', platform: 'win32', version: '0.4.3', build: '9432555-202611210950', on: () => true, tell: (x) => said.push(x), ask: async () => (asked.push(o.host ?? 'desktop'), answer()), afterMs: 1e8, ...o });
+    return Object.assign(u, { said });
+  };
+  const release = (tag, files = {}, o = {}) => () => ({ ok: true, json: async () => ({ tag_name: tag, assets: Object.entries(files).map(([name, at]) => ({ name, updated_at: new Date(at).toISOString() })), html_url: 'https://elsewhere.example', ...o }) });
+  /** What this Aivenue finds when GitHub answers `tag`, asked anew. */
+  const finds = async (tag, files, o, r) => {
+    fs.rmSync(file, { force: true });
+    answer = release(tag, files, r);
+    const u = check(o);
+    await u.look();
+    u.close();
+    const n = u.newer();
+    assert.deepEqual(u.said, n ? [n] : []);
+    return n && `${n.version}${n.rebuilt ? ' rebuilt' : ''}`;
+  };
+  try {
+    assert.equal(await finds('v0.4.4'), '0.4.4');
+    assert.equal(await finds('v0.10.0'), '0.10.0', 'numbers, not text');
+    assert.equal(await finds('v0.4.2'), null);
+    assert.equal(await finds('nightly'), null);
+    assert.equal(await finds('v0.5.0', {}, {}, { prerelease: true }), null);
+    assert.equal(await finds('v0.5.0', {}, {}, { draft: true }), null);
+    // The same version: its files were uploaded with this build, or are of a later one.
+    const files = { 'Aivenue-Setup-0.4.3.exe': made + HOUR, 'aivenue-vscode-0.4.3.vsix': made + 3 * HOUR, 'Aivenue-0.4.3-linux-x64.tar.gz': made + 300 * HOUR };
+    assert.equal(await finds('v0.4.3', files), null, 'only the other files are newer');
+    assert.equal(await finds('v0.4.3', files, { host: 'vscode' }), '0.4.3 rebuilt');
+    assert.equal(await finds('v0.4.3', files, { platform: 'linux' }), '0.4.3 rebuilt');
+    assert.equal(await finds('v0.4.3', { ...files, 'Aivenue-0.4.3-portable.exe': made + 2 * HOUR + 60_000 }), '0.4.3 rebuilt');
+    // Always the release page, whatever address came with the answer.
+    assert.equal(check().newer().url, 'https://github.com/oscasrhiah/aivenue/releases/latest');
+
+    // Once a day for the app and VS Code together; each judges the answer for itself.
+    asked.length = 0;
+    await finds('v0.4.4');
+    const vs = check({ host: 'vscode', version: '0.4.4' });
+    await vs.look();
+    assert.deepEqual([asked.length, vs.newer()], [1, null]);
+    const day = (ago) => fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), askedAt: Date.now() - ago }));
+    day(25 * HOUR);
+    // A hub without a shell (the page in a browser, the acceptance checks, whose builds look like a release's) never asks.
+    const plain = check({ host: 'browser' });
+    await plain.look();
+    assert.deepEqual([asked.includes('browser'), plain.newer()], [false, null]);
+    // GitHub cannot be reached: silent, what is known stays, and it is asked again the next time. An answer that says nothing counts.
+    answer = () => { throw new Error('offline'); };
+    const app = check();
+    await app.look();
+    assert.deepEqual([asked.length, app.newer().version, app.said], [2, '0.4.4', []]);
+    answer = () => ({ ok: false });
+    await app.look();
+    await app.look();
+    assert.deepEqual([asked.length, app.newer().version], [3, '0.4.4']);
+    // Off: nothing is asked and nothing is shown.
+    day(25 * HOUR);
+    let on = true;
+    const off = check({ on: () => on });
+    on = false;
+    await off.look();
+    assert.deepEqual([asked.length, off.newer(), off.said], [3, null, [null]]);
+    // Not made for a release: never.
+    for (const o of [{ build: 'dev' }, { build: 'local-202611210950' }, { version: 'test' }, { build: 'show' }]) await check(o).look();
+    assert.equal(asked.length, 3);
+    // A damaged file is as good as none.
+    for (const bad of ['{"askedAt', '[]', 'null', '{"version":7,"files":"x"}', '{"version":"0.4.3","files":[null]}']) {
+      fs.writeFileSync(file, bad);
+      assert.equal(check().newer(), null, bad);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('☰ 的數字：等你處理（含等你核准）和一天內失敗的對話一起算，名稱分開說；更早的失敗不算；沒有就只說「對話紀錄」', () => {
   const zh = (z) => z;
   const now = 10 * W.RECENT_FAILURE_MS;
@@ -5893,6 +6052,26 @@ test('工作面板的檔案：看差異時和最後改它的那則訊息比；�
   // Taken back with 還原: as it was before that message, so only what an earlier one did to it is listed.
   const back = (path, status) => ({ ...file(path, status), restore: 'done' });
   assert.deepEqual(W.workItems([run('m1', [file('a.ts', 'modified'), back('b.ts', 'added')]), run('m2', [back('a.ts', 'modified'), back('c.ts', 'deleted')])]).files.map((f) => [f.path, f.run]), [['a.ts', 'm1']]);
+});
+
+test('agent 沒有動靜：執行中 3 分鐘沒有回報就寫出幾分鐘，放在最後一個動作前面；在等條件、等你核准或暫停時不寫，還沒回報過就從開始算', () => {
+  const zh = (z) => z;
+  const now = Date.now();
+  const min = (n) => now - n * 60_000 - 5_000;
+  const a = { id: 'a', status: 'running', startedAt: min(30), lastEventAt: min(4), activity: '▶ npm test' };
+  const run = { status: 'running' };
+  assert.equal(W.quietText(zh, run, a), '4 分鐘沒有動靜');
+  assert.equal(W.doingNow(zh, run, a), '4 分鐘沒有動靜 · npm test');
+  assert.equal(W.doingNow(zh, run, { ...a, activity: undefined }), '4 分鐘沒有動靜');
+  assert.equal(W.quietText((_z, en) => en, run, a), 'No activity for 4 min');
+  assert.equal(W.quietText(zh, run, { ...a, lastEventAt: min(2) }), '');
+  assert.equal(W.quietText(zh, run, { ...a, lastEventAt: undefined }), '30 分鐘沒有動靜');
+  assert.equal(W.quietText(zh, run, { ...a, waiting: '等「盤點」回覆' }), '');
+  assert.equal(W.quietText(zh, { status: 'paused' }, a), '');
+  assert.equal(W.quietText(zh, { ...run, approvals: [{ agentId: 'a' }] }, a), '');
+  // A card nobody waits for any more holds nobody up.
+  assert.equal(W.quietText(zh, { ...run, approvals: [{ agentId: 'a', abandoned: true }, { agentId: 'b' }] }, a), '4 分鐘沒有動靜');
+  for (const status of ['queued', 'paused', 'completed', 'cancelled']) assert.equal(W.quietText(zh, run, { ...a, status }), '', status);
 });
 
 test('工作面板的 agent：卡在你這邊時說明在等什麼，不寫正在處理', () => {

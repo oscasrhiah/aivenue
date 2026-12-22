@@ -465,6 +465,15 @@ p {
   flex: 1;
 }
 
+/* A newer version: a line of its own over 設定. */
+.side-bottom:has(.side-link + .side-link) {
+  flex-wrap: wrap;
+}
+
+.side-bottom .side-link:has(+ .side-link) {
+  flex-basis: 100%;
+}
+
 /* The hub connection (App.tsx): nothing while it is open; a thin strip under the top bar on every page while it
    reconnects. The element stays (empty, no height) so its words are read out when they appear. */
 .conn.shown {
@@ -7920,6 +7929,15 @@ label > input[type="radio"] {
   color: var(--accent-text);
 }
 
+/* It ended while nobody looked: a dot until it is opened. */
+.side-dot {
+  width: 8px;
+  height: 8px;
+  flex-shrink: 0;
+  border-radius: var(--r-full);
+  background: var(--accent-text);
+}
+
 /* On the open row's tint, a state word takes a little of the text colour so it stays at 4.5:1. */
 .side-item.active .side-state.warn {
   color: color-mix(in srgb, var(--warn) 85%, var(--text));
@@ -9144,6 +9162,15 @@ label > input[type="radio"] {
   white-space: nowrap;
 }
 
+/* A newer version, beside this one's (a link in the text, not a page of the list it stands in). */
+.build-info a {
+  display: inline-block;
+  min-height: 0;
+  padding: 0;
+  color: var(--accent-text);
+  font-size: inherit;
+}
+
 /* Wide, the build sits quietly at the bottom of the side list; narrow (see below), at the end of the page. */
 .settings-body > .body-build {
   display: none;
@@ -9877,6 +9904,7 @@ label > input[type="radio"] {
   }
 
   .am-dot,
+  .side-dot,
   .menu-badge,
   .mark,
   .swatch,
