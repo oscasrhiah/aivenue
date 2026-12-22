@@ -6,12 +6,12 @@ import * as path from 'node:path';
 
 /**
  * Write a file whole or not at all: to a temporary one beside it, onto the disk, then renamed over it. Cut off at any
- * point (a crash, the power), the file is the old one or the new one.
+ * point (a crash, the power), the file is the old one or the new one. `mode`: its permissions, else those it has now.
  */
 export function writeAtomic(file: string, text: string, mode?: number) {
   const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
   try {
-    const fd = fs.openSync(tmp, 'w', mode);
+    const fd = fs.openSync(tmp, 'w', mode ?? fs.statSync(file, { throwIfNoEntry: false })?.mode);
     try {
       fs.writeFileSync(fd, text);
       fs.fsyncSync(fd);

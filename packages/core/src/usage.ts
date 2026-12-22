@@ -64,12 +64,17 @@ export function quotaWindowName(w: Pick<QuotaWindow, 'minutes' | 'label'>): stri
 /** Messages CLIs print when a plan/rate limit is reached. */
 export const LIMIT_PATTERN = /usage limit|rate[ _-]?limit|quota|429|resource[_ ]exhausted|too many requests|limit reached|exceeded your|額度|配額/i;
 
+/** What is counted is saved a second later, together. */
+const SAVE_MS = 1000;
+
 /** Tracks token usage of every agent run (per provider, per day) plus limit hits and official quotas. */
 export class UsageTracker {
   private file: SharedJson<Stored>;
   /** What this hub counted since it last saved. The other hub counts into the same file: this is added to it, never written over it. */
   private added = none();
   private timer?: NodeJS.Timeout;
+  /** Until the next save: longer after one that was refused, so that waiting for a lock somebody keeps does not hold up everything else each second. */
+  private wait = SAVE_MS;
   private official = new Map<string, { value: ProviderUsage['official']; readAt: number; error?: string }>();
   /** Reads Antigravity's quota from Google once the user connected an account. */
   antigravity?: AntigravityQuota;
@@ -134,7 +139,7 @@ export class UsageTracker {
     this.timer ??= setTimeout(() => {
       this.flush();
       this.onChange();
-    }, 1000);
+    }, this.wait);
   }
 
   /** Save what is counted and not saved yet (also when the hub closes). */
@@ -145,8 +150,10 @@ export class UsageTracker {
     try {
       this.file.change((latest) => count(latest, this.added));
       this.added = none();
+      this.wait = SAVE_MS;
     } catch {
       // The other hub was saving, or the folder cannot be written: kept, and added with what is counted next.
+      this.wait = 60 * SAVE_MS;
     }
   }
 

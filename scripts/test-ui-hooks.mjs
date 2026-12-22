@@ -529,6 +529,58 @@ test('執行中設定檔壞掉：用這一邊記得的內容補回來，壞檔�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('用量檔被另一個程序一直鎖著：這一邊不會每秒都卡住等鎖；數字留在記憶體，鎖放開後一起存進去', { exclusive: true }, async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { spawn } = await import('node:child_process');
+  const { UsageTracker } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-usage-lock-'));
+  const usage = new UsageTracker(dir, () => undefined);
+  const lock = path.join(dir, 'usage.json.lock');
+  const holder = spawn(process.execPath, ['-e', `
+    const fs = require('fs'), os = require('os');
+    fs.writeFileSync(${JSON.stringify(lock)}, JSON.stringify({ pid: process.pid, started: Math.round(Date.now() - process.uptime() * 1000), host: os.hostname(), token: 'holder' }), { flag: 'wx' });
+    process.stdout.write('held');
+    setTimeout(() => {}, 60000);`], { stdio: ['ignore', 'pipe', 'ignore'] });
+  // How long this process was stuck: a timer every 50 ms notices.
+  let stuck = 0;
+  let last = Date.now();
+  const beat = setInterval(() => {
+    stuck += Math.max(0, Date.now() - last - 200);
+    last = Date.now();
+    usage.recordRun('tool');
+  }, 50);
+  try {
+    await new Promise((r) => holder.stdout.once('data', r));
+    await new Promise((r) => setTimeout(r, 9000));
+    assert.ok(stuck > 1000 && stuck < 4500, `waited for the lock once, not every second (${stuck} ms)`);
+  } finally {
+    clearInterval(beat);
+    holder.kill();
+    await new Promise((r) => holder.once('exit', r));
+  }
+  const shown = usage.cachedSummary([{ id: 'tool' }])[0].today.runs;
+  usage.flush();
+  assert.equal(new UsageTracker(dir, () => undefined).cachedSummary([{ id: 'tool' }])[0].today.runs, shown);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Linux：你自己收緊過權限的設定檔（chmod 600），存檔後仍是那個權限', { skip: process.platform === 'win32' && 'Windows has no such permissions' }, async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { ProviderRegistry, secrets } = await sharedStores();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-mode-'));
+  const file = path.join(dir, 'providers.json');
+  const registry = new ProviderRegistry(dir, secrets(), () => undefined);
+  registry.upsert(TOOL);
+  fs.chmodSync(file, 0o600);
+  registry.setQuotaCap('tool', '300:', 50);
+  assert.equal((fs.statSync(file).mode & 0o777).toString(8), '600');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('VS Code 背景服務換了連接埠：頁面不重新載入，直接連到新位址；等待中的呼叫重送過去；舊的重連計時不會多開一條連線', async () => {
   const { api, sockets, posted, fromExtension } = standInHub({ r1: { id: 'r1', config: { title: 'kept' } } }, { vscode: true });
   await tick();
