@@ -3966,6 +3966,24 @@ test('按「退回修改」或「再進行 2 輪」時寫的話：作者、審�
     }
   }
 
+  // Words that begin like others: both are told.
+  {
+    const { orch, cwd } = setup();
+    const prompts = [];
+    fakeAgents(orch, { executor: [{ error: 'boom' }, async (o, secret, x) => (prompts.push(x.prompt), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))] });
+    const id = orch.start(config(cwd, { verify: undefined, plan: { ...stage({}), enabled: false }, implement: stage({ reviewer: null, humanGate: true }) })).id;
+    const r = await waitPending(orch, id);
+    orch.decide(id, r.pending.id, 'retry', '用 SQLite');
+    await until(() => prompts.length && r.pending);
+    orch.decide(id, r.pending.id, 'revise', '用 SQLite 的 WAL 模式');
+    await until(() => prompts.length === 2 && r.pending);
+    orch.decide(id, r.pending.id, 'continue');
+    assert.equal((await settle(orch, id)).status, 'completed', r.error);
+    assert.match(prompts[1], /USER FEEDBACK:\n用 SQLite 的 WAL 模式\n/);
+    assert.equal(prompts[1].split('用 SQLite 的 WAL 模式').length, 2);
+    assert.match(prompts[1], /\] 用 SQLite\n/, 'the earlier ones');
+  }
+
   // Planning switched off once the planner had begun with them: it hands in nothing, the implementer goes on.
   for (const contextSharing of ['on_demand', 'summary']) {
     const { orch, cwd } = setup();

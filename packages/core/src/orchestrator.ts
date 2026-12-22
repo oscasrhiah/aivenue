@@ -5159,7 +5159,7 @@ export class Orchestrator {
       const sharedParts = { kept: [] as { key: string; text: string }[], cut: [] as { key: string; chars: number }[] };
       // The user's words do not come once more with the shared context: neither those, nor what an earlier turn's had.
       const before = seenKey && !recapIds ? this.sharedSeen.get(seenKey) : undefined;
-      const here = (text: string) => prompt.includes(`USER NOTE: ${text}`) || prompt.includes(`USER FEEDBACK:\n${text}`) || heard.some((h) => `\n${h}\n`.includes(`\n${text}\n`));
+      const here = (text: string) => ['USER NOTE: ', 'USER FEEDBACK:\n'].some((x) => `${prompt}\n`.includes(`${x}${text}\n`)) || heard.some((h) => `\n${h}\n`.includes(`\n${text}\n`));
       const isNew = (x: { text: string; ts: number }) => !(before && x.ts <= before) && !here(x.text);
       // (What they wrote as they sent a round back is among the notes, too.)
       const once = (s: StageRun): StageRun => ({ ...s, rounds: s.rounds.map((x) => (x.userFeedback && (here(x.userFeedback) || run.notes?.some((n) => n.agentId === 'user' && n.text === x.userFeedback)) ? { ...x, userFeedback: undefined } : x)) });
