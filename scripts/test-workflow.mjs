@@ -5014,10 +5014,14 @@ test('對話清單的日期標題：今天、昨天、過去 7 天之後依月�
   assert.deepEqual([at(2026, 10, 30), at(2025, 11, 31)].map(en), ['November', 'December 2025']);
 });
 
-test('篩選對話：每個詞都要出現在標題或資料夾裡，不分大小寫與斜線方向；多數資料夾共有的家目錄開頭不算，貼上路徑時才算', () => {
+test('篩選對話：每個詞都要出現在標題或資料夾裡，不分大小寫與斜線方向；多數資料夾共有的家目錄開頭不算，貼上路徑時才算，前後的引號和最後的斜線不影響', () => {
   const w = { title: '修正 CSV 匯入的編碼', cwd: 'C:\\Users\\Ann Lee\\work\\Billing' };
   const fits = (f, x = w) => W.matchesFilter(x, f);
   for (const f of ['', '  ', 'csv', '編碼 csv', 'billing', 'csv　BILLING', 'work/bill', 'C:\\Users\\Ann Lee\\work', 'c:/users/ann lee/work/billing']) assert.equal(fits(f), true, f);
+  // As it is copied: in quotes, or with the slash at its end.
+  for (const f of ['"C:\\Users\\Ann Lee\\work\\Billing"', 'C:\\Users\\Ann Lee\\work\\Billing\\', "'c:/users/ann lee/work/'", '"work\\billing\\" csv']) assert.equal(fits(f), true, f);
+  assert.equal(fits('/work/bill/'), false, 'a whole name, with its slash');
+  assert.equal(fits("don't", { title: "Don't cache" }), true);
   for (const f of ['pdf', 'csv pdf', 'users', 'ann', 'D:\\work']) assert.equal(fits(f), false, f);
   assert.equal(fits('home', { title: 'x', cwd: '/home/ann/csv' }), false, 'every folder on Linux starts with /home');
   assert.equal(fits('home', { title: 'Home page', cwd: '/home/ann/csv' }), true);
