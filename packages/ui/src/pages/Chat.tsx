@@ -31,9 +31,21 @@ import { cx, duration, folderName, fullTime, modelLabel, msgTime, providerName, 
 import { Markdown } from '../components/Markdown';
 import { CopyButton } from '../components/CopyButton';
 import { headClickToggles, isFolded, previewLine, setFolded } from '../finalFold';
+import { answered, attach, dropUnsent, keepAnswer, keepUnsent, NEW_CHAT, sent, takeOut, useUnsent, type Pending } from '../unsent';
 import { ask } from '../components/Ask';
 import { RememberButton } from '../components/Memory';
 import { MsgTime } from '../components/MsgTime';
+
+const discard = (attachment: Attachment) => void hub.call('attachments.discard', { attachment }).catch(() => undefined);
+// A conversation deleted, here or in another window: what was written for it and not sent goes with it.
+hub.on('deleted', (d: { id?: string }) => d?.id && dropUnsent(d.id, discard));
+
+/** Whether the last thing the user did was a tap on the screen (not a click, not a key). */
+let tapped = false;
+for (const ev of ['pointerdown', 'keydown']) window.addEventListener(ev, (e) => (tapped = (e as PointerEvent).pointerType === 'touch'), true);
+
+/** The conversation a workflow belongs to: what is written for it is kept by this, the same for each of its messages. */
+const threadOf = (run: WorkflowRun) => run.config.threadId ?? run.id;
 
 type Item = { ts: number; key: string } & ({ type: 'user'; text: string; midRun?: boolean; files?: Attachment[]; delivered?: number; replies?: Reply[]; planUpdated?: boolean } | { type: 'agent'; agent: AgentRunInfo } | { type: 'divider'; line: ChatLine });
 
@@ -302,16 +314,19 @@ function EarlierMessage({ run, before, providers, onImage }: { run: WorkflowRun;
 
 /**
  * An agent's question (ask_user): pick one of its answers, or "Other" to write your own; either way the box takes what
- * to add (a condition, a detail). Nothing is sent until "Send the answer" (or Ctrl+Enter in the box).
+ * to add (a condition, a detail). Nothing is sent until "Send the answer" (or Ctrl+Enter in the box); until then it is
+ * kept, also while other pages are looked at.
  */
-function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
+export function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   const t = useT();
   const answers = d.options.filter((o) => o.id === 'answer' || o.id.startsWith('answer:'));
   const actions = d.options.filter((o) => !answers.includes(o));
   // The agent gave no answers to pick from: only the box.
   const freeOnly = answers.length === 1 && answers[0].id === 'answer';
-  const [picked, setPicked] = useState<string | undefined>(freeOnly ? 'answer' : undefined);
-  const [text, setText] = useState('');
+  const begun = useUnsent(threadOf(run), (u) => (u.answer?.id === d.id ? u.answer : undefined));
+  const picked = begun?.picked ?? (freeOnly ? 'answer' : undefined);
+  const text = begun?.text ?? '';
+  const keep = (change: { picked?: string; text?: string }) => keepAnswer(threadOf(run), d.id, change);
   const [error, setError] = useState<string>();
   const [sending, setSending] = useState(false);
   const own = picked === 'answer';
@@ -319,10 +334,13 @@ function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   const send = (optionId: string, value: string) => {
     setSending(true);
     setError(undefined);
-    hub.call('workflows.decide', { id: run.id, decisionId: d.id, optionId, text: value }).catch((e) => {
-      setError(e.message);
-      setSending(false);
-    });
+    hub.call('workflows.decide', { id: run.id, decisionId: d.id, optionId, text: value }).then(
+      () => answered(threadOf(run), d.id),
+      (e) => {
+        setError(e.message);
+        setSending(false);
+      },
+    );
   };
   const submit = () => {
     if (ready) send(picked!, text);
@@ -337,7 +355,7 @@ function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
         <div className="answer-choices" role="radiogroup" aria-labelledby={qid}>
           {answers.map((o) => (
             <label key={o.id} className={cx('answer-choice', picked === o.id && 'on', o.id === 'answer' && 'own')}>
-              <input type="radio" name={qid} value={o.id} aria-label={o.label} checked={picked === o.id} onChange={() => setPicked(o.id)} />
+              <input type="radio" name={qid} value={o.id} aria-label={o.label} checked={picked === o.id} onChange={() => keep({ picked: o.id })} />
               <span>{o.label}</span>
             </label>
           ))}
@@ -348,11 +366,8 @@ function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
         aria-label={own ? t('你的回答', 'Your answer') : t('補充說明', 'Anything to add')}
         placeholder={own ? t('寫下你的回答，必填', 'Write your answer, required') : t('補充說明或額外條件，選填', 'Anything to add, such as a condition, optional')}
         value={text}
-        onChange={(e) => {
-          setText(e.target.value);
-          // Writing before picking anything: an answer of your own.
-          if (!picked && e.target.value.trim()) setPicked('answer');
-        }}
+        // Writing before picking anything: an answer of your own.
+        onChange={(e) => keep({ text: e.target.value, ...(!picked && e.target.value.trim() ? { picked: 'answer' } : {}) })}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
             e.preventDefault();
@@ -384,23 +399,31 @@ function Question({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   );
 }
 
-function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
+export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   const t = useT();
-  const [text, setText] = useState('');
+  const begun = useUnsent(threadOf(run), (u) => (u.answer?.id === d.id ? u.answer : undefined));
+  const text = begun?.text ?? '';
+  const keep = (change: { picked?: string; text?: string; num?: string }) => keepAnswer(threadOf(run), d.id, change);
   const [error, setError] = useState<string>();
   const providers = useProviders();
   const usage = useUsage();
-  const choose = (optionId: string, value = text) => hub.call('workflows.decide', { id: run.id, decisionId: d.id, optionId, text: value }).catch((e) => setError(e.message));
-  // An option that takes a number (e.g. a new usage cap): its box opens beside the button.
-  const [entering, setEntering] = useState<string>();
-  const [num, setNum] = useState('');
+  const choose = (optionId: string, value = text) =>
+    hub.call('workflows.decide', { id: run.id, decisionId: d.id, optionId, text: value }).then(
+      () => answered(threadOf(run), d.id),
+      (e) => setError(e.message),
+    );
+  // An option that takes a number (e.g. a new usage cap): its box opens beside the button, and takes the focus then
+  // (not when the page is opened again with the number begun).
+  const entering = begun?.picked;
+  const num = begun?.num ?? '';
+  const [opened, setOpened] = useState(false);
   // "Use … instead": one button per tool, its accounts in a menu with the quota each has left.
   const switches = d.options.filter((o) => o.id.startsWith('switch:'));
   const at = d.options.findIndex((o) => o.id.startsWith('switch:'));
   return (
     <div className="decision">
       <div className="decision-q">{d.message}</div>
-      {d.allowText && <textarea rows={2} placeholder={t('給 agent 的意見，選填', 'A note for the agent, optional')} value={text} onChange={(e) => setText(e.target.value)} />}
+      {d.allowText && <textarea rows={2} placeholder={t('給 agent 的意見，選填', 'A note for the agent, optional')} value={text} onChange={(e) => keep({ text: e.target.value })} />}
       <div className="row gap wrap">
         {d.options.map((o, i) =>
           o.id.startsWith('switch:') ? (
@@ -410,8 +433,8 @@ function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
               <button
                 className={cx('btn', i === 0 && 'primary', entering === o.id && 'active')}
                 onClick={() => {
-                  setEntering(entering === o.id ? undefined : o.id);
-                  setNum(String(o.input!.value ?? ''));
+                  setOpened(true);
+                  keep({ picked: entering === o.id ? undefined : o.id, num: String(o.input!.value ?? '') });
                 }}
               >
                 {o.label}
@@ -427,7 +450,7 @@ function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
                     choose(o.id, [num, text.trim()].filter(Boolean).join('\n'));
                   }}
                 >
-                  <input type="number" className="choice-num" autoFocus min={o.input.min} max={o.input.max} value={num} onChange={(e) => setNum(e.target.value)} aria-label={o.label} />
+                  <input type="number" className="choice-num" autoFocus={opened} min={o.input.min} max={o.input.max} value={num} onChange={(e) => keep({ num: e.target.value })} aria-label={o.label} />
                   {o.input.suffix && <span className="muted">{o.input.suffix}</span>}
                   <button type="submit" className="btn primary">
                     {t('確定', 'OK')}
@@ -456,8 +479,6 @@ function missingProviders(cfg: RoleDraft, providers: ProviderInfo[]): string[] {
   }
   return [...used].filter((id) => providers.find((p) => p.spec.id === id)?.auth.state !== 'logged_in').map((id) => providerName(providers, id));
 }
-
-type Pending = { key: string; name: string; size: number; status: 'uploading' | 'ready' | 'error'; att?: Attachment; preview?: string; error?: string };
 
 const fmtSize = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 const isImg = (name: string) => /\.(png|jpe?g|gif|webp|bmp)$/i.test(name);
@@ -536,7 +557,9 @@ function compatWarnings(t: ReturnType<typeof useT>, files: Attachment[], targets
 
 const KIND_ICON: Record<string, LucideIcon> = { image: ImageIcon, 'image-other': ImageIcon, pdf: FileText, office: FileSpreadsheet, 'legacy-office': FileText, notebook: NotebookPen, archive: FileArchive, audio: FileAudio, video: FileVideo, text: FileText, binary: File };
 
-function Composer({
+export function Composer({
+  draftKey,
+  focusOnOpen,
   draft,
   providers,
   disabled,
@@ -558,6 +581,10 @@ function Composer({
   unassigned,
   extra,
 }: {
+  /** Where its text and files are kept until they are sent (unsent.ts). */
+  draftKey: string;
+  /** The page opened to write in it (a new chat): the cursor goes into the box. */
+  focusOnOpen?: boolean;
   draft: RoleDraft;
   providers: ProviderInfo[];
   disabled: boolean;
@@ -581,13 +608,13 @@ function Composer({
   /** Nothing can be assigned (no provider signed in): the roles summary says so instead of naming providers. */
   unassigned?: boolean;
   /** Resume; what the user typed meanwhile is passed to the agents. */
-  onResume?: (note: string) => void;
+  onResume?: (note: string) => Promise<boolean>;
   /** While agents work: hand a message (and files) to them right away. */
   onSay?: (text: string, attachments: Attachment[]) => Promise<boolean>;
 }) {
   const t = useT();
-  const [text, setText] = useState('');
-  const [files, setFiles] = useState<Pending[]>([]);
+  const text = useUnsent(draftKey, (u) => u.text);
+  const files = useUnsent(draftKey, (u) => u.files);
   const [dragging, setDragging] = useState(false);
   // The send button's right-click menu (a shortcut to stopping the workflow), above the button: a menu by the keyboard
   // too (Esc or Tab closes it and the focus goes back to the button); a click outside closes it.
@@ -628,29 +655,24 @@ function Composer({
     ro.observe(el);
     return () => ro.disconnect();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const el = ref.current;
+    // Not when a tap opened it (the screen's keyboard would come up), nor in a window one is not working in (VS Code's
+    // side bar opening while one types in the editor).
+    if (!focusOnOpen || !el || tapped || !document.hasFocus()) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const update = (key: string, patch: Partial<Pending>) => setFiles((cur) => cur.map((f) => (f.key === key ? { ...f, ...patch } : f)));
-  const addFiles = (list: FileList | File[]) => {
-    for (const file of Array.from(list)) {
-      const key = Math.random().toString(36).slice(2);
-      const name = file.name || `pasted-${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}.png`;
-      const preview = file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined;
-      setFiles((cur) => [...cur, { key, name, size: file.size, status: 'uploading', preview }]);
-      readBase64(file)
-        .then((data) => hub.call<Attachment>('attachments.upload', { name, mime: file.type, data }))
-        .then((att) => update(key, { status: 'ready', att, name: att.name }))
-        .catch((e) => update(key, { status: 'error', error: e.message }));
-    }
-  };
+  const addFiles = (list: FileList | File[]) => attach(draftKey, Array.from(list), async (file, name) => hub.call<Attachment>('attachments.upload', { name, mime: file.type, data: await readBase64(file) }), discard);
   const pick = async () => {
     if (!canPickFiles) return input.current?.click();
     const atts = await hub.call<Attachment[]>('attachments.pick').catch(() => []);
-    setFiles((cur) => [...cur, ...atts.map((att) => ({ key: Math.random().toString(36).slice(2), name: att.name, size: att.size, status: 'ready' as const, att }))]);
+    keepUnsent(draftKey, (u) => ({ files: [...u.files, ...atts.map((att) => ({ key: Math.random().toString(36).slice(2), name: att.name, size: att.size, status: 'ready' as const, att }))] }));
   };
   const remove = (f: Pending) => {
-    if (f.att) void hub.call('attachments.discard', { attachment: f.att });
-    if (f.preview) URL.revokeObjectURL(f.preview);
-    setFiles((cur) => cur.filter((x) => x.key !== f.key));
+    if (f.att) discard(f.att);
+    takeOut(draftKey, [f]);
   };
 
   // Model lists of the roles' providers, for what each model can read (only while files are attached).
@@ -669,26 +691,20 @@ function Composer({
     const ready = files.filter((f) => f.status === 'ready' && f.att).map((f) => f.att!);
     if (runState === 'running' && onSay) {
       if (uploading || (!text.trim() && !ready.length)) return;
-      if (await onSay(text.trim(), ready)) {
-        files.forEach((f) => f.preview && URL.revokeObjectURL(f.preview));
-        setText('');
-        setFiles([]);
-      }
+      if (await onSay(text.trim(), ready)) sent(draftKey, text, files);
       return;
     }
     // Paused: Enter does what the ▶ button does (resume, with what was typed), not start a second message on this chat.
     if (runState === 'paused' && onResume) {
-      if (!text.trim()) return;
-      onResume(text.trim());
-      setText('');
+      if (text.trim()) await resume();
       return;
     }
     if (!text.trim() || disabled || busy || uploading) return;
-    if (await onSend(text.trim(), ready)) {
-      files.forEach((f) => f.preview && URL.revokeObjectURL(f.preview));
-      setText('');
-      setFiles([]);
-    }
+    if (await onSend(text.trim(), ready)) sent(draftKey, text, files);
+  };
+  // (Files stay in the box: they go with the next message.)
+  const resume = async () => {
+    if (await onResume?.(text.trim())) sent(draftKey, text);
   };
 
   return (
@@ -733,7 +749,7 @@ function Composer({
         disabled={disabled}
         placeholder={placeholder}
         value={text}
-        onChange={(e) => setText(e.target.value)}
+        onChange={(e) => keepUnsent(draftKey, () => ({ text: e.target.value }))}
         onPaste={(e) => {
           if (e.clipboardData.files.length) {
             e.preventDefault();
@@ -788,10 +804,7 @@ function Composer({
         ) : runState === 'paused' ? (
           <button
             className="send resume"
-            onClick={() => {
-              onResume?.(text.trim());
-              setText('');
-            }}
+            onClick={() => void resume()}
             title={text.trim() ? t('繼續，並把輸入的內容交給 agent', 'Resume and pass what you typed to the agents') : t('繼續', 'Resume')}
             aria-label={t('繼續', 'Resume')}
           >
@@ -1205,7 +1218,10 @@ export function Chat({ id }: { id?: string }) {
   const [draft, setDraft] = useState<RoleDraft | null>(null);
   const [rolesOpen, setRolesOpen] = useState(false);
   const [error, setError] = useState<string>();
-  const [sending, setSending] = useState(false);
+  // What is written here and not sent is kept by the conversation (its next message is another page). By `id`, not by
+  // whether the workflow is there: until an existing conversation is loaded it is not the new-chat page.
+  const draftKey = id ? threadKey || id : NEW_CHAT;
+  const sending = useUnsent(draftKey, (u) => !!u.sending);
   const [lightbox, setLightbox] = useState<string>();
   const [agentMap, setAgentMap] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
@@ -1412,11 +1428,11 @@ export function Chat({ id }: { id?: string }) {
       }, 50);
       return false;
     }
-    setSending(true);
+    keepUnsent(draftKey, () => ({ sending: true }));
     try {
       const checks = await hub.call<PreflightItem[]>('workflows.preflight', { config }).catch(() => [] as PreflightItem[]);
       if (checks.some((c) => c.level === 'error' || c.ask)) {
-        // The page was left while it was checked: nobody to ask, so it is not sent.
+        // The page was left while it was checked: nobody to ask, so it is not sent (what was written is kept).
         if (!here.current) return false;
         const go = await new Promise<boolean>((resolve) => setPre({ items: checks, decide: resolve }));
         setPre(undefined);
@@ -1432,7 +1448,7 @@ export function Chat({ id }: { id?: string }) {
       setError((e as Error).message);
       return false;
     } finally {
-      setSending(false);
+      keepUnsent(draftKey, () => ({ sending: false }));
     }
   };
 
@@ -1531,6 +1547,8 @@ export function Chat({ id }: { id?: string }) {
       )}
       {!run && !noProvider && preview.error && <div className="note warn">{preview.error}</div>}
       <Composer
+        draftKey={draftKey}
+        focusOnOpen={!id}
         draft={shown}
         providers={providers}
         preview={run ? undefined : preview.result}
@@ -1543,7 +1561,14 @@ export function Chat({ id }: { id?: string }) {
         onPause={() => run && hub.call('workflows.pause', { id: run.id }).catch((e) => setError((e as Error).message))}
         onStop={() => void stopRun()}
         unassigned={unassigned}
-        onResume={(note) => run && hub.call('workflows.resume', { id: run.id, note }).catch((e) => setError((e as Error).message))}
+        onResume={(note) =>
+          run
+            ? hub.call('workflows.resume', { id: run.id, note }).then(
+                () => true,
+                (e) => (setError((e as Error).message), false),
+              )
+            : Promise.resolve(false)
+        }
         onSay={(text, attachments) =>
           run
             ? hub.call('workflows.say', { id: run.id, text, attachments }).then(

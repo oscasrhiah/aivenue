@@ -244,12 +244,13 @@ const watchUsage = (fn: () => void) => {
   return () => usageListeners.delete(fn);
 };
 
-export function useUsage(): ProviderUsage[] {
-  return useSyncExternalStore(watchUsage, () => usage);
-}
+const usageNow = () => usage;
+const quotasNow = () => quotas;
+
+export const useUsage = (): ProviderUsage[] => useSyncExternalStore(watchUsage, usageNow, usageNow);
 
 /** Changes when an account's quota does (not with every token counted): for what depends on it, such as who auto assignment picks. */
-export const useQuotas = () => useSyncExternalStore(watchUsage, () => quotas);
+export const useQuotas = () => useSyncExternalStore(watchUsage, quotasNow, quotasNow);
 
 export function useCapabilities(): { config: CapabilitiesConfig; skills: SkillInfo[]; projectSkills?: ProjectSkillInfo[] } {
   return useSynced('capabilities.get', undefined, 'capabilities', { config: { mcpServers: [], instructions: {}, skills: {} }, skills: [] as SkillInfo[], projectSkills: [] as ProjectSkillInfo[] })[0];

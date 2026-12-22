@@ -1,0 +1,88 @@
+/**
+ * What is written and not sent yet: the message box's text and files, and the answer begun to a question or a decision.
+ * A page is built anew each time another one was looked at; this is kept beside the pages while the app runs, so coming
+ * back shows it again. Never saved (someone may have pasted a key): closing or reloading the window loses it.
+ */
+import { useSyncExternalStore } from 'react';
+import type { Attachment } from '../../core/src/types';
+
+/** A file in the message box. `preview`: a picture's address in this page, let go when the file leaves the box. */
+export type Pending = { key: string; name: string; size: number; status: 'uploading' | 'ready' | 'error'; att?: Attachment; preview?: string; error?: string };
+
+export interface Unsent {
+  text: string;
+  files: Pending[];
+  /** On its way (the checks before a start take a moment): coming back meanwhile does not offer to send it again. */
+  sending?: boolean;
+  /** The answer begun to the conversation's open question or decision (there is one at a time), by its id. */
+  answer?: { id: string; picked?: string; text?: string; num?: string };
+}
+
+/** The new-chat page's place; a conversation's is its thread id, the same for each of its messages. */
+export const NEW_CHAT = 'new';
+
+const NOTHING: Unsent = { text: '', files: [] };
+const kept = new Map<string, Unsent>();
+const readers = new Set<() => void>();
+
+export const unsentOf = (key: string): Unsent => kept.get(key) ?? NOTHING;
+
+export function keepUnsent(key: string, change: (now: Unsent) => Partial<Unsent>) {
+  kept.set(key, { ...unsentOf(key), ...change(unsentOf(key)) });
+  readers.forEach((f) => f());
+}
+
+const watch = (f: () => void) => {
+  readers.add(f);
+  return () => readers.delete(f);
+};
+
+/** One part of what is kept, live: whoever shows the text is drawn again as it is written, not the whole conversation. */
+export function useUnsent<V>(key: string, part: (u: Unsent) => V): V {
+  const now = () => part(unsentOf(key));
+  return useSyncExternalStore(watch, now, now);
+}
+
+/** These files leave the box, with their preview pictures. */
+export function takeOut(key: string, files: Pending[]) {
+  keepUnsent(key, (u) => ({ files: u.files.filter((f) => !files.some((x) => x.key === f.key)) }));
+  for (const f of files) if (f.preview) URL.revokeObjectURL(f.preview);
+}
+
+/** Sent: what went is cleared, not what was written since. */
+export function sent(key: string, text: string, files: Pending[] = []) {
+  keepUnsent(key, (u) => ({ text: u.text === text ? '' : u.text }));
+  takeOut(key, files);
+}
+
+/**
+ * Puts files in the box and uploads them, whether or not the page stays: one that finishes after it was left is there,
+ * ready, on return. One no longer wanted by then (removed, its conversation deleted) is thrown away.
+ */
+export function attach(key: string, list: File[], upload: (file: File, name: string) => Promise<Attachment>, discard: (a: Attachment) => void) {
+  for (const file of list) {
+    const id = Math.random().toString(36).slice(2);
+    const name = file.name || `pasted-${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}.png`;
+    const preview = file.type.startsWith('image/') ? URL.createObjectURL(file) : undefined;
+    keepUnsent(key, (u) => ({ files: [...u.files, { key: id, name, size: file.size, status: 'uploading', preview }] }));
+    const wanted = () => unsentOf(key).files.some((f) => f.key === id);
+    const update = (patch: Partial<Pending>) => wanted() && keepUnsent(key, (u) => ({ files: u.files.map((f) => (f.key === id ? { ...f, ...patch } : f)) }));
+    upload(file, name).then(
+      (att) => (wanted() ? update({ status: 'ready', att, name: att.name }) : discard(att)),
+      (e) => update({ status: 'error', error: (e as Error).message }),
+    );
+  }
+}
+
+export const keepAnswer = (key: string, id: string, change: Omit<NonNullable<Unsent['answer']>, 'id'>) => keepUnsent(key, (u) => ({ answer: { ...(u.answer?.id === id ? u.answer : undefined), ...change, id } }));
+
+export const answered = (key: string, id: string) => keepUnsent(key, (u) => ({ answer: u.answer?.id === id ? undefined : u.answer }));
+
+/** The conversation was deleted: what was written for it goes too, its uploaded files with it. */
+export function dropUnsent(key: string, discard: (a: Attachment) => void) {
+  const { files } = unsentOf(key);
+  takeOut(key, files);
+  for (const f of files) if (f.att) discard(f.att);
+  kept.delete(key);
+  readers.forEach((f) => f());
+}
