@@ -45,7 +45,7 @@ const discard = (attachment: Attachment) => void hub.call('attachments.discard',
 hub.on('deleted', (d: { id?: string }) => d?.id && dropUnsent(d.id, discard));
 
 /** Whether the last thing the user did was a tap on the screen (not a click, not a key). */
-let tapped = false;
+export let tapped = false;
 for (const ev of ['pointerdown', 'keydown']) window.addEventListener(ev, (e) => (tapped = (e as PointerEvent).pointerType === 'touch'), true);
 
 /** The conversation a workflow belongs to: what is written for it is kept by this, the same for each of its messages. */

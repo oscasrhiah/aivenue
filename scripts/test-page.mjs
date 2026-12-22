@@ -973,6 +973,29 @@ test('從清單刪除對話後，焦點到下一列；最後一列刪掉就到�
   assert.equal(await remove('a', 0), '#/new');
 });
 
+test('已經在新對話時再按「新對話」，游標回到輸入框，打好的字留著；用觸控按的不叫出螢幕鍵盤', onPage, async () => {
+  const p = await open({ runs: [chat('a', 'a')], providers: PROVIDERS });
+  await p.click('.composer textarea');
+  await p.type('把清單');
+  await p.click('.composer .perm-btn');
+  await p.press('Escape');
+  await p.click('.side-link');
+  await p.until(`document.activeElement === ${BOX}`);
+  await p.type('改成表格');
+  assert.equal(await p.until(`${BOX}.value !== '把清單' && ${BOX}.value`), '把清單改成表格');
+  await p.at("document.activeElement.blur(); dispatchEvent(new PointerEvent('pointerdown', { pointerType: 'touch' })); document.querySelector('.side-link').click()");
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(await p.at(`document.activeElement === ${BOX}`), false);
+  // In a narrow window: the link in the bar at the top, and the one in the list that lies over the page.
+  await p.width(700);
+  await p.click('.compact-bar [href="#/new"]');
+  await p.until(`document.activeElement === ${BOX}`);
+  await p.click('.menu-btn');
+  await p.until("!!document.activeElement.closest('.sidebar.open')");
+  await p.click('.side-link');
+  await p.until(`!document.querySelector('.sidebar.open') && document.activeElement === ${BOX}`);
+});
+
 test('刪除開著的對話途中去看另一段對話，刪完後留在那裡', onPage, async () => {
   const p = await open({ runs: ['a', 'b'].map((id) => chat(id, id)) }, { hash: '#/run/a' });
   await askDelete(p, 'a');
