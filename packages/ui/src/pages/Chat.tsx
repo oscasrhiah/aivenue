@@ -1442,6 +1442,23 @@ export function Chat({ id }: { id?: string }) {
       return false;
     }
   };
+  // Takes up a stopped or interrupted workflow again, with what the page shows: settings changed here meanwhile were kept
+  // for the next message, so they are handed over first.
+  const resumeStopped = async () => {
+    if (!run) return;
+    setError(undefined);
+    const now = runDraft ?? run.config;
+    const patch = runChange(run.config, now, run.config);
+    try {
+      if (Object.keys(patch).length) await hub.call('workflows.updateConfig', { id: run.id, patch });
+      await hub.call('workflows.resumeInterrupted', { id: run.id });
+      const later = forNextMessage(now, run.config, true);
+      setNext(later);
+      keepUnsent(draftKey, () => ({ settings: later }));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
   const applyNow = () => {
     if (!run) return;
     setError(undefined);
@@ -1952,7 +1969,7 @@ export function Chat({ id }: { id?: string }) {
                   <div className="note">
                     {t('這個工作流已停止。按「接續原工作流」會從停下的階段與輪次繼續，計畫、步驟進度、審查與共用上下文都保留。在下方送出新訊息會用相同設定開始下一段工作流，之後就不能再接續這一個。', 'This workflow was stopped. "Resume this workflow" continues it from the stage and round it stopped in, keeping the plan, step progress, reviews and shared context. A new message below starts the next workflow with the same setup, after which this one can no longer be resumed.')}
                     <div className="row gap" style={{ marginTop: 8 }}>
-                      <button className="btn small" onClick={() => hub.call('workflows.resumeInterrupted', { id: run.id }).catch((e) => setError((e as Error).message))}>
+                      <button className="btn small" onClick={() => void resumeStopped()}>
                         {t('接續原工作流', 'Resume this workflow')}
                       </button>
                     </div>
@@ -1974,7 +1991,7 @@ export function Chat({ id }: { id?: string }) {
                   {!!doneOutside && t(` 已做過的 ${doneOutside} 個對外動作不會重做。`, ` The ${doneOutside} external action(s) already done will not be repeated.`)}
                   {!!run.interruptedFrom && (
                     <div className="row gap" style={{ marginTop: 8 }}>
-                      <button className="btn primary small" onClick={() => hub.call('workflows.resumeInterrupted', { id: run.id }).catch((e) => setError((e as Error).message))}>
+                      <button className="btn primary small" onClick={() => void resumeStopped()}>
                         {run.interruptedFrom === 'paused' ? t('繼續', 'Continue') : t('接續', 'Resume')}
                       </button>
                     </div>

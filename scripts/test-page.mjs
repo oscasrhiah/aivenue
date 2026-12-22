@@ -1035,6 +1035,35 @@ test('執行中改設定只送出這次改的那一項：自動換手把實作�
   await p.until("document.querySelector('.composer .perm-label').textContent === '唯讀規劃'");
 });
 
+test('停止的工作流先在輸入框下改了權限再接續：先把改過的設定交給它，再接續，畫面上寫的就是它執行的；沒有交成就不接續，並說出原因；中斷的也一樣', onPage, async () => {
+  const over = (id, status, o) => Object.assign(working(), { id, status, endedAt: NOW, stages: { plan: { status: 'approved', rounds: [] }, implement: { status: 'cancelled', rounds: [] } }, ...o });
+  const p = await open({ runs: [over('a', 'cancelled'), over('b', 'interrupted', { interruptedFrom: 'running' })], providers: PROVIDERS }, { hash: '#/run/a' });
+  const calls = "window.calls.filter((c) => /updateConfig|resumeInterrupted/.test(c.method)).map((c) => c.method.slice(10) + ' ' + c.params.id + ' ' + JSON.stringify(c.params.patch ?? ''))";
+  const press = (label) => p.at(`[...document.querySelectorAll('.chat .note .btn')].find((b) => b.textContent.trim() === '${label}').click()`);
+  await choose(p, '.perm-btn', '手動核准');
+  await p.until("document.querySelector('.composer .perm-label').textContent === '手動核准'");
+  await p.at("window.refused['workflows.updateConfig'] = '現在存不進去'");
+  await press('接續原工作流');
+  assert.equal(await p.until(NOTE), '現在存不進去');
+  assert.deepEqual(await p.at(calls), ['updateConfig a {"permission":"ask"}']);
+  await p.at("window.refused = {}; window.calls = []");
+  await press('接續原工作流');
+  await p.until(`${calls}.length === 2`);
+  assert.deepEqual(await p.at(calls), ['updateConfig a {"permission":"ask"}', 'resumeInterrupted a ""']);
+  await p.at("window.show('a', { status: 'running' })");
+  await p.until(`${SEND} === '暫停'`);
+  assert.equal(await p.at("window.hub.runs[0].config.permission + document.querySelector('.composer .perm-label').textContent"), 'ask手動核准');
+  // Moved on by the workflow itself: what was handed over is not laid over it again once it is over.
+  await p.at("window.hub.runs[0].config.permission = 'edit'; window.show('a', { status: 'completed' })");
+  await p.until("document.querySelector('.composer .perm-label').textContent === '自動編輯'");
+  // Nothing changed: only taken up again.
+  await p.at("window.calls = []; location.hash = '#/run/b'");
+  await p.until("[...document.querySelectorAll('.chat .note .btn')].some((b) => b.textContent.trim() === '接續')");
+  await press('接續');
+  await p.until(`${calls}.length`);
+  assert.deepEqual(await p.at(calls), ['resumeInterrupted b ""']);
+});
+
 test('執行中的改動被拒絕時，設定視窗恢復成工作流真正的設定，並在視窗裡寫出原因；下一次改成功或關掉視窗，原因就消失', onPage, async () => {
   const p = await open({ runs: [working()], providers: PROVIDERS }, { hash: '#/run/a' });
   await p.click('.composer .wf-folder');
