@@ -498,6 +498,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     'resources.gpus': () => orchestrator.gpus(),
     'resources.gpuDetail': () => orchestrator.gpuDetail(),
     'processes.inspect': (p: { workflowId: string; pid: number }) => orchestrator.inspectProcess(p.workflowId, p.pid),
+    'processes.stop': (p: { workflowId: string; pid: number }) => orchestrator.stopProcess(p.workflowId, p.pid),
     'workflows.sharedContext': (p: { id: string }) => orchestrator.sharedContext(p.id),
     // A workflow's folder only (as files.read takes only a run's outputs): no other folder is read or built.
     'graphify.status': (p: { cwd: string }) => graphify.status(graphFolder(p?.cwd)),

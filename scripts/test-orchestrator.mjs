@@ -5087,6 +5087,148 @@ test('背景程序：工作流結束時由 Aivenue 停掉的、保留執行但�
   assert.deepEqual(reopened('interrupted'), [false, undefined, left.updatedAt]);
 });
 
+/** A program that keeps running, with one it started: [its PID, the other's]. */
+async function longJob(cwd, name) {
+  const file = path.join(cwd, `${name}.child`);
+  const child = spawn(process.execPath, ['-e', `const c = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' }); require('fs').writeFileSync(${JSON.stringify(file)}, String(c.pid)); setTimeout(() => {}, 60000);`], { detached: true, stdio: 'ignore' });
+  child.unref();
+  await until(() => fs.existsSync(file) && fs.readFileSync(file, 'utf8'));
+  return [child.pid, Number(fs.readFileSync(file, 'utf8'))];
+}
+const isRunning = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const endJobs = (pids) => {
+  for (const pid of pids.filter(isRunning)) process.kill(pid, 'SIGKILL');
+};
+
+test('你停止一個背景程序：它和它開的程式結束，那一列立刻寫已結束，紀錄寫是你停的（按兩次也只有一筆）；在等它的 agent 照樣收到通知；工作流結束後還在跑的也能停', async () => {
+  const { orch, cwd } = setup();
+  const got = { replies: [] };
+  let id;
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret) => {
+        got.train = await longJob(cwd, 'train');
+        got.server = await longJob(cwd, 'server');
+        await o.callTool(secret, 'track_process', { pid: got.train[0], purpose: 'train', cleanup: 'agent', notify_when_done: true });
+        await o.callTool(secret, 'track_process', { pid: got.server[0], purpose: 'dev server', cleanup: 'keep' });
+        const p = o.runs.get(id).processes[0];
+        await until(() => p.startMark);
+        // Two windows at once: the same stop.
+        got.details = await Promise.all([o.stopProcess(id, p.pid), o.stopProcess(id, p.pid)]);
+        got.after = [p.alive, typeof p.endedAt, got.train.map(isRunning)];
+        got.again = await o.stopProcess(id, p.pid);
+        for (const text of ['one', 'two']) got.replies.push(await o.callTool(secret, 'post_note', { text, kind: 'fact' }));
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  try {
+    id = orch.start(implOnly(cwd)).id;
+    const r = await finished(orch, id);
+    assert.equal(r.status, 'completed', r.error);
+    assert.deepEqual([got.details.map((d) => d.alive), got.after, got.again.alive], [[false, false], [false, 'number', [false, false]], false]);
+    assert.match(got.replies[0], /background job you are waiting for ENDED[\s\S]*\(train\)/);
+    assert.doesNotMatch(got.replies[1], /ENDED/);
+    const stopped = () => r.log.filter((l) => /^(你停止了 |You stopped )/.test(l.text));
+    assert.deepEqual(stopped().map((l) => [l.text, l.chat]), [[stopped()[0].text, true]]);
+    assert.ok(stopped()[0].text.includes(`PID ${got.train[0]}`) && stopped()[0].text.includes('train'));
+    // Kept running after the workflow, until you stop it too.
+    assert.deepEqual(got.server.map(isRunning), [true, true]);
+    await until(() => r.processes[1].startMark);
+    assert.equal((await orch.stopProcess(id, got.server[0])).alive, false);
+    assert.deepEqual([got.server.map(isRunning), stopped().length, r.processes[1].alive], [[false, false], 2, false]);
+    await assert.rejects(orch.stopProcess(id, 999999), /找不到|not found/);
+  } finally {
+    endJobs([...(got.train ?? []), ...(got.server ?? [])]);
+  }
+});
+
+test('停止前先確認 PID 還是登記的那個程式：已經換成別的就不停、寫明原因，那一列改成已結束；舊版登記的看啟動時間是不是比登記晚；讀不到就不停', async () => {
+  const { orch, cwd } = setup();
+  fakeAgents(orch, {});
+  const r = await finished(orch, orch.start(implOnly(cwd)).id);
+  const job = await longJob(cwd, 'job');
+  const row = (o) => ({ pid: job[0], purpose: 'job', cleanup: 'keep', agentId: Object.keys(r.agents)[0], startedAt: Date.now(), alive: true, ...o });
+  const stop = async (o) => {
+    r.processes = [row(o)];
+    const e = await orch.stopProcess(r.id, job[0]).then(() => undefined, (err) => err.message);
+    return [e, r.processes[0].alive, !!r.processes[0].endedAt, isRunning(job[0])];
+  };
+  try {
+    const other = await stop({ startMark: 'another start' });
+    assert.match(other[0], /另一個程式|another program/);
+    assert.deepEqual(other.slice(1), [false, true, true]);
+    // What was seen to have ended stays ended, whatever runs under its PID now.
+    assert.equal(orch.inspectProcess(r.id, job[0]).alive, false);
+    // Registered by an older version, hours before this program started.
+    const old = await stop({ startedAt: Date.now() - 7200000 });
+    assert.match(old[0], /另一個程式|another program/);
+    assert.deepEqual(old.slice(1), [false, true, true]);
+    // The system cannot be asked: left alone, and still listed as running.
+    const PATH = Object.keys(process.env).find((k) => k.toUpperCase() === 'PATH');
+    const was = process.env[PATH];
+    process.env[PATH] = '';
+    try {
+      const unknown = await stop({});
+      assert.match(unknown[0], /讀不到|cannot be read/);
+      assert.deepEqual(unknown.slice(1), [true, false, true]);
+    } finally {
+      process.env[PATH] = was;
+    }
+    assert.ok(!r.log.some((l) => /^(你停止了 |You stopped )/.test(l.text)));
+    // Registered by an older version while it ran: that is the one.
+    assert.deepEqual(await stop({}), [undefined, false, true, false]);
+  } finally {
+    endJobs(job);
+  }
+});
+
+test('停止到一半刪掉對話，紀錄不會又寫回磁碟；關閉 Aivenue 時，工作流的背景程序留著給下次接續', async () => {
+  const { orch, cwd } = setup();
+  let id;
+  let job;
+  const ready = new Promise((res) => {
+    fakeAgents(orch, {
+      executor: [
+        async (o, secret, a) => {
+          job = await longJob(cwd, 'server');
+          await o.callTool(secret, 'track_process', { pid: job[0], purpose: 'dev server', cleanup: 'aivenue' });
+          res();
+          await new Promise((end) => a.signal.addEventListener('abort', end));
+          return { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: '已停止' };
+        },
+      ],
+    });
+  });
+  try {
+    id = orch.start(implOnly(cwd)).id;
+    await ready;
+    const execution = orch.executions.get(id);
+    orch.suspendAll();
+    await execution;
+    await orch.stopsDone();
+    assert.deepEqual(job.map(isRunning), [true, true]);
+    // Another start of Aivenue: the workflow is there, and so is its process.
+    const { orch: again } = setup({ dir: path.dirname(cwd) });
+    assert.deepEqual(again.runs.get(id).processes.map((p) => [p.pid, p.alive]), [[job[0], true]]);
+    const stop = again.stopProcess(id, job[0]);
+    await again.delete(id);
+    await stop;
+    await new Promise((res) => setTimeout(res, 600));
+    assert.deepEqual([fs.existsSync(again.d.store.dirOf(id)), job.map(isRunning)], [false, [false, false]]);
+    again.suspendAll();
+  } finally {
+    endJobs(job ?? []);
+  }
+});
+
 test('同一張圖重畫後，下一則訊息的檔案清單記下新的寫入時間（大小相同也一樣），畫面才會換成新的圖', async () => {
   const { orch, cwd } = setup();
   const draw = (text, at) => async (o, secret) => {

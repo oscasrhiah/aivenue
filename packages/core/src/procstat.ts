@@ -74,6 +74,9 @@ function memoryMB(pid: number): number | undefined {
   }
 }
 
+/** Whether a registered process still runs. Once it was seen to have ended, a program under its PID is another one. */
+export const stillRuns = (p: Pick<TrackedProcess, 'pid' | 'endedAt'>): boolean => !p.endedAt && pidAlive(p.pid);
+
 /** Last size seen per watched target, for the speed (and from it the time left). */
 const samples = new Map<string, { bytes: number; at: number; speed?: number }>();
 
@@ -83,7 +86,7 @@ const samples = new Map<string, { bytes: number; at: number; speed?: number }>()
  */
 export function inspectProcess(p: TrackedProcess, cwd: string): ProcessDetail {
   const now = Date.now();
-  const alive = pidAlive(p.pid);
+  const alive = stillRuns(p);
   const d: ProcessDetail = { pid: p.pid, purpose: p.purpose, cleanup: p.cleanup, agentId: p.agentId, alive, startedAt: p.startedAt, runtimeSec: Math.round(((alive ? now : (p.endedAt ?? p.checkedAt ?? now)) - p.startedAt) / 1000), memMB: alive ? memoryMB(p.pid) : undefined };
   if (p.watchFile) {
     const target = path.resolve(cwd, p.watchFile);
