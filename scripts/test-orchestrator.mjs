@@ -4878,6 +4878,35 @@ test('中斷、停止後接續：仍和這則訊息第一次開始時比；停�
   assert.deepEqual(fs.readdirSync(path.join(nextKept, 'bytes')), []);
 });
 
+test('開始時有檔案一直讀不完（例如斷線的網路磁碟）：工作流照樣開始和結束，並說明沒有比較；接下來十分鐘在這個資料夾開始的不再等一次', async () => {
+  const { orch, cwd } = setup();
+  gitFolder(cwd, { 'a.txt': '1\n' });
+  fs.writeFileSync(path.join(cwd, 'hangs.txt'), 'h');
+  let calls = 0;
+  fakeAgents(orch, { executor: [1, 2, 3].map(() => work(() => calls++)) });
+  const real = { copyFile: fs.promises.copyFile, setTimeout: globalThis.setTimeout, now: Date.now };
+  let [asked, clock, limit] = [0, 0];
+  // The limit of 12 seconds is over as soon as that file is asked for.
+  globalThis.setTimeout = (fn, ms, ...rest) => (ms === 12000 ? void (limit = () => fn((clock += ms))) : real.setTimeout(fn, ms, ...rest));
+  fs.promises.copyFile = (from, ...rest) => (String(from).endsWith('hangs.txt') ? new Promise(() => limit(asked++)) : real.copyFile(from, ...rest));
+  Date.now = () => real.now() + clock;
+  try {
+    const next = async () => {
+      const r = await finished(orch, orch.start(withSubs(cwd)).id);
+      assert.deepEqual([r.status, /來不及讀完這個資料夾/.test(r.changes.why)], ['completed', true]);
+      return [calls, asked];
+    };
+    assert.deepEqual(await next(), [1, 1]);
+    assert.deepEqual(await next(), [2, 1], 'the second does not try the folder again');
+    clock += 600000;
+    assert.deepEqual(await next(), [3, 2], 'ten minutes later it does');
+  } finally {
+    fs.promises.copyFile = real.copyFile;
+    globalThis.setTimeout = real.setTimeout;
+    Date.now = real.now;
+  }
+});
+
 test('停止後馬上刪除對話：收尾的步驟不會把它的紀錄寫回來', async () => {
   const { orch, cwd } = setup();
   gitFolder(cwd, { 'a.txt': '1\n' });

@@ -118,10 +118,12 @@ type Copy = Pick<Worktree, 'path' | 'baseCommit' | 'repo'>;
 
 /** Where git keeps its index and new objects while it looks at the copy: in the run's folder (`dir`). */
 const ownFiles = (dir: string) => ({ GIT_INDEX_FILE: path.join(dir, 'copy.index'), GIT_OBJECT_DIRECTORY: path.join(dir, 'copy-objects') });
+/** That index stays in one piece: git would write the other part of a split one into the user's .git. */
+const WHOLE = ['-c', 'core.splitIndex=false'];
 
 /** `git diff` of the copy as it is now against its starting point. `plain`: noFilters' switches. */
 const diffCopy = (wt: Copy, dir: string, plain: string[], args: string[], files: string[] = [], encoding?: BufferEncoding) =>
-  run(wt.path, [...plain, '-c', `core.bigFileThreshold=${MAX_TEXT}`, 'diff', '-M', '--no-color', '--no-ext-diff', '--no-textconv', ...args, wt.baseCommit, '--', ...files.map((f) => `:(top,literal)${f}`)], { env: ownFiles(dir), encoding });
+  run(wt.path, [...plain, ...WHOLE, '-c', `core.bigFileThreshold=${MAX_TEXT}`, 'diff', '-M', '--no-color', '--no-ext-diff', '--no-textconv', ...args, wt.baseCommit, '--', ...files.map((f) => `:(top,literal)${f}`)], { env: ownFiles(dir), encoding });
 
 /** The files that differ in an isolated copy, and how many lines each way. `dir`: the run's folder for this. */
 export function copyChanges(wt: Copy, dir: string): Promise<ChangedFile[]> {
@@ -133,7 +135,7 @@ export function copyChanges(wt: Copy, dir: string): Promise<ChangedFile[]> {
     await fsp.mkdir(path.join(own.GIT_OBJECT_DIRECTORY, 'info'), { recursive: true });
     await fsp.writeFile(path.join(own.GIT_OBJECT_DIRECTORY, 'info', 'alternates'), `${path.resolve(wt.path, objects.trim())}\n`);
     // Files the copy got since are new to its index: named there without their content (-N), nothing is stored to look.
-    await run(wt.path, [...plain, 'add', '-N', '--', '.', ...NO_NUL], { env: own });
+    await run(wt.path, [...plain, ...WHOLE, 'add', '-N', '--', '.', ...NO_NUL], { env: own });
     // Counted without the line ends; listed with them, or newer versions of git leave out a file that changed only those.
     const [list, lines] = await all([diffCopy(wt, dir, plain, ['--raw', '-z']), diffCopy(wt, dir, plain, ['--numstat', '-z', '--ignore-cr-at-eol'])]);
     return parseChanges(list + lines);
@@ -220,6 +222,8 @@ const whyText = (w: Why): string =>
     filter: L('git 存這個檔案時會先轉換它，例如 Git LFS，沒有留下原本的內容', 'Git converts this file when storing it (Git LFS, for example): its original content was not kept'),
     unsure: L('無法確定這個檔案開始時的內容', 'Its content at the start is not known for certain'),
   })[w];
+/** On Windows, of a file listed as deleted under its old name that is there with the same content. */
+const ONLY_CASE = () => L('只改了檔名的大小寫，內容沒有變', 'Only upper and lower case of its name changed, not the content');
 const noComparison = (w: Why): FileChange => ({ none: true, note: L(`${whyText(w)}，所以沒有比較。`, `${whyText(w)}, so there is no comparison.`) });
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -250,12 +254,14 @@ async function each<T>(list: T[], fn: (x: T) => Promise<void>): Promise<void> {
   }));
 }
 
+/** A path to compare: Windows does not tell upper case from lower case. */
+const key = process.platform === 'win32' ? (p: string) => p.toLowerCase() : (p: string) => p;
 /** Looks a path up as the file system would: on Windows in whatever case git or the disk has it. */
 function lookup<T>(entries: Iterable<[string, T]>): (p: string) => T | undefined {
   const exact = new Map(entries);
   if (process.platform !== 'win32') return (p) => exact.get(p);
-  const any = new Map([...exact].map(([k, v]) => [k.toLowerCase(), v]));
-  return (p) => (exact.has(p) ? exact.get(p) : any.get(p.toLowerCase()));
+  const any = new Map([...exact].map(([k, v]) => [key(k), v]));
+  return (p) => (exact.has(p) ? exact.get(p) : any.get(key(p)));
 }
 
 /** Copies the files at these paths, the small ones first, while they fit into `room`; the rest is in `left`. */
@@ -399,6 +405,7 @@ async function before(dir: string, cwd: string, start: Start, base: Snapshot, ch
   const env = { GIT_INDEX_FILE: path.join(dir, 'start.index') };
   const kept = lookup(Object.entries(start.kept));
   const left = lookup(Object.entries(start.left));
+  const listed = lookup(base.files);
   const only = paths.length <= 20 ? ['--', ...paths.map((p) => `:(literal${process.platform === 'win32' ? ',icase' : ''})${p}`)] : [];
   const asked = paths.some((p) => kept(p) === undefined && !left(p));
   const [stage, others] = asked ? await all([run(cwd, ['ls-files', '-s', '-v', '-z', ...only], { env }), run(cwd, ['ls-files', '-o', '--exclude-standard', '-z', ...only], { env })]) : ['', ''];
@@ -412,7 +419,7 @@ async function before(dir: string, cwd: string, start: Start, base: Snapshot, ch
   for (const { path: p, status } of changed) {
     const c: Change = { path: p, status };
     out.push(c);
-    const size = base.files.get(p.split('/').join(path.sep))?.size;
+    const size = listed(p.split('/').join(path.sep))?.size;
     const t = tracked(p);
     const k = kept(p);
     if (k && 'size' in k && !k.copy) c.why = 'unsure';
@@ -421,7 +428,8 @@ async function before(dir: string, cwd: string, start: Start, base: Snapshot, ch
     else if (t) {
       // One the user told git to take as unchanged (a lower-case letter) or as not there (S): git cannot say what it held.
       if (t.tag !== 'H' || !/^1[02]0/.test(t.mode) || (size === undefined && t.mode !== '120000')) c.why = 'unsure';
-      else blobs.push({ c, sha: t.sha, mode: t.mode, size: size ?? 0 });
+      // (The list has no links: one it has is written as a plain file here, as git does on Windows.)
+      else blobs.push({ c, sha: t.sha, mode: size === undefined ? t.mode : t.mode.replace('120000', '100644'), size: size ?? 0 });
     } else if (size !== undefined) c.why = 'ignored';
     else if (base.truncated || base.unreadable) c.why = 'unsure';
     else if (free(p)) c.from = null;
@@ -488,12 +496,15 @@ export function recordEnd(dir: string, cwd: string, base: Snapshot, now: Snapsho
       await trim(dir);
       return CONFIG_CHANGED();
     }
+    const gone = [...base.files.keys()].filter((f) => !now.files.has(f));
+    // (On Windows a file whose name changed in upper or lower case only is not a new one: its old name stands for it.)
+    const renamed = new Set(gone.map(key));
     const changed: Pick<Change, 'path' | 'status'>[] = [];
     for (const [f, at] of now.files) {
       const was = base.files.get(f);
-      if (!was || was.size !== at.size || was.mtimeMs !== at.mtimeMs) changed.push({ path: slashed(f), status: was ? 'modified' : 'added' });
+      if (was ? was.size !== at.size || was.mtimeMs !== at.mtimeMs : !renamed.has(key(f))) changed.push({ path: slashed(f), status: was ? 'modified' : 'added' });
     }
-    for (const f of base.files.keys()) if (!now.files.has(f)) changed.push({ path: slashed(f), status: 'deleted' });
+    for (const f of gone) changed.push({ path: slashed(f), status: 'deleted' });
     const changes = await before(dir, cwd, start, base, changed);
     const grouped = rows.filter((r) => r.count);
     const single = changed.filter((c) => !grouped.some((r) => inRow(r, c)));
@@ -529,16 +540,16 @@ export function recordEnd(dir: string, cwd: string, base: Snapshot, now: Snapsho
 /** The folders a path is in, the outermost first. */
 const above = (p: string) => p.split('/').slice(0, -1).map((_, i, all) => all.slice(0, i + 1).join('/'));
 /** Whether a changed file is what a row stands for: itself, or the files of a folder that changed the same way. */
-const inRow = (r: RestoreRow, c: Pick<Change, 'path' | 'status'>) => (r.count ? c.status === r.status && c.path.startsWith(r.path) : c.path === slashed(r.path));
+const inRow = (r: RestoreRow, c: Pick<Change, 'path' | 'status'>) => (r.count ? c.status === r.status && c.path.startsWith(r.path) : key(c.path) === key(slashed(r.path)));
 /** What was there is known byte for byte, and it is not there now as the workflow left it. */
 const canReturn = (c: Change) => c.from !== undefined && !c.inexact && !c.same;
 
 /** Says on each row of the list whether 還原 can bring it back, or did. */
 function markRows(rows: OutputFile[], changes: Change[]): void {
   const of = new Map<string, Change[]>();
-  for (const c of changes) of.set(c.path, [c]);
+  for (const c of changes) of.set(key(c.path), [c]);
   for (const r of rows) {
-    const mine = (r.count ? changes.filter((c) => inRow(r, c)) : (of.get(slashed(r.path)) ?? [])).filter(canReturn);
+    const mine = (r.count ? changes.filter((c) => inRow(r, c)) : (of.get(key(slashed(r.path))) ?? [])).filter(canReturn);
     if (mine.length) r.restore = mine.every((c) => c.done) ? 'done' : 'can';
     else delete r.restore;
   }
@@ -559,7 +570,7 @@ async function compare(dir: string, c: Change): Promise<FileChange> {
   if (was !== undefined || is !== undefined)
     return { note: L(`${[was !== undefined && `開始時是指向 ${was} 的連結`, is !== undefined && `現在是指向 ${is} 的連結`].filter(Boolean).join('，')}。`, `${[was !== undefined && `At the start a link to ${was}`, is !== undefined && `now a link to ${is}`].filter(Boolean).join(', ')}.`) };
   if (sides.some((s) => s && !('copy' in s && s.copy))) return noComparison(c.why ?? 'big');
-  if (await same(dir, c.from, c.to)) return { note: L('內容和開始時相同，只有寫入時間變了。', 'Its content is the same as at the start: only the time it was written changed.') };
+  if (await same(dir, c.from, c.to)) return { note: c.status === 'deleted' ? L(`${ONLY_CASE()}。`, `${ONLY_CASE()}.`) : L('內容和開始時相同，只有寫入時間變了。', 'Its content is the same as at the start: only the time it was written changed.') };
   const [a, b] = sides.map((s) => (s ? `bytes/${(s as { copy: string }).copy}` : '/dev/null'));
   return fileChange(await run(dir, ['-c', `core.bigFileThreshold=${MAX_TEXT}`, 'diff', '--no-index', '-U3', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-cr-at-eol', '--', a, b], { encoding: 'latin1', ok: [0, 1] }));
 }
@@ -706,8 +717,9 @@ async function look(dir: string, cwd: string, end: End, row?: RestoreRow): Promi
   const back: Change[] = [];
   const later: string[] = [];
   const cannot: RestoreResult['cannot'] = [];
-  await each(end.changes.filter((c) => !c.done && !c.same && (!row || inRow(row, c))), async (c) => {
+  await each(end.changes.filter((c) => !c.done && !(c.same && c.status !== 'deleted') && (!row || inRow(row, c))), async (c) => {
     const no = (why: string) => void cannot.push({ path: c.path, why });
+    if (c.same) return no(ONLY_CASE());
     if (c.from === undefined) return no(whyText(c.why ?? 'unsure'));
     if (c.inexact) return no(L('拿不回和開始時一模一樣的內容', 'It cannot be brought back exactly as it was'));
     try {

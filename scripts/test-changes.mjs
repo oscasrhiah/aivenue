@@ -84,7 +84,7 @@ test('隔離副本的差異：列出新增、修改、刪除、改名與各幾�
     'chart.png': PNG,
     'big.mark': 'v1\n',
     '.gitattributes': '*.mark filter=mark\n',
-  });
+  }, { 'core.splitIndex': 'true', 'splitIndex.maxPercentChange': '0' });
   const f = filter(dir);
   for (const [k, v] of Object.entries(f.config)) git(cwd, 'config', k, v);
   const wt = await C.createWorktree(cwd, path.join(dir, 'home'), 'r1');
@@ -378,6 +378,38 @@ test('還原一個檔案：之後又改過的先問，沒問過就什麼都不�
   write(cwd, { 'b.txt': 'b\n' });
   assert.equal((await C.undoRestore(changes, cwd, w.rows)).files, 1);
   assert.equal(read('b.txt'), 'by hand\n');
+});
+
+test('git 記成連結、資料夾裡是一般檔案的（Windows 的預設）：照一般檔案比較和還原，不會變成連結', async () => {
+  const { cwd, changes } = project({ 'real.txt': 'real\n' }, { 'core.symlinks': 'false' });
+  const target = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd, input: 'real.txt', encoding: 'utf8' }).trim();
+  git(cwd, 'update-index', '--add', '--cacheinfo', `120000,${target},link.txt`);
+  git(cwd, 'checkout', '--', 'link.txt');
+  fs.utimesSync(path.join(cwd, 'link.txt'), 1600000000, 1600000000);
+  // (git looks at it and finds it as it was: its content comes from git then, not from a copy made at the start.)
+  git(cwd, 'status');
+  assert.deepEqual([fs.lstatSync(path.join(cwd, 'link.txt')).isFile(), fs.readFileSync(path.join(cwd, 'link.txt'), 'utf8')], [true, 'real.txt']);
+  const w = await workflow(cwd, changes, () => write(cwd, { 'link.txt': 'changed\n' }));
+  assert.deepEqual(await w.lines('link.txt'), ['-real.txt', '+changed']);
+  assert.deepEqual((await restoreAll(changes, cwd, w.rows)).cannot, []);
+  assert.deepEqual([fs.lstatSync(path.join(cwd, 'link.txt')).isFile(), fs.readFileSync(path.join(cwd, 'link.txt'), 'utf8')], [true, 'real.txt']);
+});
+
+test('只改了檔名大小寫的檔案（Windows）：新舊兩列都是同一個檔案，看得到改了哪幾行，也還原得了', { skip: process.platform !== 'win32' }, async () => {
+  const { cwd, changes } = project({ 'src/Button.tsx': 'one\ntwo\n' });
+  const w = await workflow(cwd, changes, () => {
+    fs.renameSync(path.join(cwd, 'src/Button.tsx'), path.join(cwd, 'src/button.tsx'));
+    write(cwd, { 'src/button.tsx': 'one\nTWO\n' });
+  });
+  assert.deepEqual(w.rows.map((r) => [r.path, r.status, r.restore]), [['src\\button.tsx', 'added', 'can'], ['src\\Button.tsx', 'deleted', 'can']]);
+  for (const f of ['src/button.tsx', 'src\\Button.tsx']) assert.deepEqual(await w.lines(f), ['-two', '+TWO']);
+  assert.deepEqual(await C.planRestore(changes, cwd, w.rows[0]), { files: 1, later: [], cannot: [] });
+  assert.deepEqual((await restoreAll(changes, cwd, w.rows)).cannot, []);
+  assert.deepEqual([fs.readdirSync(path.join(cwd, 'src')), fs.readFileSync(path.join(cwd, 'src/Button.tsx'), 'utf8'), w.rows.map((r) => r.restore)], [['Button.tsx'], 'one\ntwo\n', ['done', 'done']]);
+  // Nothing but the case: it is said, and the file stays as it is.
+  const only = await workflow(cwd, changes, () => fs.renameSync(path.join(cwd, 'src/Button.tsx'), path.join(cwd, 'src/button.tsx')));
+  assert.deepEqual([only.rows.map((r) => r.restore), (await only.change('src/button.tsx')).note], [[undefined, undefined], '只改了檔名的大小寫，內容沒有變。']);
+  assert.deepEqual(await C.planRestore(changes, cwd), { files: 0, later: [], cannot: [{ path: 'src/Button.tsx', why: '只改了檔名的大小寫，內容沒有變' }] });
 });
 
 test('還原不會碰到工作資料夾外面：上層資料夾變成連結、檔案變成連結或硬連結時，外面的檔案不變；檔案和資料夾互換也換得回來', async () => {
