@@ -1834,6 +1834,8 @@ export interface WorkflowSummary {
   damaged?: string;
   /** Its isolated copy was not applied, kept or discarded yet: deleting the conversation removes it too. */
   copyLeft?: boolean;
+  /** Its background processes that have not ended: they go on after the conversation is deleted, and nothing leads to them then. */
+  processes?: number;
 }
 
 // ---------- Hub <-> UI protocol ----------

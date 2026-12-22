@@ -158,12 +158,22 @@ function SideRow({ w, active, onRename }: { w: ThreadSummary; active: boolean; o
   const about = [w.title, wait ? waitWord(t, wait) : st.label, w.messages > 1 && t(`${w.messages} 則訊息`, `${w.messages} messages`), w.cwd, `${day.getFullYear()}/${day.getMonth() + 1}/${day.getDate()}`].filter(Boolean).join('\n');
   const [menu, setMenu] = useState(0);
   const live = w.status === 'running' || w.status === 'paused' || w.status === 'waiting_human';
+  const row = useRef<HTMLDivElement>(null);
   const remove = async () => {
-    if (!(await deleteConversation(t, w.ids, w.copyLeft))) return;
-    if (active) navigate('new');
+    // Where the focus goes once this row is gone: to the next one, else the one before, else 「新對話」.
+    const side = row.current!.closest('.sidebar')!;
+    const links = [...side.querySelectorAll<HTMLElement>('a.side-item')];
+    const at = links.findIndex((a) => row.current!.contains(a));
+    const then = [...links.slice(at + 1), ...links.slice(0, at).reverse(), side.querySelector<HTMLElement>('a.side-link')];
+    if (!(await deleteConversation(t, w.ids, w.copyLeft, w.processes))) return;
+    // (The open one: on to a new chat, whose message box takes the focus. Not when another page was opened meanwhile.)
+    if (w.ids.some((id) => location.hash === `#/run/${id}`)) return navigate('new');
+    const now = document.activeElement;
+    if (!now || now === document.body || row.current?.contains(now)) then.find((a) => a?.isConnected)?.focus();
   };
   return (
     <div
+      ref={row}
       className="side-row"
       onContextMenu={(e) => {
         e.preventDefault();

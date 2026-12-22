@@ -402,6 +402,92 @@ test('工作流設定收起來的段落：裡面有要你看的事就自己展�
   await p.until(`${ROWS}[7] === '+預檢與試跑：1 個錯誤' && ${ROWS}[1] === '+額外資料夾：1 個，和預設不同'`);
 });
 
+/** Deletes the conversation of a row through its ⋯ menu, by keyboard, up to the question (then `yes`). */
+const askDelete = async (p, id) => {
+  await p.at(`document.querySelector('[href="#/run/${id}"]').focus()`);
+  await p.press('Tab', 'Enter');
+  await p.until("!!document.activeElement.closest('[role=menu]')");
+  await p.press('ArrowDown', 'Enter');
+  await p.until("!!document.querySelector('.modal.ask')");
+};
+const QUESTION = "[...document.querySelectorAll('.modal.ask p')].map((e) => e.textContent)";
+const FOCUS = "document.activeElement.getAttribute('href') ?? document.activeElement.tagName";
+
+test('刪除對話的詢問說出還在執行的背景程序：整段對話加起來有幾個、刪除後會繼續、之後怎麼停，從清單和從對話的選單都一樣；沒有就不提', onPage, async () => {
+  const later = chat('a2', 'a', { run: { summary: { processes: 1 } } });
+  later.config.threadId = 'a1';
+  const p = await open({ runs: [chat('a1', 'a', { daysAgo: 1, run: { summary: { processes: 1, copyLeft: true } } }), later, chat('b', 'b')] }, { hash: '#/run/a2', rows: 2 });
+  const two = ['刪除這段對話的 2 則訊息？', '紀錄一起刪除，無法復原。不會動到專案檔案。它的隔離副本還沒有處理，裡面的變更和分支也會刪除。還有 2 個背景程序在執行，刪除後會繼續，之後只能從系統的工作管理員停止。'];
+  await askDelete(p, 'a2');
+  assert.deepEqual(await p.at(QUESTION), two);
+  await p.press('Escape');
+  await p.click('.topbar .more-btn');
+  await p.until("!!document.activeElement.closest('[role=menu]')");
+  await p.at("[...document.querySelectorAll('.topbar [role=menuitem]')].at(-1).click()");
+  await p.until("!!document.querySelector('.modal.ask')");
+  assert.deepEqual(await p.at(QUESTION), two);
+  await p.press('Escape');
+  await askDelete(p, 'b');
+  assert.deepEqual(await p.at(QUESTION), ['刪除這段對話？', '紀錄一起刪除，無法復原。不會動到專案檔案。']);
+});
+
+test('從清單刪除對話後，焦點到下一列；最後一列刪掉就到前一列，都沒有了就到「新對話」；刪掉開著的那一段，游標在新對話的輸入框；刪除途中自己去了別處，不會被拉回來', onPage, async () => {
+  const p = await open({ runs: ['a', 'b', 'c', 'd', 'e'].map((id) => chat(id, id)), providers: PROVIDERS }, { hash: '#/run/e' });
+  const remove = async (id, rows, meanwhile) => {
+    await askDelete(p, id);
+    if (meanwhile) await p.at("window.hold = ['workflows.delete']");
+    await p.press('Tab', 'Enter');
+    if (meanwhile) await p.at(`${meanwhile}; window.go(); window.hold = []`);
+    await p.until(`document.querySelectorAll('.side-row').length === ${rows}`);
+    return p.until(`document.activeElement !== document.body && (${FOCUS})`);
+  };
+  assert.equal(await remove('b', 4), '#/run/c');
+  assert.equal(await remove('e', 3), 'TEXTAREA', 'the open one: a new chat, ready to write in');
+  assert.equal(await p.at('location.hash'), '#/new');
+  assert.equal(await remove('d', 2), '#/run/c');
+  // Writing somewhere else by then: the focus stays there.
+  assert.equal(await remove('c', 1, `${BOX}.focus()`), 'TEXTAREA');
+  assert.equal(await remove('a', 0), '#/new');
+});
+
+test('刪除開著的對話途中去看另一段對話，刪完後留在那裡', onPage, async () => {
+  const p = await open({ runs: ['a', 'b'].map((id) => chat(id, id)) }, { hash: '#/run/a' });
+  await askDelete(p, 'a');
+  await p.at("window.hold = ['workflows.delete']");
+  await p.press('Tab', 'Enter');
+  await p.at("location.hash = '#/run/b'");
+  await p.until("document.querySelector('.title-text')?.textContent === 'b'");
+  await p.at('window.go()');
+  await p.until("document.querySelectorAll('.side-row').length === 1");
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(await p.at('location.hash'), '#/run/b');
+});
+
+test('沒有刪成的說明只有一顆「知道了」：游標在它上面，Esc 和點旁邊都能關；要你決定的照樣有「取消」', onPage, async () => {
+  const p = await open({ runs: [chat('a', 'a')] });
+  await p.at("window.refused['workflows.delete'] = 'a program is using it'");
+  const buttons = "[...document.querySelectorAll('.modal.ask button')].map((b) => b.textContent + (b === document.activeElement ? '*' : ''))";
+  const failed = async () => {
+    await askDelete(p, 'a');
+    assert.deepEqual(await p.at(buttons), ['取消*', '刪除對話']);
+    await p.press('Tab', 'Enter');
+    await p.until(`${QUESTION}[0] === '對話沒有刪除'`);
+    assert.deepEqual(await p.at(buttons), ['知道了*']);
+    // (Drawn after an answer, not after a key: its keys work a moment after it shows.)
+    await p.at('new Promise((r) => setTimeout(r, 50))');
+  };
+  await failed();
+  await p.press('Escape');
+  await p.until("!document.querySelector('.modal.ask')");
+  await failed();
+  // Beside the box, on the dimmed page.
+  await p.at("document.querySelector('.ask-back').dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))");
+  await p.until("!document.querySelector('.modal.ask')");
+  await failed();
+  await p.press('Enter');
+  await p.until("!document.querySelector('.modal.ask')");
+});
+
 // No page shows this view at the moment, so it is drawn without a browser.
 test('只能看的工作流設定也分層：同樣收成一行並寫出值，可以展開，裡面的控制項不能改', async () => {
   const b = await build({ stdin: { contents: `export { RoleSettings } from './packages/ui/src/components/RoleSettings';`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', write: false, logLevel: 'silent', jsx: 'automatic', external: ['react', 'react-dom', 'react/jsx-runtime', 'lucide-react'] });

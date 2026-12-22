@@ -42,6 +42,13 @@ test('RunStore.summary 帶出等待的種類：問題、核准（工作流仍在
   assert.equal(RunStore.summary(run({})).cwd, 'C:\\p');
 });
 
+test('RunStore.summary 帶出還沒結束的背景程序有幾個；沒有就沒有這一欄（重新啟動時發現已經不在的也不算）', () => {
+  const run = (...processes) => RunStore.summary({ id: 'r', config: { title: 't', cwd: '/p' }, status: 'completed', createdAt: 1, updatedAt: 2, agents: {}, processes });
+  assert.equal(run({ pid: 1 }, { pid: 2, alive: true }, { pid: 3, alive: false }, { pid: 4, alive: false, endedAt: 5 }).processes, 2);
+  assert.ok(!('processes' in run({ pid: 4, alive: false, endedAt: 5 })));
+  assert.ok(!('processes' in run()));
+});
+
 const spec = (id) => ({ id, name: id, command: id, run: { args: [] }, output: 'text' });
 function setup(o = {}) {
   // `dir`: the same data folder again (Aivenue restarted).

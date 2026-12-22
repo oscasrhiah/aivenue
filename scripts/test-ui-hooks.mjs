@@ -130,6 +130,13 @@ test('刪除對話前要說的隔離副本：對話裡任何一則還沒處理�
   assert.deepEqual(threads.map((x) => [x.ids.join(), x.copyLeft]), [['c1,c2', true], ['b1', false], ['a1,a2', true]]);
 });
 
+test('刪除對話前要說的背景程序：對話裡每一則還在執行的都加進來，包括編輯後被取代的那一則', () => {
+  const { api } = standInHub({});
+  const w = (id, threadId, createdAt, o = {}) => ({ id, threadId, title: id, status: 'completed', createdAt, updatedAt: createdAt, cwd: 'C:/p', ...o });
+  const threads = api.groupThreads([w('a1', 'a1', 1, { processes: 2 }), w('a2', 'a1', 2), w('b1', 'b1', 3), w('c1', 'c1', 4, { processes: 1, replacedBy: 'c2' }), w('c2', 'c1', 5, { processes: 1 })]);
+  assert.deepEqual(threads.map((x) => [x.ids.join(), x.processes]), [['c1,c2', 2], ['b1', 0], ['a1,a2', 2]]);
+});
+
 test('用量與額度整個頁面只要一次：開哪一段對話都不會再向背景服務要（也就不會再問供應商），之後照推送更新；自動指派的預覽只在額度變了才重算', async () => {
   const { api, sockets, push } = standInHub({});
   await tick();

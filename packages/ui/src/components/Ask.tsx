@@ -7,7 +7,7 @@ import { useDialogKeys } from './Kit';
  * Aivenue's own yes/no question. The browser's confirm() cannot be used: VS Code webviews block dialogs, so it
  * answers "cancel" at once and the action never happens.
  */
-type Question = { message: string; detail?: string; ok?: string; cancel?: string; danger?: boolean; resolve: (yes: boolean) => void };
+type Question = { message: string; detail?: string; ok?: string; cancel?: string | false; danger?: boolean; resolve: (yes: boolean) => void };
 
 let show: ((q: Question | undefined) => void) | undefined;
 
@@ -15,8 +15,9 @@ let show: ((q: Question | undefined) => void) | undefined;
  * Ask before doing something: one short question (`message`, the dialog's name), and what to know about it in a quieter
  * line (`detail`). `ok` and `cancel` say what each button does (e.g. 「刪除對話」 / 「取消」). With `danger` the button
  * that does it is red and the focus starts on the other one, so Enter alone never deletes or stops anything.
+ * `cancel: false`: a message, with nothing to decide and one button.
  */
-export function ask(message: string, opts: { detail?: string; ok?: string; cancel?: string; danger?: boolean } = {}): Promise<boolean> {
+export function ask(message: string, opts: { detail?: string; ok?: string; cancel?: string | false; danger?: boolean } = {}): Promise<boolean> {
   return new Promise((resolve) => {
     if (!show) return resolve(false);
     show({ message, ...opts, resolve });
@@ -66,9 +67,11 @@ function AskDialog({ q, id, answer }: { q: Question; id: string; answer: (yes: b
           </p>
         )}
         <div className="row gap end">
-          <button className="btn" autoFocus={!!q.danger} onClick={() => answer(false)}>
-            {q.cancel ?? t('取消', 'Cancel')}
-          </button>
+          {q.cancel !== false && (
+            <button className="btn" autoFocus={!!q.danger} onClick={() => answer(false)}>
+              {q.cancel ?? t('取消', 'Cancel')}
+            </button>
+          )}
           <button className={cx('btn', q.danger ? 'danger' : 'primary')} autoFocus={!q.danger} onClick={() => answer(true)}>
             {q.ok ?? t('確定', 'OK')}
           </button>
