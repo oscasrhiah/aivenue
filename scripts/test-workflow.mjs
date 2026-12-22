@@ -42,6 +42,7 @@ const bundled = await build({
       export { parseMarkdown, plain as mdPlain } from './packages/ui/src/markdown';
       export { resolveTarget as shotTarget, readPort, Cdp } from './packages/core/src/screenshot';
       export { doingNow } from './packages/ui/src/timeline';
+      export { matchesFilter, relativeDay } from './packages/ui/src/util';
       export { feed, preview as feedPreview, liveLine, turnSummary, reworkLine, plainPreview, stepState, isSubmissionText, groupLabel, groupCount, groupNames, checkRow, fullPath, errorPreview, isInternal, deliverableRows, batchesOf, batchCounts, runOverview, byFolder, shortTitle, deliverables, verificationStates, resultText, activityCounts, activityLabel, chatLines, issueCounts, verdictWords, reviseReason, talkOf, talkHead, talkState, workItems } from './packages/ui/src/timeline';
       export { actionsLink, ciDiagnosisBlock, diagnoseCi, failureSnippet, failureFocus, wantsCiDiagnosis } from './packages/core/src/ciDiagnose';
       export { storeCiLogs, ciLogPage, searchCiLogs } from './packages/core/src/ciLogs';
@@ -4317,6 +4318,27 @@ test('新對話的最近資料夾：依最近的活動排序、同一個資料�
   assert.equal(W.folderName('C:\\work\\csv-import\\'), 'csv-import');
   assert.equal(W.folderName('/home/u/proj'), 'proj');
   assert.equal(W.folderName('/'), '/');
+});
+
+test('對話清單的日期標題：今天、昨天、過去 7 天之後依月份分，今年寫月份，更早的寫年和月', () => {
+  const now = new Date(2026, 11, 22, 15, 30).getTime();
+  const at = (...d) => new Date(...d).getTime();
+  const zh = (ts) => W.relativeDay((z) => z, ts, now);
+  const en = (ts) => W.relativeDay((_z, e) => e, ts, now);
+  assert.deepEqual([at(2026, 11, 22, 0, 5), at(2026, 11, 21, 23, 50), at(2026, 11, 16, 9)].map(zh), ['今天', '昨天', '過去 7 天']);
+  assert.deepEqual([at(2026, 11, 3), at(2026, 10, 30, 23, 59), at(2026, 0, 1), at(2025, 11, 31, 23, 59), at(2025, 0, 1)].map(zh), ['12 月', '11 月', '1 月', '2025 年 12 月', '2025 年 1 月']);
+  assert.deepEqual([at(2026, 10, 30), at(2025, 11, 31)].map(en), ['November', 'December 2025']);
+});
+
+test('篩選對話：每個詞都要出現在標題或資料夾裡，不分大小寫與斜線方向；多數資料夾共有的家目錄開頭不算，貼上路徑時才算', () => {
+  const w = { title: '修正 CSV 匯入的編碼', cwd: 'C:\\Users\\Ann Lee\\work\\Billing' };
+  const fits = (f, x = w) => W.matchesFilter(x, f);
+  for (const f of ['', '  ', 'csv', '編碼 csv', 'billing', 'csv　BILLING', 'work/bill', 'C:\\Users\\Ann Lee\\work', 'c:/users/ann lee/work/billing']) assert.equal(fits(f), true, f);
+  for (const f of ['pdf', 'csv pdf', 'users', 'ann', 'D:\\work']) assert.equal(fits(f), false, f);
+  assert.equal(fits('home', { title: 'x', cwd: '/home/ann/csv' }), false, 'every folder on Linux starts with /home');
+  assert.equal(fits('home', { title: 'Home page', cwd: '/home/ann/csv' }), true);
+  assert.equal(fits('ann', { title: 'x', cwd: '/home/ann' }), true, 'the home folder itself has that name');
+  assert.equal(fits('x', { title: 'x' }), true, 'a summary without a folder');
 });
 
 test('活動紀錄收合時的一行：依種類計數（讀的檔、執行的指令、改的檔），同一個呼叫只算一次，Aivenue 自己的呼叫不算', () => {

@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeftRight, Asterisk, ChevronDown, ChevronRight, CircleOff, Folder, GitBranch, Lightbulb, Shuffle, Workflow, X } from 'lucide-react';
 import { Ico } from '../icons';
-import type { AdvisorConfig, AssignmentResult, AutoAssignPrefs, ContextConfig, ContextSharing, LimitsConfig, PermissionLevel, PreflightItem, ProviderInfo, ReviewTask, RoleConfig, StageConfig, VerifyConfig, WorkflowConfig, WorkflowPreset } from '../../../core/src/types';
+import type { AdvisorConfig, AssignmentResult, AutoAssignPrefs, ContextConfig, ContextSharing, LimitsConfig, MemoryMode, PermissionLevel, PreflightItem, ProviderInfo, ReviewTask, RoleConfig, StageConfig, VerifyConfig, WorkflowConfig, WorkflowPreset } from '../../../core/src/types';
 import { PreflightList, useMenuKeys } from './RunTools';
 import { ModelPicker } from './ModelPicker';
 import { PERMISSION_ICON, PermissionButton, permissionLabel, permissionRisk, SafetySection, useOpensDown } from './Safety';
@@ -13,7 +13,7 @@ import { editFlow, flowModeOf, setupOf, STANDARD_ROUNDS, type Setup } from '../.
 import { FlowButton, roleCount, useFitsRight, useFlowPick, usePresets } from './FlowMenu';
 import { useT } from '../i18n';
 import { cx, modelLabel, providerColor, providerName } from '../util';
-import { Dialog, Hint, RadioList, Seg, Switch } from './Kit';
+import { Dialog, FoldSect, Hint, RadioList, Seg, Switch } from './Kit';
 import { folderExample } from '../settingsView';
 
 export type RoleDraft = Omit<WorkflowConfig, 'goal' | 'title'>;
@@ -572,10 +572,11 @@ function LimitsSection({ value, onChange, disabled }: { value: LimitsConfig; onC
 }
 
 /** Check before sending: providers, models, folders, tools, GPUs and recovery. A dry run does the same without running agents. */
-function PreflightSection({ draft, onDryRun, runId }: { draft: RoleDraft; onDryRun?: () => void; runId?: string }) {
+function PreflightSection({ draft, onDryRun, items, setItems, runId }: { draft: RoleDraft; onDryRun?: () => void; items?: PreflightItem[]; setItems: (items: PreflightItem[]) => void; runId?: string }) {
   const t = useT();
-  const [items, setItems] = useState<PreflightItem[]>();
   const [busy, setBusy] = useState(false);
+  const errors = items?.filter((i) => i.level === 'error').length ?? 0;
+  const warnings = items?.filter((i) => i.level === 'warn').length ?? 0;
   const run = () => {
     setBusy(true);
     hub
@@ -586,13 +587,13 @@ function PreflightSection({ draft, onDryRun, runId }: { draft: RoleDraft; onDryR
       .finally(() => setBusy(false));
   };
   return (
-    <section className="sect">
-      <div className="sect-head">
-        <div>
-          <h4 className="sect-title">{t('預檢與試跑', 'Preflight and dry run')}</h4>
-          <Hint className="muted small" text={t('送出時也會自動檢查，有錯誤會先告訴你。預檢會看供應商是否登入、模型與推理強度是否存在、資料夾能否寫入、git、GPU、磁碟與中斷恢復。', 'Sending runs it too and tells you about errors first. It checks that providers are signed in, models and efforts exist, folders are writable, and git, GPUs, disk and recovery.')} />
-        </div>
-      </div>
+    <FoldSect
+      title={t('預檢與試跑', 'Preflight and dry run')}
+      value={busy ? t('檢查中…', 'Checking…') : errors ? t(`${errors} 個錯誤`, `${errors} error(s)`) : warnings ? t(`${warnings} 個警告`, `${warnings} warning(s)`) : items ? t('沒有問題', 'No problems') : t('送出時自動檢查', 'Checked when you send')}
+      tone={errors ? 'err' : warnings ? 'warn' : ''}
+      alert={errors > 0}
+    >
+      <Hint className="muted small" text={t('送出時也會自動檢查，有錯誤會先告訴你。預檢會看供應商是否登入、模型與推理強度是否存在、資料夾能否寫入、git、GPU、磁碟與中斷恢復。', 'Sending runs it too and tells you about errors first. It checks that providers are signed in, models and efforts exist, folders are writable, and git, GPUs, disk and recovery.')} />
       <div className="row gap">
         <button className="btn" disabled={busy || !draft.cwd} onClick={run}>
           {busy ? t('檢查中…', 'Checking…') : t('立即預檢', 'Check now')}
@@ -604,7 +605,7 @@ function PreflightSection({ draft, onDryRun, runId }: { draft: RoleDraft; onDryR
         )}
       </div>
       {items && <PreflightList items={items} showOk />}
-    </section>
+    </FoldSect>
   );
 }
 
@@ -750,9 +751,8 @@ export function claudeMains(t: ReturnType<typeof useT>, draft: RoleDraft, provid
   return out;
 }
 
-/** Warns when Claude Code would ignore the advisor (weaker than an agent's model) or refuse it. */
-function AdvisorPairingNote({ advisor, mains }: { advisor: string; mains: ClaudeMain[] }) {
-  const t = useT();
+/** The Claude models in this workflow that this advisor cannot advise, with why and who runs them. */
+function badPairings(advisor: string, mains: ClaudeMain[]) {
   const bad = new Map<string, { pairing: ReturnType<typeof advisorPairing>; who: string[] }>();
   for (const m of mains) {
     const pairing = advisorPairing(m.model, advisor);
@@ -761,6 +761,13 @@ function AdvisorPairingNote({ advisor, mains }: { advisor: string; mains: Claude
     if (!e.who.includes(m.who)) e.who.push(m.who);
     bad.set(m.model!, e);
   }
+  return bad;
+}
+
+/** Warns when Claude Code would ignore the advisor (weaker than an agent's model) or refuse it. */
+function AdvisorPairingNote({ advisor, mains }: { advisor: string; mains: ClaudeMain[] }) {
+  const t = useT();
+  const bad = badPairings(advisor, mains);
   if (!bad.size) return null;
   return (
     <div className="note warn small">
@@ -792,9 +799,13 @@ function ContextSizeSection({ value, onChange, providers, disabled, summaryOnly 
   const custom = !CAPACITIES.includes(cap);
   const label = (n: number) => (n >= 1_000_000 ? `${n / 1_000_000}M` : `${n / 1000}K`);
   const pct = (n: number) => `${Math.round(n * 100)}%`;
+  const at = value.compactAt ?? 0.8;
   return (
-    <section className="sect">
-      <h4 className="sect-title">{t('共用上下文的容量與壓縮', 'Shared context size & compaction')}</h4>
+    <FoldSect
+      title={t('共用上下文的容量與壓縮', 'Shared context size & compaction')}
+      value={t(`${label(cap)}，用到 ${pct(at)} 時壓縮`, `${label(cap)}, compacted at ${pct(at)}`)}
+      changed={cap !== CAPACITIES[0] || at !== 0.8 || !!value.compactor || (value.agentAskAt ?? 0.8) !== 0.8 || (value.organizeEvery ?? 30) !== 30 || (value.shareOfWindow ?? 0.5) !== 0.5}
+    >
       {/* One 說明 for the section: what each agent reads in and how the knowledge is organized are in it too (the
           rows' own labels say the rest). */}
       <Hint
@@ -896,7 +907,7 @@ function ContextSizeSection({ value, onChange, providers, disabled, summaryOnly 
           ))}
         </select>
       </div>
-    </section>
+    </FoldSect>
   );
 }
 
@@ -946,6 +957,14 @@ function FactRounds({ value, onChange, disabled }: { value: AdvisorConfig; onCha
   );
 }
 
+/** The advisor's model in short ("Opus", "Opus 5.5"), else who advises; empty while it is off. */
+const advisorWho = (t: ReturnType<typeof useT>, value: AdvisorConfig, providers: ProviderInfo[]): string =>
+  value.mode === 'claude'
+    ? modelLabel(value.claudeModel || 'opus')
+    : value.mode === 'cross'
+      ? (value.model ? modelLabel(value.model) : value.provider ? providerName(providers, value.provider) : '') || t('未選擇', 'not set')
+      : '';
+
 /**
  * The advisor in the composer, so its state is seen without opening the settings window: 「顧問：關」 when off, else
  * 「顧問：」 and its model's short name. Its menu takes the focus on the mode in use; the options under a mode (model, how
@@ -973,13 +992,8 @@ export function AdvisorButton({ value, providers, onChange, onOpen, mains }: { v
   // No room above (the new chat's composer near the top of its page): it opens downwards.
   const down = useOpensDown(open, menu, value.mode);
   useMenuKeys(open, menu, btn, () => setOpen(false), false, '[role="radio"]');
-  // Its model's short name ("Opus", "Opus 5.5"), else who advises; off is 「關」 after the colon, a state, not the verb.
-  const who =
-    value.mode === 'claude'
-      ? modelLabel(value.claudeModel || 'opus')
-      : value.mode === 'cross'
-        ? (value.model ? modelLabel(value.model) : value.provider ? providerName(providers, value.provider) : '') || t('未選擇', 'not set')
-        : t('關', 'off');
+  // Off is 「關」 after the colon, a state, not the verb.
+  const who = advisorWho(t, value, providers) || t('關', 'off');
   const label = `${t('顧問', 'Advisor')}：${who}`;
   return (
     <span className="perm-wrap" ref={ref}>
@@ -1022,9 +1036,12 @@ export function AdvisorButton({ value, providers, onChange, onOpen, mains }: { v
 /** Advisor mode: off, Claude Code's own advisor, or Aivenue's cross-vendor ask_advisor. */
 function AdvisorSection({ value, onChange, providers, disabled, mains }: { value: AdvisorConfig; onChange: (v: AdvisorConfig) => void; providers: ProviderInfo[]; disabled?: boolean; mains?: ClaudeMain[] }) {
   const t = useT();
+  const who = advisorWho(t, value, providers);
+  // Nobody would advise: Claude Code ignores this advisor, or the other vendor cannot run.
+  const p = providers.find((x) => x.spec.id === value.provider);
+  const useless = value.mode === 'claude' ? badPairings(value.claudeModel || 'opus', mains ?? []).size > 0 : value.mode === 'cross' && providers.length > 0 && (!p?.installed || p.auth.state === 'logged_out');
   return (
-    <section className="sect">
-      <h4 className="sect-title">{t('顧問模式', 'Advisor')}</h4>
+    <FoldSect title={t('顧問模式', 'Advisor')} value={[advisorModeLabel(t, value.mode), who].filter(Boolean).join(t('，', ', '))} changed={value.mode !== 'off'} alert={useless}>
       <RadioList
         label={t('顧問模式', 'Advisor')}
         hints="chosen"
@@ -1034,7 +1051,7 @@ function AdvisorSection({ value, onChange, providers, disabled, mains }: { value
         choices={(['off', 'claude', 'cross'] as const).map((m) => ({ value: m, label: advisorModeLabel(t, m), hint: <Hint text={advisorModeHint(t, m)} /> }))}
       />
       <AdvisorOptions value={value} onChange={onChange} providers={providers} disabled={disabled} mains={mains} />
-    </section>
+    </FoldSect>
   );
 }
 
@@ -1075,6 +1092,10 @@ function SubagentModels({ providers, models, onChange, disabled }: { providers: 
     </div>
   );
 }
+
+const memoryLabel = (t: ReturnType<typeof useT>, m: MemoryMode) => ({ full: t('完整', 'Full'), readonly: t('只讀', 'Read only'), off: t('完全不用', 'Off') })[m];
+
+const sharingLabel = (t: ReturnType<typeof useT>, s: ContextSharing) => ({ summary: t('只交摘要', 'Summaries'), on_demand: t('摘要加查閱', 'Summaries and lookup'), full: t('完整交接', 'Full hand-offs') })[s];
 
 export function RoleSettings({
   draft,
@@ -1127,6 +1148,11 @@ export function RoleSettings({
   const prefs = draft.assignment?.auto ?? DEFAULT_AUTO;
   const setPrefs = (patch: Partial<AutoAssignPrefs>) => set({ assignment: { mode: 'auto', auto: { ...prefs, ...patch } } });
   const preview = useAssignPreview(readOnly ? null : draft, providers);
+  // What 「立即預檢」 found, for the sections it is about.
+  const [checks, setChecks] = useState<PreflightItem[]>();
+  // The default for sub-agents, to mark what differs from it.
+  const usual = defaultDraft(providers).subagents;
+  const subProviders = providers.filter((p) => (auto ? p.installed && p.auth.state === 'logged_in' : sub.allowed.includes(p.spec.id)));
   const flowTitle = useId();
   const folderTitle = useId();
   const memoryTitle = useId();
@@ -1306,7 +1332,7 @@ export function RoleSettings({
           </div>
         </section>
 
-        <ExtraDirs disabled={readOnly} dirs={draft.extraDirs ?? []} canPick={canPickFolder} onChange={(extraDirs) => set({ extraDirs })} />
+        <ExtraDirs disabled={readOnly} dirs={draft.extraDirs ?? []} canPick={canPickFolder} onChange={(extraDirs) => set({ extraDirs })} checks={checks} />
 
         {mode === 'review' && <ReviewSection draft={draft} providers={providers} auto={auto} disabled={readOnly} onChange={set} />}
         {mode !== 'review' && (
@@ -1340,10 +1366,7 @@ export function RoleSettings({
         {mode !== 'review' && <GoalSection disabled={readOnly} value={draft.verify ?? { enabled: false, by: 'planner' }} providers={providers} auto={auto} implementer={draft.implement.author.provider} onChange={(verify) => set({ verify })} />}
         <LimitsSection disabled={readOnly} value={draft.limits ?? { enabled: false }} onChange={(limits) => set({ limits })} />
 
-        <section className="sect">
-          <h4 className="sect-title" id={memoryTitle}>
-            {t('專案記憶', 'Project memory')}
-          </h4>
+        <FoldSect title={t('專案記憶', 'Project memory')} titleId={memoryTitle} value={memoryLabel(t, draft.memory?.mode ?? 'full')} changed={(draft.memory?.mode ?? 'full') !== 'full'}>
           <Hint
             className="muted small"
             text={t(
@@ -1357,22 +1380,21 @@ export function RoleSettings({
             value={draft.memory?.mode ?? 'full'}
             onChange={(m) => set({ memory: { mode: m } })}
             choices={[
-              { value: 'full', label: t('完整', 'Full'), hint: t('帶入記憶，並寫入新的候選。', 'Give it to agents and write new candidates.') },
-              { value: 'readonly', label: t('只讀', 'Read only'), hint: t('只帶入，不寫入任何東西。', 'Give it, write nothing.') },
-              { value: 'off', label: t('完全不用', 'Off'), hint: t('不帶入也不寫入，專案 Skill 照常載入。', 'Neither; project Skills still load.') },
+              { value: 'full', label: memoryLabel(t, 'full'), hint: t('帶入記憶，並寫入新的候選。', 'Give it to agents and write new candidates.') },
+              { value: 'readonly', label: memoryLabel(t, 'readonly'), hint: t('只帶入，不寫入任何東西。', 'Give it, write nothing.') },
+              { value: 'off', label: memoryLabel(t, 'off'), hint: t('不帶入也不寫入，專案 Skill 照常載入。', 'Neither; project Skills still load.') },
             ]}
           />
-        </section>
+        </FoldSect>
 
         {mode !== 'review' && (
-          <section className="sect">
-            <div className="sect-head">
-              <div>
-                <h4 className="sect-title">{t('子 agent', 'Sub-agents')}</h4>
-                <div className="muted small">{t('任何角色都能把子任務交給以下供應商', 'Any role may delegate sub-tasks to these providers')}</div>
-              </div>
-              <Switch label={t('子 agent', 'Sub-agents')} disabled={readOnly} checked={sub.enabled} onChange={(on) => set({ subagents: { ...sub, enabled: on } })} />
-            </div>
+          <FoldSect
+            title={t('子 agent', 'Sub-agents')}
+            value={sub.enabled ? t(`開啟，${subProviders.length} 家`, `On, ${subProviders.length} provider(s)`) : t('關閉', 'Off')}
+            changed={!sub.enabled || sub.maxDepth !== usual.maxDepth || sub.maxConcurrent !== usual.maxConcurrent || Object.keys(sub.models ?? {}).length > 0 || (!auto && usual.allowed.some((id) => !sub.allowed.includes(id)))}
+            control={<Switch label={t('子 agent', 'Sub-agents')} disabled={readOnly} checked={sub.enabled} onChange={(on) => set({ subagents: { ...sub, enabled: on } })} />}
+          >
+            <div className="muted small">{t('任何角色都能把子任務交給以下供應商', 'Any role may delegate sub-tasks to these providers')}</div>
             {sub.enabled && (
               <div className="sect-body">
                 {auto ? (
@@ -1395,7 +1417,7 @@ export function RoleSettings({
                 )}
                 <SubagentModels
                   disabled={readOnly}
-                  providers={providers.filter((p) => (auto ? p.installed && p.auth.state === 'logged_in' : sub.allowed.includes(p.spec.id)))}
+                  providers={subProviders}
                   models={sub.models ?? {}}
                   onChange={(models) => set({ subagents: { ...sub, models } })}
                 />
@@ -1409,13 +1431,10 @@ export function RoleSettings({
                 </div>
               </div>
             )}
-          </section>
+          </FoldSect>
         )}
 
-        <section className="sect">
-          <h4 className="sect-title" id={sharingTitle}>
-            {t('上下文分享', 'Context sharing')}
-          </h4>
+        <FoldSect title={t('上下文分享', 'Context sharing')} titleId={sharingTitle} value={sharingLabel(t, draft.contextSharing ?? 'on_demand')} changed={(draft.contextSharing ?? 'on_demand') !== 'on_demand'}>
           <RadioList
             labelledBy={sharingTitle}
             hints="chosen"
@@ -1423,26 +1442,26 @@ export function RoleSettings({
             value={draft.contextSharing ?? 'on_demand'}
             onChange={(m) => set({ contextSharing: m })}
             choices={[
-              { value: 'summary' as ContextSharing, label: t('只交摘要', 'Summaries'), hint: t('agent 之間只交接計畫、審查意見與摘要，最省上下文。', 'Agents only hand over the plan, reviews and summaries; uses the least context.') },
+              { value: 'summary' as ContextSharing, label: sharingLabel(t, 'summary'), hint: t('agent 之間只交接計畫、審查意見與摘要，最省上下文。', 'Agents only hand over the plan, reviews and summaries; uses the least context.') },
               {
                 value: 'on_demand' as ContextSharing,
-                label: t('摘要加查閱', 'Summaries and lookup'),
+                label: sharingLabel(t, 'on_demand'),
                 hint: <Hint text={t('每個 agent 會看到其他人做了什麼與共用筆記。需要時可用 read_context 讀任何人的完整紀錄，包括回覆、指令與輸出，也能用 post_note 留筆記給後面的人。', "Each agent sees who did what plus shared notes. It can read anyone's full transcript, replies, commands and output, with read_context when needed, and leave notes with post_note.")} />,
               },
               {
                 value: 'full' as ContextSharing,
-                label: t('完整交接', 'Full hand-offs'),
+                label: sharingLabel(t, 'full'),
                 hint: <Hint text={t('另外附上每個 agent 自己寫的完整交接，不只前一棒；細節較多，也會多用一些上下文。這是 agent 寫的交接，不是原始對話，任何人的完整對話仍用 read_context 查。', "Also includes every agent's whole hand-off, not only the previous one; more detail for a bit more context. It is written by the agent itself rather than its raw conversation; anyone's whole conversation is still one read_context away.")} />,
               },
             ]}
           />
-        </section>
+        </FoldSect>
 
         <ContextSizeSection disabled={readOnly} providers={providers} value={draft.context ?? {}} onChange={(context) => set({ context })} summaryOnly={(draft.contextSharing ?? 'on_demand') === 'summary'} />
 
         <AdvisorSection disabled={readOnly} providers={providers} value={draft.advisor ?? { mode: 'off' }} onChange={(advisor) => set({ advisor })} mains={claudeMains(t, draft, providers, preview.result)} />
 
-        {!readOnly && <PreflightSection draft={draft} onDryRun={onDryRun} runId={runId} />}
+        {!readOnly && <PreflightSection draft={draft} onDryRun={onDryRun} items={checks} setItems={setChecks} runId={runId} />}
 
         {!readOnly && (
           <section className="sect">
@@ -1469,7 +1488,7 @@ export function RoleSettings({
 }
 
 /** Folders besides the working folder that every agent may read and explore (like Claude Code's --add-dir). */
-function ExtraDirs({ dirs, disabled, canPick, onChange }: { dirs: string[]; disabled?: boolean; canPick: boolean; onChange: (dirs: string[]) => void }) {
+function ExtraDirs({ dirs, disabled, canPick, onChange, checks }: { dirs: string[]; disabled?: boolean; canPick: boolean; onChange: (dirs: string[]) => void; checks?: PreflightItem[] }) {
   const t = useT();
   const [text, setText] = useState('');
   const add = (p: string) => {
@@ -1478,8 +1497,12 @@ function ExtraDirs({ dirs, disabled, canPick, onChange }: { dirs: string[]; disa
     setText('');
   };
   return (
-    <section className="sect">
-      <h4 className="sect-title">{t('額外資料夾', 'Extra folders')}</h4>
+    <FoldSect
+      title={t('額外資料夾', 'Extra folders')}
+      value={dirs.length ? t(`${dirs.length} 個`, `${dirs.length} folder(s)`) : t('沒有', 'None')}
+      changed={dirs.length > 0}
+      alert={checks?.some((c) => c.level === 'error' && dirs.some((d) => c.message.includes(d)))}
+    >
       <Hint className="muted small" text={t('工作資料夾以外，所有 agent 都能讀取和探索的資料夾，例如函式庫原始碼、文件或另一個專案。agent 會把它們當參考資料，不會修改，除非你要求。', 'Folders besides the working folder that every agent may read and explore, e.g. a library\'s source, docs or another project. Agents treat them as reference and leave them unchanged unless you ask.')} />
       {dirs.length > 0 && (
         <ul className="extra-dirs">
@@ -1519,6 +1542,6 @@ function ExtraDirs({ dirs, disabled, canPick, onChange }: { dirs: string[]; disa
           )}
         </div>
       )}
-    </section>
+    </FoldSect>
   );
 }

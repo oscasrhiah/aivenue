@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { CircleCheck, CircleX, FileMinus, FilePen, FilePlus, Folder, Hourglass, LoaderCircle, X, type LucideIcon } from 'lucide-react';
 import { Ico } from '../icons';
 import type { AgentRunInfo, ProviderInfo, TrackedProcess, WorkflowRun } from '../../../core/src/types';
@@ -8,7 +8,7 @@ import { doingNow, isLive, procAlive, type WorkFile, type workItems } from '../t
 import { agentRole, agentStatus, cx, elapsed, folderName, modelLabel, providerName, subTitle, turnEnd } from '../util';
 import { cameBack, STATUS_ICON } from './AgentMap';
 import { AgentWindow, ProcessWindow } from './DetailWindows';
-import { tabInside } from './Kit';
+import { useOverlayKeys } from './Kit';
 import { FileWindow, fileSize, isImage } from './Outputs';
 import { Talk } from './Talk';
 
@@ -78,17 +78,7 @@ export function WorkDetailWindow({ detail, runs, providers, onGo, onClose }: { d
 export function WorkPanel({ run, items, providers, onImage, onOpen, onClose, over }: { run: WorkflowRun; items: ReturnType<typeof workItems>; providers: ProviderInfo[]; onImage: (src: string) => void; onOpen: (d: WorkDetail) => void; onClose: () => void; over: boolean }) {
   const t = useT();
   const box = useRef<HTMLElement>(null);
-  useEffect(() => {
-    if (!over) return;
-    // Not while something over it (a window, a picture, the chat list) takes the key.
-    const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || !box.current || document.querySelector('.modal-back, .lightbox, .sidebar.open')) return;
-      if (e.key === 'Escape') onClose();
-      else if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey) tabInside(box.current, e);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  });
+  useOverlayKeys(box, over, onClose, '.modal-back, .lightbox, .sidebar.open');
   const { files, procs, waits, agents, outside, cut } = items;
   const messages = run.messages ?? [];
 

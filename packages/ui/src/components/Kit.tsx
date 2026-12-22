@@ -109,6 +109,27 @@ export function useDialogKeys(box: React.RefObject<HTMLElement | null>, onEscape
 }
 
 /**
+ * The keyboard of a part that lies over the page while `open` (the chat list and the work panel in a narrow window): Tab
+ * and Shift+Tab go round inside it, Esc closes it. Not while something on top of it (`above`) takes the keys. Handled
+ * last, on the window, as a dialog's Tab is: a row's menu that closes on Tab has put the focus back on its button by
+ * then, and what takes the Esc for itself (a name being edited, a filter with text in it) has prevented it.
+ */
+export function useOverlayKeys(box: React.RefObject<HTMLElement | null>, open: boolean, onClose: () => void, above = '.modal-back, .lightbox') {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !box.current || document.querySelector(above)) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      } else if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey) tabInside(box.current, e);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+}
+
+/**
  * A dialog: a title and a close button in its head, its content scrolling in between, and a footer under that (never
  * over it). A click on the dimmed page closes it unless `keepOpen`. `size` sets its width; below 520px every dialog
  * becomes a full-height sheet. `lead` goes before the title (a back button), `onEscape` replaces closing on Esc.
@@ -182,6 +203,49 @@ export function Fold({ open, onToggle, children, className, controls }: { open: 
     <button type="button" className={cx('fold-btn', className)} aria-expanded={open} aria-controls={controls} onClick={onToggle}>
       <Ico i={ChevronRight} size={14} className={cx('fold-chev', open && 'open')} /> {children}
     </button>
+  );
+}
+
+/** The folded sections the user opened, by title: they stay open while the app runs (not saved). */
+const opened = new Set<string>();
+
+/**
+ * A section of a long window folded to one row: its name and what is set in it now, marked (`changed`) when anything in
+ * it is not the default. A `control` beside the name (a switch) works folded too. With an `alert` (something in it needs
+ * a look) it opens by itself.
+ */
+export function FoldSect({ title, titleId, value, tone, changed, alert, control, children }: { title: string; titleId?: string; value: string; tone?: '' | 'warn' | 'err'; changed?: boolean; alert?: boolean; control?: ReactNode; children: ReactNode }) {
+  const t = useT();
+  const id = useId();
+  const [open, setOpen] = useState(() => opened.has(title) || !!alert);
+  useEffect(() => {
+    if (alert) setOpen(true);
+  }, [alert]);
+  const toggle = () => {
+    setOpen(!open);
+    if (open) opened.delete(title);
+    else opened.add(title);
+  };
+  return (
+    <section className={cx('sect sect-fold', open && 'open')}>
+      <div className="sect-head">
+        <h4 className="sect-title">
+          <Fold className="sect-toggle" open={open} controls={open ? id : undefined} onToggle={toggle}>
+            <span id={titleId}>{title}</span>
+            <span className={cx('sect-value', tone, changed && 'changed')} title={changed ? t('和預設不同', 'Not the default') : undefined}>
+              {value}
+              {changed && <span className="sr-only">{t('，和預設不同', ', not the default')}</span>}
+            </span>
+          </Fold>
+        </h4>
+        {control}
+      </div>
+      {open && (
+        <div id={id} className="sect-in">
+          {children}
+        </div>
+      )}
+    </section>
   );
 }
 
