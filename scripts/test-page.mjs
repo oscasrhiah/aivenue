@@ -1511,6 +1511,25 @@ test('停止的工作流先在輸入框下改了權限再接續：先把改過�
   assert.deepEqual(await p.at(calls), ['resumeInterrupted b ""']);
 });
 
+test('連按兩下「接續」只接續一次，不會多出「只有已中斷或已停止的工作流可以接續」；沒有接續成時可以再按', onPage, async () => {
+  const over = (id, status, o) => Object.assign(working(), { id, status, endedAt: NOW, stages: { plan: { status: 'approved', rounds: [] }, implement: { status: 'cancelled', rounds: [] } }, ...o });
+  const p = await open({ runs: [over('a', 'cancelled'), over('b', 'interrupted', { interruptedFrom: 'running' })], providers: PROVIDERS }, { hash: '#/run/a' });
+  const resumed = asked('workflows.resumeInterrupted', 'c.id');
+  for (const [id, label] of [['a', '接續原工作流'], ['b', '接續']]) {
+    await p.at(`location.hash = '#/run/${id}'; window.calls = []; window.refused = { 'workflows.resumeInterrupted': '連線中斷' }`);
+    const button = `[...document.querySelectorAll('.chat .note .btn')].find((b) => b.textContent.trim() === '${label}')`;
+    await p.until(`!!${button}`);
+    await p.at(`${button}.focus()`);
+    await p.press('Enter');
+    assert.equal(await p.until(NOTE), '連線中斷');
+    await p.at('window.refused = {}');
+    await p.press('Enter', 'Enter');
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(await p.at(resumed), `["${id}","${id}"]`, 'the one that was refused, and one more');
+    assert.equal(await p.at(`${NOTE} ?? null`), null);
+  }
+});
+
 test('工作流停止後才選的隔離模式、資料夾、安全檢查，接續的工作流不會照著做：按之前就寫出來；執行中畫面寫的是它自己的，中途改別的設定、離開再回來都不會弄丟選好的；執行中重新送出會帶著，結束後選好的還在', onPage, async () => {
   const run = Object.assign(working(), { status: 'cancelled', endedAt: NOW, stages: { plan: { status: 'approved', rounds: [] }, implement: { status: 'cancelled', rounds: [] } } });
   const p = await open({ runs: [run], providers: PROVIDERS, next: chat('b', 'b', { run: LIVE }) }, { hash: '#/run/a' });

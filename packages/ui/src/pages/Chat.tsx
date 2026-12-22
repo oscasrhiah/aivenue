@@ -1494,7 +1494,8 @@ export function Chat({ id }: { id?: string }) {
   // Takes up a stopped or interrupted workflow again, with what the page shows: settings changed here meanwhile were kept
   // for the next message, so they are handed over first.
   const resumeStopped = async () => {
-    if (!run) return;
+    if (!run || resuming.current) return;
+    resuming.current = true;
     setError(undefined);
     const now = runDraft ?? run.config;
     const patch = runChange(run.config, now, run.config);
@@ -1502,10 +1503,12 @@ export function Chat({ id }: { id?: string }) {
       if (Object.keys(patch).length) await hub.call('workflows.updateConfig', { id: run.id, patch });
       if (memoryMode(now) !== memoryMode(run.config)) await hub.call('workflows.setMemoryMode', { id: run.id, mode: memoryMode(now) });
       await hub.call('workflows.resumeInterrupted', { id: run.id });
+      setTimeout(() => (resuming.current = false), 1000);
       const later = forNextMessage(now, run.config, true);
       setNext(later);
       keepUnsent(draftKey, () => ({ settings: later }));
     } catch (e) {
+      resuming.current = false;
       setError((e as Error).message);
     }
   };
