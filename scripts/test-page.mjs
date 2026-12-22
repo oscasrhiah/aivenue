@@ -68,7 +68,8 @@ function standInHub(data) {
       return (data.presets = data.presets.filter((x) => x.id !== id));
     },
     'workflows.list': lists,
-    'workflows.get': ({ id }) => data.runs.find((r) => r.id === id),
+    // (One whose record cannot be read is only in the list.)
+    'workflows.get': ({ id }) => data.runs.find((r) => r.id === id && !r.summary?.damaged),
     'workflows.cost': ({ id }) => data.costs[id],
     'workflows.preflight': ({ config }) => data.checks ?? (config.extraDirs ?? []).map((d) => ({ level: 'error', area: 'path', message: `找不到額外資料夾：${d}` })),
     'workflows.rename': ({ id, title }) => {
@@ -1035,6 +1036,24 @@ test('同一段對話裡較早的訊息，隔離副本還沒處理的也有看�
   await p.click('.newer-msgs a');
   await p.until("location.hash === '#/run/a3' && !!document.querySelector('.earlier-msg')");
   assert.equal(await p.at(`!!${later}`), false);
+});
+
+test('紀錄讀不出來的對話，頁面上可以再讀一次：還是讀不出來就說一聲；讀得出來就直接顯示，不必先去別的頁面，焦點到標題', onPage, async () => {
+  const held = { damaged: '/data/runs/a', held: true, title: '現在讀不出來 12/23 05:00' };
+  const p = await open({ runs: [chat('a', 'a', { run: { summary: held } })], providers: PROVIDERS });
+  await p.at("location.hash = '#/run/a'");
+  const button = "[...document.querySelectorAll('.chat-deleted .btn')].find((b) => b.textContent.trim() === '再讀一次')";
+  await p.until(`!!${button}`);
+  await p.at(`${button}.focus()`);
+  await p.press('Enter');
+  assert.match(await p.until("/還是讀不出來/.exec(document.querySelector('.chat-deleted').textContent) && document.querySelector('.chat-deleted').textContent"), /\d\d:\d\d:\d\d 再讀過，還是讀不出來/);
+  assert.equal(await p.at("document.activeElement.textContent.trim()"), '再讀一次');
+  // The program lets go; the hub sends what it could read.
+  await p.at("delete window.hub.runs[0].summary");
+  await p.press('Enter');
+  await p.at("window.show('a'); window.relist()");
+  await p.until("document.querySelector('.title-text')?.textContent === 'a' && document.activeElement.className === 'title-text'");
+  await p.until("!/讀不出來/.test(document.getElementById('root').textContent)");
 });
 
 test('對話載入時寫「載入中…」，找不到的寫明並可以開新對話，都不是新對話的首頁：那裡打的字不會變成新的任務', onPage, async () => {
