@@ -191,8 +191,9 @@ test('桌面版：有工作流在執行時，關閉視窗先問一次；取消�
     d = await start();
     d.question = question;
     d[who].emit(what);
+    if (who === 'win') assert.equal(d.did.at(-1), 'hub closed', 'Windows gives no other chance to save');
     d.win.close();
-    assert.deepEqual([d.win.gone, d.asked.length], [true, 0], what);
+    assert.deepEqual([d.win.gone, d.asked.length, d.did.filter((x) => x === 'hub closed').length], [true, 0, 1], what);
   }
   // Ctrl+C, a kill or a logout: Electron closes the window itself, without window-all-closed. The hub closes first all the
   // same (its agents end, the files with keys go); asked once more meanwhile, the app goes at once.

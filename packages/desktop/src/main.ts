@@ -52,8 +52,13 @@ app.on('before-quit', () => (leaving = true));
 /** Closing the window stops the workflows at work: asked once. */
 function askToClose(w: BrowserWindow) {
   let asking = false;
-  // (Windows ends the session: never held up.)
-  w.on('session-end', () => (leaving = true));
+  // Windows ends the session: never held up, and nothing else is said before the app is gone. The hub saves the workflows
+  // and deletes the files with keys at once.
+  w.on('session-end', () => {
+    leaving = true;
+    void hub?.close().catch(() => undefined);
+    hub = undefined;
+  });
   w.on('close', (e) => {
     const q = leaving ? undefined : hub?.closeQuestion();
     if (!q) return;
