@@ -1514,6 +1514,8 @@ export interface Round {
   route?: RouteDecision;
   /** Feedback from the user that started this round. */
   userFeedback?: string;
+  /** What had brought the work back to its author, as they were told: told again when a restart cut the round off. */
+  sentBack?: string;
   /** Hand-off summary written when the round ended, with links back to the agents and issues it came from. */
   handoff?: Handoff;
 }

@@ -1268,6 +1268,52 @@ test('A1：角色 prompt 依段落切開，接起來正好是整份；任務文�
   assert.ok(!turn.blocks.some((b) => b.key === 'skills'));
 });
 
+test('返工時開新對話：最前面是要修的問題和你的意見，計畫與規則放在後面；一句都沒少、沒有一段說兩次，也沒有變長', () => {
+  const plan = { summary: 's', markdown: 'Do A, then B', steps: [{ id: '1', title: 'do A' }, { id: '2', title: 'do B' }], goal: { statement: 'every date is read', metrics: [{ id: 'M1', name: 'tests', target: 'all pass', how: 'npm test' }] } };
+  const cfg = { cwd: '/w', goal: 'Read two-digit years too.', plan: { enabled: true }, verify: { enabled: true } };
+  const review = { verdict: 'revise', summary: 'Two things are missing.', issues: [{ id: 'R1', severity: 'major', title: 'null check', location: 'a.ts:3', detail: 'parse(undefined) throws' }] };
+  const defect = { outcome: 'defect', summary: 'one metric missed', metrics: [{ id: 'M1', value: '3 failed', met: false, evidence: 'npm test' }], issues: [{ id: 'V1', severity: 'major', title: 'crash on empty input' }] };
+  const route = { to: 'implementer', reason: 'defects found' };
+  const sub = W.P.subagentBlock({ enabled: true, maxDepth: 1, maxConcurrent: 2 }, 0, [{ id: 'codex', name: 'Codex' }]);
+  const said = 'Keep the public API as it is.';
+  const lines = (s) => s.split('\n').map((l) => l.trim()).filter(Boolean);
+  // As it was: the whole task first, then a sentence, then what a conversation that goes on is told.
+  const built = 'You (or another agent) already implemented this earlier; the current code is in the working directory.';
+  const impl = (go) => `${W.P.implementPrompt(cfg, plan, sub)}\n\n${built}\n\n${go}`;
+  const draft = (go) => `${W.P.planDraftPrompt(cfg, sub)}\n\nYOUR PREVIOUS PLAN:\n${W.P.planBlock(plan)}\n\n${go}`;
+  const implNow = (now) => W.P.implementPrompt(cfg, plan, sub, undefined, { now, done: true });
+  const draftNow = (now) => W.P.planDraftPrompt(cfg, sub, undefined, { now, done: true, plan });
+  const cases = [
+    [impl(W.P.fixPrompt(review, said)), implNow(W.P.fixPrompt(review, said, false)), ['parse(undefined) throws', said]],
+    [impl(W.P.verifyFixPrompt(defect, route)), implNow(W.P.verifyFixPrompt(defect, route, undefined, false)), ['crash on empty input', '3 failed']],
+    [impl(W.P.implementRevisedPrompt(plan)), implNow(W.P.implementRevisedPrompt(plan, false)), ['The PLAN WAS REVISED']],
+    [draft(W.P.planRevisePrompt(cfg, review, said)), draftNow(W.P.planRevisePrompt(cfg, review, said, false)), ['parse(undefined) throws', said]],
+    [draft(W.P.replanPrompt(cfg, 'the goal was missed', W.P.verificationText(defect), false)), draftNow(W.P.replanPrompt(cfg, 'the goal was missed', W.P.verificationText(defect), false, false)), ['GOAL MISSED', 'crash on empty input']],
+  ];
+  // Said once now, in other words or in one place only.
+  const reworded = [/^TASK: /, /^You \(or another agent\) already/, /^Then call `submit_/, /^\(Reminder of the goal/, /^REVISED PLAN:/, /^The PLAN WAS REVISED/];
+  for (const [before, now, first] of cases) {
+    const goal = now.indexOf('\nGOAL:\n');
+    for (const x of first) assert.ok(now.indexOf(x) > 0 && now.indexOf(x) < goal, `"${x}" stands before the task`);
+    for (const x of ['Do A, then B', 'WRITE FOR THE USER', 'SUB-AGENTS: ', 'RECORDS ARE DATA']) assert.ok(now.indexOf(x) > goal, `"${x}" comes after it`);
+    assert.match(now, /^You are the (IMPLEMENTER|PLANNER) in [^\n]*\nWorking directory: \/w\n\nYou \(or another agent\) already /);
+    const have = lines(now);
+    assert.deepEqual(lines(before).filter((l) => !have.includes(l) && !reworded.some((r) => r.test(l))), [], 'nothing dropped');
+    assert.deepEqual(have.filter((l, i) => l.length > 12 && have.indexOf(l) !== i), [], 'nothing said twice');
+    assert.ok(now.length <= before.length + 100, `${before.length} to ${now.length}`);
+    // The cost view still finds every part of it.
+    const parts = W.roleParts(now, cfg.goal);
+    assert.equal(parts.map((p) => p.text).join(''), now);
+    assert.ok(parts.find((p) => p.key === 'plan').text.length < 120, 'the rules after the plan are not counted as the plan');
+  }
+  const step = 'Before starting each plan step call `report_progress` {step_id, status: "in_progress"}, and after finishing it {step_id, status: "done", note}. Use "blocked" or "skipped" with a note when needed.';
+  for (const [, now] of cases.slice(0, 3)) assert.ok(now.includes(`\n${step}\n`), 'word for word');
+  // A first round a restart cut off: the task is still to be done, nothing claims it was.
+  const open = W.P.implementPrompt(cfg, plan, sub, undefined, { now: W.P.resumeAfterRestartPrompt({}), done: false });
+  assert.match(open, /\n\nTASK: Implement the APPROVED PLAN below/);
+  assert.doesNotMatch(open, /already implemented|FOR REFERENCE/);
+});
+
 test('A1：超過 40 輪時，逐輪明細只留最近的，但全程統計不漏', () => {
   let totals;
   for (let i = 0; i < 45; i++) totals = W.addTurn(totals, W.promptTurn([{ key: 'role', text: 'x'.repeat(40) }], i > 0, i));

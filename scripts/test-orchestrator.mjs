@@ -408,6 +408,45 @@ test('下一輪不接續上一輪的 CLI 對話：開新對話，帶最近的對
   assert.match(String(logText), /CONVERSATION LOG — page 1 of 1[\s\S]*first try/);
 });
 
+/** The top of a prompt: all that comes before the task itself (its GOAL). */
+const topOf = (p) => p.slice(0, p.indexOf('\nGOAL:\n'));
+const hits = (s, x) => s.split(x).length - 1;
+
+test('返工的新對話一開頭就是要修什麼：程式碼審查、目標驗收、計畫審查、改過的計畫都一樣，你補充的話也在最前面；計畫只出現一次', async () => {
+  const { orch, cwd } = setup();
+  const seen = { planner: [], executor: [] };
+  const keep = (r, then) => async (o, secret, a) => {
+    seen[r].push(a.prompt.split('HAND-OFF TO YOU')[0]);
+    if (then.error) return { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: then.error };
+    await o.callTool(secret, then.tool, then.args);
+  };
+  const issue = (id, title) => ({ tool: 'submit_review', args: { verdict: 'revise', summary: 'no', issues: [{ id, severity: 'major', title }] } });
+  fakeAgents(orch, {
+    planner: [1, 2, 3].map(() => keep('planner', defaults.planner)),
+    plan_reviewer: [issue('R1', 'no rollback step'), defaults.plan_reviewer],
+    executor: [defaults.executor, { error: 'segfault' }, defaults.executor, defaults.executor, defaults.executor].map((x) => keep('executor', x)),
+    code_reviewer: [issue('R1', 'missing null check'), defaults.code_reviewer],
+    verifier: verify(verdict('defect', false, [{ id: 'V1', severity: 'major', title: 'crash on empty input' }]), verdict('not_met', false), verdict('met', true)),
+  });
+  const id = orch.start(config(cwd)).id;
+  // The fix ended without a result; the user has it tried again and adds something.
+  const p = await waitPending(orch, id);
+  orch.decide(id, p.pending.id, 'retry', 'leave parser.js alone');
+  const r = await settle(orch, id);
+  assert.equal(r.status, 'completed', r.error);
+
+  const [, revise, replan] = seen.planner;
+  assert.match(topOf(revise), /^You are the PLANNER[\s\S]*already wrote a plan[\s\S]*PLAN REVIEWER requested changes[\s\S]*R1 \[major\] no rollback step/);
+  assert.match(topOf(replan), /GOAL MISSED/);
+  for (const x of [revise, replan]) assert.equal(hits(x, 'YOUR PREVIOUS PLAN:\n'), 1);
+  const [first, , fix, defect, revised] = seen.executor;
+  assert.doesNotMatch(first, /already implemented/);
+  assert.match(topOf(fix), /^You are the IMPLEMENTER[\s\S]*already implemented this; the current code is in the working directory\.\nThe CODE REVIEWER found problems[\s\S]*R1 \[major\] missing null check[\s\S]*USER NOTE: leave parser\.js alone/);
+  assert.match(topOf(defect), /GOAL VERIFICATION found defects[\s\S]*V1 \[major\] crash on empty input/);
+  assert.match(topOf(revised), /The PLAN WAS REVISED/);
+  for (const x of [fix, defect, revised]) assert.deepEqual(['APPROVED PLAN:\n', 'REVISED PLAN:\n', 'GOAL TO MEET', 'end your reply with a single fenced'].map((s) => hits(x, s)), [1, 0, 1, 1]);
+});
+
 test('結果遺失：程序結束卻沒交結果 → 不算成功，由使用者決定', async () => {
   const { orch, cwd } = setup();
   fakeAgents(orch, { executor: [{ nothing: true }, defaults.executor] });
@@ -1561,7 +1600,7 @@ test('Aivenue 重新啟動（更新）後：工作流從中斷的輪次接續，
   assert.deepEqual(second.orch.autoResume(), [id]);
   const r = await settle(second.orch, id);
   assert.equal(r.status, 'completed', r.error);
-  assert.match(prompts[0], /AIVENUE WAS RESTARTED[\s\S]*R1[\s\S]*missing null check/);
+  assert.match(topOf(prompts[0]), /already implemented this[\s\S]*R1 \[major\] missing null check[\s\S]*AIVENUE WAS RESTARTED/);
   // Round 1 (reviewed) is kept; the round that was cut off is done again as round 2.
   assert.equal(r.stages.implement.rounds.length, 2);
   assert.equal(r.stages.implement.rounds[0].review.verdict, 'revise');
@@ -1569,6 +1608,65 @@ test('Aivenue 重新啟動（更新）後：工作流從中斷的輪次接續，
   assert.equal(r.resumes, 1);
   // The shared context shows where it stands, also after the restart.
   assert.match(prompts[0], /NOW: implementation stage[\s\S]*Resumed 1 time/);
+});
+
+test('返工到一半 Aivenue 重新啟動：接手的人一開頭就看得到要修什麼，不管是你退回時寫的意見、驗收找到的缺陷，還是舊版存下的紀錄；連續重啟兩次也一樣', async () => {
+  const issue = { tool: 'submit_review', args: { verdict: 'revise', summary: 'fix it', issues: [{ id: 'R1', severity: 'major', title: 'missing null check' }] } };
+  /** Runs until the step that never ends, restarts there (`times` times), and gives the top of what the implementer is told then. */
+  const cutOff = async (over, script, { times = 1, old = false } = {}) => {
+    const s = setup();
+    let hang;
+    const hung = () => new Promise((r) => (hang = r));
+    let at = hung();
+    const never = async () => (hang(), new Promise(() => {}));
+    fakeAgents(s.orch, script(never));
+    const id = s.orch.start(config(s.cwd, over)).id;
+    if (over.implement?.humanGate) {
+      const p = await waitPending(s.orch, id);
+      s.orch.decide(id, p.pending.id, 'revise', 'use tabs, not spaces');
+    }
+    await at;
+    let orch = s.orch;
+    let top;
+    for (let i = 0; i < times; i++) {
+      const run = orch.runs.get(id);
+      if (old) for (const st of Object.values(run.stages)) for (const r of st.rounds) delete r.sentBack;
+      orch.d.store.saveNow(run);
+      orch = setup({ dir: s.dir }).orch;
+      at = hung();
+      fakeAgents(orch, { executor: [async (_o, _s, a) => ((top = topOf(a.prompt)), never())] });
+      assert.deepEqual(orch.autoResume(), [id]);
+      await at;
+    }
+    return top;
+  };
+  const fixing = (never) => ({ code_reviewer: [issue], executor: [defaults.executor, never] });
+  const gate = await cutOff({ ...noPlan, implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 5, humanGate: true } }, fixing);
+  assert.match(gate, /already implemented this[\s\S]*The user requested changes[\s\S]*use tabs, not spaces[\s\S]*AIVENUE WAS RESTARTED/);
+  // The fix after a goal verification had been handed in, its review was cut off.
+  const defect = await cutOff({}, (never) => ({ verifier: verify(verdict('defect', false, [{ id: 'V1', severity: 'major', title: 'crash on empty input' }])), code_reviewer: [defaults.code_reviewer, never] }));
+  assert.match(defect, /GOAL VERIFICATION found defects[\s\S]*V1 \[major\] crash on empty input[\s\S]*AIVENUE WAS RESTARTED[\s\S]*had already been submitted: "done"/);
+  const twice = await cutOff(noPlan, fixing, { times: 2 });
+  assert.deepEqual([hits(twice, 'missing null check'), hits(twice, 'AIVENUE WAS RESTARTED')], [1, 1]);
+  assert.match(await cutOff(noPlan, fixing, { old: true }), /R1 \[major\] missing null check/);
+});
+
+test('重新規劃的計畫剛通過就重新啟動：實作者知道這是改過的計畫、程式碼已經在資料夾裡，不當成第一次實作', async () => {
+  const first = setup();
+  fakeAgents(first.orch, { verifier: verify(verdict('not_met', false)) });
+  const cfg = config(first.cwd);
+  const id = first.orch.start({ ...cfg, plan: { ...cfg.plan, humanGate: true } }).id;
+  const p = await waitPending(first.orch, id);
+  first.orch.decide(id, p.pending.id, 'continue');
+  const run = await settle(first.orch, id);
+  assert.equal(run.stages.plan.rounds.length, 2, 'the revised plan waits for the user');
+  first.orch.d.store.saveNow(run);
+  const second = setup({ dir: first.dir });
+  let top;
+  fakeAgents(second.orch, { executor: [async (o, secret, a) => ((top = topOf(a.prompt)), await o.callTool(secret, 'submit_work', { summary: 'done' }), undefined)] });
+  second.orch.autoResume();
+  assert.equal((await settle(second.orch, id)).status, 'completed');
+  assert.match(top, /already implemented this[\s\S]*The PLAN WAS REVISED[\s\S]*AIVENUE WAS RESTARTED/);
 });
 
 test('暫停的工作流在重新啟動後不會自動接續，按「繼續」才接著做', async () => {
@@ -4336,7 +4434,9 @@ test('同一工作流重啟後接手：照舊看到核准的計畫與步驟進�
   });
   second.orch.autoResume();
   assert.equal((await settle(second.orch, id)).status, 'completed');
-  assert.match(prompt, /AIVENUE WAS RESTARTED/);
+  // Its first round was cut off: the plan is still to be done, nothing claims it was.
+  assert.match(topOf(prompt), /AIVENUE WAS RESTARTED[\s\S]*\n\nTASK: Implement the APPROVED PLAN below/);
+  assert.doesNotMatch(topOf(prompt), /already implemented|FOR REFERENCE/);
   assert.match(prompt, /APPROVED PLAN:\n## Plan v2/);
   assert.match(prompt, /- 1\. parse dates \[done\] — parser handles 2d\n- 2\. fix the failing date test \[pending\]/);
   assert.doesNotMatch(prompt, /THE PREVIOUS MESSAGE/);

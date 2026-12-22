@@ -26,7 +26,7 @@ const SECTIONS: [string, string][] = [
 ];
 
 /** Lines that start instructions again after a section (they end the section before them). */
-const ENDS = /^(When done|If the Aivenue tool|TASK:|HOW TO VERIFY:|GOAL PROGRESS:|For each issue)/;
+const ENDS = /^(Write all human-readable text|When done|If the Aivenue tool|TASK:|HOW TO VERIFY:|GOAL PROGRESS:|For each issue)/;
 
 export interface Piece {
   key: string;
