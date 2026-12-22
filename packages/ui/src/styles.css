@@ -9665,7 +9665,7 @@ label > input[type="radio"] {
   min-width: 0;
 }
 
-/* Messages in the panel's width: who to whom on a line, the text on the next. */
+/* Messages in the panel's width: who to whom first (up to two lines, for long names), the text below. */
 .work-panel .talk .note-line {
   align-items: flex-start;
   line-height: var(--lh-ui);
@@ -9677,9 +9677,21 @@ label > input[type="radio"] {
   padding: var(--sp-1) 0;
 }
 
+.work-panel .talk .note-pin {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+
 .work-panel .talk-who {
   max-width: calc(100% - 22px);
   color: var(--text);
+}
+
+.work-panel .talk .note-line:not(.open) .talk-who {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
 }
 
 .work-panel .talk .note-text {

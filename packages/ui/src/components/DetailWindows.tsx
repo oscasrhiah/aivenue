@@ -3,7 +3,7 @@ import { CircleCheck, CircleX, LoaderCircle, Lock } from 'lucide-react';
 import { Ico } from '../icons';
 import { Dialog, StateWord } from './Kit';
 import { Status } from './AgentMap';
-import type { GpuDetail, ProcessDetail, ProviderInfo, WorkflowRun } from '../../../core/src/types';
+import type { AgentRunInfo, GpuDetail, ProcessDetail, ProviderInfo, WorkflowRun } from '../../../core/src/types';
 import { hub, useAgentEvents } from '../api';
 import { useT } from '../i18n';
 import { agentRole, cx, elapsed, modelLabel, providerColor, providerName, subTitle } from '../util';
@@ -73,8 +73,8 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-/** A working agent: what it is doing now and its latest steps. */
-export function AgentWindow({ run, agentId, providers, onClose }: { run: WorkflowRun; agentId: string; providers: ProviderInfo[]; onClose: () => void }) {
+/** A working agent: what it is doing now and its latest steps. `onGo`: show its card in the conversation. */
+export function AgentWindow({ run, agentId, providers, onClose, onGo }: { run: WorkflowRun; agentId: string; providers: ProviderInfo[]; onClose: () => void; onGo: (a: AgentRunInfo) => void }) {
   const t = useT();
   const a = run.agents[agentId];
   const events = useAgentEvents(a?.workflowId ?? run.id, agentId);
@@ -97,7 +97,7 @@ export function AgentWindow({ run, agentId, providers, onClose }: { run: Workflo
           className="btn"
           onClick={() => {
             onClose();
-            setTimeout(() => document.querySelector(`[data-agent-id="${agentId}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
+            onGo(a);
           }}
         >
           {t('前往它的卡片', 'Go to its card')}

@@ -61,7 +61,7 @@ function Row({ icon, state, spin, name, sub, side, title, muted, onClick }: { ic
  * background processes, the agents at work, what they say to each other. A row opens its detail. `over`: it lies over
  * the chat, so it takes the focus and Esc closes it. The desktop app only: VS Code's side bar has no room for it.
  */
-export function WorkPanel({ run, items, providers, onImage, onClose, over }: { run: WorkflowRun; items: ReturnType<typeof workItems>; providers: ProviderInfo[]; onImage: (src: string) => void; onClose: () => void; over: boolean }) {
+export function WorkPanel({ run, items, providers, onImage, onGo, onClose, over }: { run: WorkflowRun; items: ReturnType<typeof workItems>; providers: ProviderInfo[]; onImage: (src: string) => void; onGo: (a: AgentRunInfo) => void; onClose: () => void; over: boolean }) {
   const t = useT();
   useEffect(() => {
     if (!over) return;
@@ -156,7 +156,7 @@ export function WorkPanel({ run, items, providers, onImage, onClose, over }: { r
           </section>
         )}
       </aside>
-      {open && 'agent' in open && <AgentWindow run={run} agentId={open.agent} providers={providers} onClose={() => setOpen(undefined)} />}
+      {open && 'agent' in open && <AgentWindow run={run} agentId={open.agent} providers={providers} onClose={() => setOpen(undefined)} onGo={onGo} />}
       {open && 'proc' in open && <ProcessWindow run={run} pid={open.proc.pid} workflowId={open.proc.workflowId} providers={providers} onClose={() => setOpen(undefined)} />}
       {open && 'file' in open && <FileWindow path={open.file.path} abs={open.file.abs} onClose={() => setOpen(undefined)} />}
     </>

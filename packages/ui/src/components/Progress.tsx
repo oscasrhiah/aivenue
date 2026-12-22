@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Circle, CircleCheck, CircleDashed, CircleDot, CircleHelp, CircleMinus, CircleX, Hand, Lock, MessageCircleQuestionMark, Pause, RefreshCw, Signpost, Target, type LucideIcon } from 'lucide-react';
 import { Ico } from '../icons';
-import type { AgentRole, ProviderInfo, StageKey, Verification, WorkflowRun } from '../../../core/src/types';
+import type { AgentRole, AgentRunInfo, ProviderInfo, StageKey, Verification, WorkflowRun } from '../../../core/src/types';
 import { useT } from '../i18n';
 import { askerOf, cx, modelLabel, providerName, subTitle, waitWord } from '../util';
 import { batchCounts, runBatches, runOverview, stepState, verdictWords } from '../timeline';
@@ -297,6 +297,9 @@ export function GoalWindow({ run, onClose }: { run: WorkflowRun; onClose: () => 
   );
 }
 
+/** An agent at work in the panel: its provider and what it is on (several may run on one provider). */
+const atWork = (providers: ProviderInfo[], a: AgentRunInfo) => `${providerName(providers, a.provider)} · ${a.role === 'subagent' ? subTitle(a) : a.task}`;
+
 /**
  * What holds the workflow up right now, in words (empty when nothing does), each with its icon: paused; your answer to an
  * agent's question (who asked; the card above has the question), your decision, your approval (one word per kind, as in
@@ -318,7 +321,7 @@ export function blockers(run: WorkflowRun, providers: ProviderInfo[], t: ReturnT
   }
   for (const a of Object.values(run.agents)) {
     if (!['running', 'paused', 'queued'].includes(a.status)) continue;
-    const who = `${providerName(providers, a.provider)}`;
+    const who = atWork(providers, a);
     if (a.waiting) out.push({ text: `${who}：${a.waiting}` });
     else if (a.failure && a.status === 'running') out.push({ text: `${who}：${a.failure.action}` });
   }
@@ -331,7 +334,7 @@ export function blockers(run: WorkflowRun, providers: ProviderInfo[], t: ReturnT
  * the result's header carries the same list behind a quiet "進度 7/7" (ProgressToggle). `beside`: the work panel is open
  * and lists the agents at work and the background processes, so they are not listed here too.
  */
-export function ProgressPanel({ run, providers, resultShown = false, beside = false }: { run: WorkflowRun; providers: ProviderInfo[]; resultShown?: boolean; beside?: boolean }) {
+export function ProgressPanel({ run, providers, onGo, resultShown = false, beside = false }: { run: WorkflowRun; providers: ProviderInfo[]; onGo: (a: AgentRunInfo) => void; resultShown?: boolean; beside?: boolean }) {
   const t = useT();
   const isLive = run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human';
   const [open, setOpen] = useState(isLive);
@@ -398,7 +401,7 @@ export function ProgressPanel({ run, providers, resultShown = false, beside = fa
               <span className="pp-sub">{t('目前', 'Now')}</span>
               {working.map((a) => (
                 <button key={a.id} className="pp-chip clickable" title={t('點一下查看它正在做什麼', 'Click to see what it is doing')} onClick={() => setDetail({ agent: a.id })}>
-                  <span className={cx('am-dot', 'live')} /> {providerName(providers, a.provider)} · {a.role === 'subagent' ? subTitle(a) : a.task}
+                  <span className={cx('am-dot', 'live')} /> {atWork(providers, a)}
                 </button>
               ))}
             </div>
@@ -438,7 +441,7 @@ export function ProgressPanel({ run, providers, resultShown = false, beside = fa
         <ProgressItems items={items} />
         </div>
       )}
-      {detail && 'agent' in detail && <AgentWindow run={run} agentId={detail.agent} providers={providers} onClose={() => setDetail(undefined)} />}
+      {detail && 'agent' in detail && <AgentWindow run={run} agentId={detail.agent} providers={providers} onClose={() => setDetail(undefined)} onGo={onGo} />}
       {detail && 'gpu' in detail && <GpuWindow run={run} providers={providers} onClose={() => setDetail(undefined)} />}
       {detail && 'pid' in detail && <ProcessWindow run={run} pid={detail.pid} providers={providers} onClose={() => setDetail(undefined)} />}
     </div>

@@ -36,6 +36,9 @@ import { MsgTime } from '../components/MsgTime';
 
 type Item = { ts: number; key: string } & ({ type: 'user'; text: string; midRun?: boolean; files?: Attachment[]; delivered?: number; replies?: Reply[]; planUpdated?: boolean } | { type: 'agent'; agent: AgentRunInfo } | { type: 'divider'; line: ChatLine });
 
+/** Whether the thread shows its newest entries (then it follows them). */
+const atEnd = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+
 /** Whether a result card closes this message's thread: the final result (or plan), or an independent review's report. */
 const resultShown = (run: WorkflowRun) => !!finalText(run) || reviewShown(run);
 
@@ -1243,6 +1246,18 @@ export function Chat({ id }: { id?: string }) {
     if (!isWide) return setPanelOver(v);
     saveSettings({ workPanel: v }).catch((e: Error) => setError(e.message));
   };
+  /** Show an agent's card, as its window's button asks: the page then stays there instead of following the newest entries. */
+  const showCard = (a: AgentRunInfo) => {
+    if (panelOver) showPanel(false);
+    const el = scroller.current;
+    if (!el) return;
+    follow.current = false;
+    // A sub-agent's card may be folded in its batch's row, and that row with the finished ones: then its parent's.
+    const card = (id?: string) => (id ? el.querySelector(`[data-agent-id="${id}"], [data-batch~="${id}"]`) : null);
+    (card(a.id) ?? card(a.parentId))?.scrollIntoView({ block: 'start' });
+    follow.current = atEnd(el);
+    setAway(!follow.current);
+  };
   const preview = useAssignPreview(run ? null : draft, providers);
 
   // Content that grows on its own (a card's records arriving, a live step) keeps a following view at the bottom.
@@ -1630,10 +1645,9 @@ export function Chat({ id }: { id?: string }) {
             ref={scroller}
             onScroll={() => {
               const el = scroller.current!;
-              const atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
               // Only the user leaves the newest entries (wheel, touch, keys, the scroll bar): a scroll the page made
               // itself while content grew is put back at the bottom.
-              if (atEnd) follow.current = true;
+              if (atEnd(el)) follow.current = true;
               else if (Date.now() - lastInput.current < 1000) follow.current = false;
               else if (follow.current) el.scrollTop = el.scrollHeight;
               setAway(!follow.current);
@@ -1764,12 +1778,12 @@ export function Chat({ id }: { id?: string }) {
                   </button>
                 </div>
               )}
-              <ProgressPanel key={run.id} run={run} providers={providers} resultShown={resultShown(run)} beside={panel && isWide} />
+              <ProgressPanel key={run.id} run={run} providers={providers} onGo={showCard} resultShown={resultShown(run)} beside={panel && isWide} />
               {composer}
             </div>
           </div>
           {panel && !isWide && <div className="side-scrim" onClick={() => showPanel(false)} />}
-          {panel && <WorkPanel run={run} items={work} providers={providers} onImage={setLightbox} onClose={() => showPanel(false)} over={!isWide} />}
+          {panel && <WorkPanel run={run} items={work} providers={providers} onImage={setLightbox} onGo={showCard} onClose={() => showPanel(false)} over={!isWide} />}
         </>
       )}
 

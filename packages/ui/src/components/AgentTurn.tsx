@@ -1108,7 +1108,7 @@ function BatchRow({ run, b, providers, open, onToggle, parentLive }: { run: Work
           : t('已停止', 'stopped');
   const rerun = () => hub.call('agents.rerun', { workflowId: run.id, agentId: a.id }).catch((e) => alert((e as Error).message));
   return (
-    <div className={cx('batch', b.state)}>
+    <div className={cx('batch', b.state)} data-batch={b.attempts.map((x) => x.id).join(' ')}>
       <div className="batch-row">
         <button className="batch-main" onClick={onToggle} aria-expanded={open}>
           <Ico i={icon} size={14} className={cx('batch-icon', b.state, b.state === 'running' && 'spin')} />
