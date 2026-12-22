@@ -699,7 +699,8 @@ test('執行中追加訊息：agent 先回覆；改變需求時計畫者更新�
   assert.equal(r.status, 'completed', r.error);
   const [answer, amend, after] = prompts;
   assert.match(answer, /THE USER SENT YOU A MESSAGE[\s\S]*Also add dark mode[\s\S]*reply_user/);
-  assert.match(amend, /changes the task[\s\S]*Also add dark mode/);
+  assert.match(topOf(amend), /^You are the PLANNER[\s\S]*already wrote a plan[\s\S]*changes the task[\s\S]*Also add dark mode/);
+  assert.deepEqual(['YOUR PREVIOUS PLAN:\n', 'end your reply with a single fenced'].map((x) => hits(amend, x)), [1, 1]);
   assert.match(after, /THE PLAN WAS UPDATED[\s\S]*add dark mode/);
   const m = r.userMessages[0];
   assert.equal(m.replies?.length, 1);

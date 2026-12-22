@@ -610,14 +610,13 @@ export function userMessagePrompt(note: string, o: { planner: boolean }): string
 }
 
 /** The planner, asked to update the plan for a message the user sent during implementation. */
-export function amendPlanPrompt(note: string): string {
+export function amendPlanPrompt(note: string, alone = true): string {
   return [
     'The user sent a message that changes the task while the implementer was working on the plan:',
     note,
     '',
     'Update the plan for it: keep the steps already done (same ids and titles), change or add steps for what the message asks, and update the goal and its metrics if the acceptance criteria change. Do not modify files.',
-    'Then call `submit_plan` with the FULL updated plan (summary, markdown, steps, goal).',
-    FALLBACK('submit_plan', PLAN_SHAPE),
+    ...(alone ? ['Then call `submit_plan` with the FULL updated plan (summary, markdown, steps, goal).', FALLBACK('submit_plan', PLAN_SHAPE)] : ['Submit the FULL updated plan.']),
   ].join('\n');
 }
 

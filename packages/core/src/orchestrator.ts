@@ -1472,7 +1472,7 @@ export class Orchestrator {
     this.log(run, L('你追加的訊息改變了需求：請計畫者更新計畫', 'Your message changes the task: the planner updates the plan'), 'info', true);
     const spec = this.d.registry.get(cfg.author.provider);
     const resume = this.keepsSessions(run) && stage.authorSessionId && spec?.run.resume && spec.capabilities?.resume !== false ? stage.authorSessionId : undefined;
-    const prompt = resume ? P.amendPlanPrompt(message) : `${P.planDraftPrompt(run.config, '')}\n\nCURRENT PLAN:\n${P.planBlock(run.plan)}\n\n${P.amendPlanPrompt(message)}`;
+    const prompt = resume ? P.amendPlanPrompt(message) : P.planDraftPrompt(run.config, '', undefined, { now: P.amendPlanPrompt(message, false), done: true, plan: run.plan });
     const n = stage.rounds.length + 1;
     const round: Round = { n, userFeedback: message };
     stage.rounds.push(round);
