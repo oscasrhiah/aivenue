@@ -1189,6 +1189,17 @@ test('檔案還原後，開著的視窗的「內容」、展開的「預覽」�
   await p.until(`${content} === 'by the agent'`);
 });
 
+test('290 px 的側欄裡，檔案清單和檔案視窗的標題都寫出整個路徑，看得出「還原」的是哪一個檔案', onPage, async () => {
+  const name = 'packages/ui/src/components/RoleSettings.tsx';
+  const p = await open({ vscode: true, runs: [chat('a', 'a', { run: { changes: {}, outputs: [file(name, 'modified')] } })], files: {} }, { width: 290, hash: '#/run/a' });
+  await p.click('.outputs-head');
+  assert.deepEqual(await p.until("((e) => e && [e.textContent, e.scrollWidth <= e.clientWidth, document.documentElement.scrollWidth <= innerWidth])(document.querySelector('.out-path'))"), [name, true, true]);
+  await p.at("[...document.querySelectorAll('.out-row button')].find((b) => b.textContent === '看差異').click()");
+  await p.until("[...document.querySelectorAll('.dialog-foot button')].some((b) => b.textContent === '還原')");
+  // Every line of it ends inside the title, and the title before the close button.
+  assert.deepEqual(await p.at("(() => { const h = document.querySelector('.dialog-title'); const box = h.getBoundingClientRect(); const text = document.createRange(); text.selectNodeContents(h); return [h.textContent, [...text.getClientRects()].every((r) => r.right <= box.right + 0.5 && r.bottom <= box.bottom + 0.5), box.right <= document.querySelector('.dialog-head .icon-btn').getBoundingClientRect().left]; })()"), [name, true, true]);
+});
+
 test('背景程序的視窗在 290 px 的側欄裡，很長的日誌路徑也不會超出視窗', onPage, async () => {
   const proc = { pid: 4321, purpose: '下載資料', cleanup: 'keep', agentId: 'x', startedAt: NOW, alive: true };
   const log = 'C:\\Users\\someone\\AppData\\Local\\Temp\\downloads_of_today\\test_data_part_1.log';

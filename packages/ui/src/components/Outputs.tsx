@@ -59,6 +59,7 @@ export function FileWindow({ run, path, abs, onClose }: { run: WorkflowRun; path
   return (
     <Dialog
       title={name}
+      className="file-window"
       size="xl"
       back="detail-back"
       onClose={onClose}
