@@ -958,6 +958,49 @@ test('又窄又矮的側欄裡，權限、顧問、流程的選單都不會超�
   }
 });
 
+test('290 px 的側欄裡，核准卡和「改用…」的按鈕不會超出卡片，標題列的狀態不會跑到按鈕底下，中文和英文都一樣', onPage, async () => {
+  const agent = { id: 'x1', role: 'executor', provider: 'codex', stage: 'implement', round: 1, depth: 0, status: 'running', task: '', startedAt: NOW, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] } };
+  const names = [provider('claude', 'Claude Code'), provider('codex', 'Codex'), provider('codex~work', 'Codex（工作帳號）', { accountOf: 'codex', accountName: '工作帳號' }), provider('opencode', 'OpenCode via OpenRouter')];
+  const card = (id, always) => ({ id, agentId: 'x1', provider: 'codex', tool: 'Bash', always, summary: 'npm run build', ts: NOW });
+  const options = [...names.map((n) => ({ id: `switch:${n.spec.id}`, label: 'x' })), { id: 'raise', label: 'Raise the cap, now 85%', input: { min: 1, max: 100, value: 95, suffix: '%' } }, { id: 'retry', label: 'Wait until the limit resets, then go on by itself' }, { id: 'abort', label: 'End the workflow' }];
+  const runs = [
+    chat('a', 'Provider list as a table', { run: { ...LIVE, agents: { x1: agent }, approvals: [card('k1', 'npm run'), card('k2', 'C:\\Program Files\\Some Vendor\\tool.exe')] } }),
+    chat('q', 'Provider list as a table', { run: { ...LIVE, status: 'waiting_human', agents: { x1: agent }, pending: { id: 'd1', stage: 'implement', message: 'Codex used 88% of its weekly quota.', options, allowText: true } } }),
+    chat('i', 'Provider list as a table', { run: { status: 'interrupted', interruptedFrom: 'running', stages: LIVE.stages } }),
+  ];
+  // What ends beyond the card it is in, and a state that lies on the header's buttons.
+  const out = "(() => { const box = (e) => e.getBoundingClientRect(); const all = [...document.querySelectorAll('.approval, .decision')].flatMap((c) => [...c.querySelectorAll('button')].filter((b) => box(b).right > box(c).right - 8).map((b) => b.textContent)); const s = box(document.querySelector('.topbar .status')); for (const b of document.querySelectorAll('.topbar-actions button')) { const r = box(b); if (r.width && s.right > r.left && s.left < r.right && s.bottom > r.top && s.top < r.bottom) all.push('state under a button'); } if (s.right > innerWidth || document.documentElement.scrollWidth > innerWidth) all.push('page'); return all; })()";
+  for (const locale of ['zh-TW', 'en']) {
+    const p = await open({ vscode: true, runs, providers: names, settings: { locale, theme: 'light', accent: '#3156c6' } }, { width: 290, hash: '#/run/a' });
+    await p.at("document.head.insertAdjacentHTML('beforeend', '<style>* { font-family: Arial, Liberation Sans, sans-serif !important }</style>')");
+    await p.until("document.querySelectorAll('.approval').length === 2");
+    assert.deepEqual(await p.at(out), [], `${locale}: approval`);
+    await p.at("location.hash = '#/run/q'");
+    await p.until("document.querySelectorAll('.decision button').length > 4");
+    assert.deepEqual(await p.at(out), [], `${locale}: decision`);
+    await p.at("location.hash = '#/run/i'");
+    await p.until("!!document.querySelector('.chat .note.warn .btn')");
+    assert.deepEqual(await p.at(out), [], `${locale}: interrupted`);
+  }
+});
+
+test('同一個資料夾有好幾段對話在工作時，290 px 的矮側欄裡，送出前的詢問不會把輸入框擠出視窗：問題自己捲動，按鈕和輸入框都看得到', onPage, async () => {
+  const checks = [1, 2, 3].map((n) => ({ level: 'warn', area: 'path', ask: true, workflowId: 'a', message: `另一段對話「把供應商清單改成表格並補上測試 ${n}」也正在這個資料夾裡工作，兩邊可能會改到同一個檔案` }));
+  const p = await open({ vscode: true, runs: [chat('a', 'a')], providers: PROVIDERS, checks }, { width: 290 });
+  await p.width(290, 640);
+  for (const hash of ['#/new', '#/run/a']) {
+    await p.at(`location.hash = '${hash}'`);
+    await p.until(`${hash === '#/new'} === !!document.querySelector('.home') && !!${BOX}`);
+    await p.at(`${BOX}.focus()`);
+    await p.type('改成表格');
+    await p.press('Enter');
+    await p.until("document.querySelectorAll('.note .pf-item').length === 3");
+    const seen = "[...document.querySelectorAll('.note[role=alert] .row .btn, .composer textarea, .composer .send')].map((e) => { const r = e.getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && e.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); }).join()";
+    assert.equal(await p.at(seen), 'true,true,true,true', hash);
+    await p.at("document.querySelector('.note[role=alert] .row .btn').click()");
+  }
+});
+
 test('背景程序的視窗在 290 px 的側欄裡，很長的日誌路徑也不會超出視窗', onPage, async () => {
   const proc = { pid: 4321, purpose: '下載資料', cleanup: 'keep', agentId: 'x', startedAt: NOW, alive: true };
   const log = 'C:\\Users\\someone\\AppData\\Local\\Temp\\downloads_of_today\\test_data_part_1.log';

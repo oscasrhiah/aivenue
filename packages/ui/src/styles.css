@@ -1998,8 +1998,13 @@ details[open] > summary .fold-chev {
   word-break: break-all;
 }
 
-/* (What it covers may be long: a program by its path.) */
-.approval .btn {
+/* (What it covers may be long, a program by its path, and the side bar narrow.) */
+.decision .switch-prov {
+  max-width: 100%;
+}
+
+.approval .btn,
+.decision .btn {
   max-width: 100%;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -2132,7 +2137,7 @@ details[open] > summary .fold-chev {
 .switch-menu.left {
   left: 0;
   right: auto;
-  min-width: 340px;
+  min-width: min(340px, calc(100vw - 48px));
 }
 
 /* ---- composer ---- */
@@ -6572,6 +6577,11 @@ label > input[type="radio"] {
   gap: var(--sp-1);
   margin: var(--sp-2) 0;
 }
+/* The question before sending: many of them scroll, so that its buttons and the message box stay in view. */
+.note[role='alert'] > .preflight {
+  max-height: 25vh;
+  overflow-y: auto;
+}
 .pf-item {
   display: flex;
   gap: var(--sp-2);
@@ -7741,6 +7751,10 @@ label > input[type="radio"] {
   flex: 1 1 140px;
 }
 @media (max-width: 400px) {
+  /* Never narrower than its state, a longer word in English, beside the least of the title. */
+  .topbar-title {
+    min-width: min-content;
+  }
   .topbar-title:has(.status.reset) {
     flex-wrap: wrap;
     row-gap: 0;
