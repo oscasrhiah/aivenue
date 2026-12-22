@@ -1263,7 +1263,8 @@ export function Chat({ id }: { id?: string }) {
   const threadKey = run ? run.config.threadId ?? run.id : '';
   const earlierIds = run
     ? summaries
-        .filter((s) => (s.threadId ?? s.id) === threadKey && s.createdAt < run.createdAt && !s.replacedBy)
+        // (One that cannot be read is asked for once it can.)
+        .filter((s) => (s.threadId ?? s.id) === threadKey && s.createdAt < run.createdAt && !s.replacedBy && !s.damaged)
         .sort((a, b) => a.createdAt - b.createdAt)
         .map((s) => s.id)
     : [];
