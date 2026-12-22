@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type RefObject } from 'react';
-import { CircleX, Hand, LoaderCircle, Menu, MessageCircleQuestionMark, PanelLeftClose, Pause, Pencil, Plus, Search, Settings as SettingsIcon, Signpost, Trash2, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { CircleArrowUp, CircleX, Hand, LoaderCircle, Menu, MessageCircleQuestionMark, PanelLeftClose, Pause, Pencil, Plus, Search, Settings as SettingsIcon, Signpost, Trash2, TriangleAlert, type LucideIcon } from 'lucide-react';
 import { useConnection, useHostInfo, useSettings, useThreads, type ThreadSummary } from './api';
 import logoLight from './assets/logo.svg';
 import logoDark from './assets/logo-dark.svg';
@@ -7,6 +7,7 @@ import { AskHost } from './components/Ask';
 import { useOverlayKeys } from './components/Kit';
 import { RenameInput } from './components/Rename';
 import { deleteConversation, MoreMenu } from './components/RunTools';
+import { UpdateLink } from './components/UpdateLink';
 import { saveSettings, SettingsProvider, useDarkTheme, useT } from './i18n';
 import { Chat } from './pages/Chat';
 import { Settings } from './pages/Settings';
@@ -301,6 +302,7 @@ function Sidebar({ route, open, drawer, onHide, workflows }: { route: Route; ope
         })}
       </div>
       <div className="side-bottom">
+        <UpdateLink className="side-link" icon={CircleArrowUp} />
         <a className={cx('side-link', route.page === 'settings' && 'active')} href="#/settings/general">
           <Ico i={SettingsIcon} className="side-icon" /> {t('設定', 'Settings')}
         </a>

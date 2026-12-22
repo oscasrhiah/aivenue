@@ -36,6 +36,7 @@ function standInHub(data) {
       window.push('settings', data.settings);
       return data.settings;
     },
+    'update.get': () => data.update,
     'providers.list': () => data.providers ?? [],
     'providers.models': () => [],
     'presets.list': () => [],
@@ -276,6 +277,31 @@ test('agent 3 分鐘以上沒有回報：卡片在最後一個動作下面、工
   assert.deepEqual(await p.at("[...document.querySelectorAll('.batch-why')].map((e) => e.textContent)"), ['12 分鐘沒有動靜', '等「盤點」回覆']);
   await p.at("[...document.querySelectorAll('.topbar button')].find((b) => /分工圖/.test(b.textContent)).click()");
   assert.deepEqual(await p.until("document.querySelector('.am-node-doing') && [...document.querySelectorAll('.am-node-doing')].map((e) => e.textContent)"), ['4 分鐘沒有動靜 · npm test', '12 分鐘沒有動靜', '等「盤點」回覆']);
+});
+
+test('設定的「通知」與「檢查新版本」；有新版本時，對話清單的「設定」上面和設定裡的版本旁各有一行，連到發布頁，沒有就什麼都不寫', onPage, async () => {
+  let p = await open({ runs: [], update: { version: '0.4.5', url: 'https://example.com/releases' } });
+  const bottom = "[...document.querySelectorAll('.side-bottom a')].map((a) => a.textContent.trim() + ' ' + a.getAttribute('href'))";
+  assert.deepEqual(await p.until(`${bottom}.length === 2 && ${bottom}`), ['有新版本 0.4.5 https://example.com/releases', '設定 #/settings/general']);
+  assert.equal(await p.at("document.querySelector('.side-bottom a').target"), '_blank');
+  await p.at("window.push('update', { version: '0.4.4', rebuilt: true, url: 'https://example.com/releases' })");
+  await p.until(`/^有較新的 0\\.4\\.4 /.test(${bottom}[0])`);
+  await p.click('.side-bottom a:last-child');
+  await p.until("/有較新的|有新版本/.test(document.querySelector('.nav-build')?.textContent)");
+  const pick = async (label, value) => {
+    const box = `document.querySelector('select[aria-label="${label}"]')`;
+    const was = await p.until(`${box} && [${box}.value, ...[...${box}.options].map((o) => o.textContent)]`);
+    await p.at(`(() => { const s = ${box}; Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, '${value}'); s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    return was;
+  };
+  assert.deepEqual(await pick('通知', 'waiting'), ['all', '全部', '只有等你處理時', '關閉']);
+  assert.deepEqual(await pick('檢查新版本', 'off'), ['on', '自動檢查', '不檢查']);
+  await p.until('window.saved.length === 2');
+  assert.deepEqual(await p.at('window.saved'), [{ notify: 'waiting' }, { checkUpdates: false }]);
+  await p.at("window.push('update', null)");
+  await p.until("!/新/.test(document.querySelector('.nav-build').textContent)");
+  p = await open({ runs: [] });
+  assert.deepEqual(await p.until(`${bottom}.length && ${bottom}`), ['設定 #/settings/general']);
 });
 
 test('進度面板記得上次的開合（桌面版和 VS Code 各自一份）：沒選過時寬視窗展開、窄視窗收合；工作流結束時自己收合不算選擇，看結束的工作流也不算；沒存成會恢復並說明', onPage, async () => {

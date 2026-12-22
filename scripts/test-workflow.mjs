@@ -44,6 +44,7 @@ const bundled = await build({
       export { doingNow } from './packages/ui/src/timeline';
       export { quietText } from './packages/ui/src/timeline';
       export * as Attention from './packages/core/src/attention';
+      export { UpdateCheck } from './packages/core/src/updates';
       export { setLocale } from './packages/core/src/i18n';
       export { matchesFilter, relativeDay } from './packages/ui/src/util';
       export { feed, preview as feedPreview, liveLine, turnSummary, reworkLine, plainPreview, stepState, isSubmissionText, groupLabel, groupCount, groupNames, checkRow, fullPath, errorPreview, isInternal, deliverableRows, batchesOf, batchCounts, runOverview, byFolder, shortTitle, deliverables, verificationStates, resultText, activityCounts, activityLabel, chatLines, issueCounts, verdictWords, reviseReason, talkOf, talkHead, talkState, workItems } from './packages/ui/src/timeline';
@@ -4348,6 +4349,83 @@ test('關閉前的提問：寫出幾個工作流在執行（自己等額度重�
     assert.deepEqual(closeQuestion(busy, false).buttons, ['Close', 'Cancel']);
   } finally {
     W.setLocale('zh-TW');
+  }
+});
+
+test('有沒有新版本：版本較高，或同一版的檔案在這個建置兩小時後才上傳（只看自己這種安裝檔）；測試版與草稿不算；一天最多問一次，兩邊共用；問不到就安靜地晚點再問', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-update-'));
+  const file = path.join(dir, 'update.json');
+  const HOUR = 3600_000;
+  const made = Date.UTC(2026, 10, 21, 9, 50);
+  const asked = [];
+  let answer;
+  const check = (o = {}) => {
+    const said = [];
+    const u = new W.UpdateCheck({ dataDir: dir, host: 'desktop', platform: 'win32', version: '0.4.3', build: '9432555-202611210950', on: () => true, tell: (x) => said.push(x), ask: async () => (asked.push(o.host ?? 'desktop'), answer()), afterMs: 1e8, ...o });
+    return Object.assign(u, { said });
+  };
+  const release = (tag, files = {}, o = {}) => () => ({ ok: true, json: async () => ({ tag_name: tag, assets: Object.entries(files).map(([name, at]) => ({ name, updated_at: new Date(at).toISOString() })), html_url: 'https://elsewhere.example', ...o }) });
+  /** What this Aivenue finds when GitHub answers `tag`, asked anew. */
+  const finds = async (tag, files, o, r) => {
+    fs.rmSync(file, { force: true });
+    answer = release(tag, files, r);
+    const u = check(o);
+    await u.look();
+    u.close();
+    const n = u.newer();
+    assert.deepEqual(u.said, n ? [n] : []);
+    return n && `${n.version}${n.rebuilt ? ' rebuilt' : ''}`;
+  };
+  try {
+    assert.equal(await finds('v0.4.4'), '0.4.4');
+    assert.equal(await finds('v0.10.0'), '0.10.0', 'numbers, not text');
+    assert.equal(await finds('v0.4.2'), null);
+    assert.equal(await finds('nightly'), null);
+    assert.equal(await finds('v0.5.0', {}, {}, { prerelease: true }), null);
+    assert.equal(await finds('v0.5.0', {}, {}, { draft: true }), null);
+    // The same version: its files were uploaded with this build, or are of a later one.
+    const files = { 'Aivenue-Setup-0.4.3.exe': made + HOUR, 'aivenue-vscode-0.4.3.vsix': made + 3 * HOUR, 'Aivenue-0.4.3-linux-x64.tar.gz': made + 300 * HOUR };
+    assert.equal(await finds('v0.4.3', files), null, 'only the other files are newer');
+    assert.equal(await finds('v0.4.3', files, { host: 'vscode' }), '0.4.3 rebuilt');
+    assert.equal(await finds('v0.4.3', files, { platform: 'linux' }), '0.4.3 rebuilt');
+    assert.equal(await finds('v0.4.3', { ...files, 'Aivenue-0.4.3-portable.exe': made + 2 * HOUR + 60_000 }), '0.4.3 rebuilt');
+    // Always the release page, whatever address came with the answer.
+    assert.equal(check().newer().url, 'https://github.com/oscasrhiah/aivenue/releases/latest');
+
+    // Once a day for the app and VS Code together; each judges the answer for itself.
+    asked.length = 0;
+    await finds('v0.4.4');
+    const vs = check({ host: 'vscode', version: '0.4.4' });
+    await vs.look();
+    assert.deepEqual([asked.length, vs.newer()], [1, null]);
+    const day = (ago) => fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), askedAt: Date.now() - ago }));
+    day(25 * HOUR);
+    // GitHub cannot be reached: silent, what is known stays, and it is asked again the next time. An answer that says nothing counts.
+    answer = () => { throw new Error('offline'); };
+    const app = check();
+    await app.look();
+    assert.deepEqual([asked.length, app.newer().version, app.said], [2, '0.4.4', []]);
+    answer = () => ({ ok: false });
+    await app.look();
+    await app.look();
+    assert.deepEqual([asked.length, app.newer().version], [3, '0.4.4']);
+    // Off: nothing is asked and nothing is shown.
+    day(25 * HOUR);
+    let on = true;
+    const off = check({ on: () => on });
+    on = false;
+    await off.look();
+    assert.deepEqual([asked.length, off.newer(), off.said], [3, null, [null]]);
+    // Not made for a release: never.
+    for (const o of [{ build: 'dev' }, { build: 'local-202611210950' }, { version: 'test' }, { build: 'show' }]) await check(o).look();
+    assert.equal(asked.length, 3);
+    // A damaged file is as good as none.
+    for (const bad of ['{"askedAt', '[]', 'null', '{"version":7,"files":"x"}', '{"version":"0.4.3","files":[null]}']) {
+      fs.writeFileSync(file, bad);
+      assert.equal(check().newer(), null, bad);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

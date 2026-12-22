@@ -594,6 +594,35 @@ test('VS Code 擴充端：沒開過 Aivenue 的視窗也在狀態列寫出有幾
   }
 });
 
+test('新版本：頁面問得到，查到時自己更新；關掉就不顯示也不問；一般測試用的 hub 不會去問 GitHub', async () => {
+  const dir = tmp('update');
+  let asked = 0;
+  globalThis.__AIVENUE_BUILD__ = '9432555-202611210950';
+  let hub;
+  try {
+    ({ hub } = await sharedHub(dir, { version: '0.4.3', askRelease: async () => (asked++, { ok: true, json: async () => ({ tag_name: 'v0.4.4', assets: [] }) }) }));
+  } finally {
+    delete globalThis.__AIVENUE_BUILD__;
+  }
+  try {
+    const page = new View({ port: hub.port, token: hub.token }, 'win-a');
+    assert.equal(await page.call('update.get'), null);
+    await page.call('settings.set', { patch: { checkUpdates: true } });
+    const found = await until(() => page.last('update'), 'the newer version');
+    assert.deepEqual(found, { version: '0.4.4', url: 'https://github.com/oscasrhiah/aivenue/releases/latest' });
+    assert.deepEqual(await page.call('update.get'), found);
+    await page.call('settings.set', { patch: { checkUpdates: false } });
+    await until(() => page.last('update') === null, 'the line to go');
+    assert.equal(await page.call('update.get'), null);
+    await page.call('settings.set', { patch: { checkUpdates: true } });
+    await until(() => page.last('update'), 'the line again');
+    assert.equal(asked, 1);
+  } finally {
+    await hub.close();
+  }
+  assert.equal(typeof __AIVENUE_BUILD__, 'undefined', 'the other hubs here are of no release');
+});
+
 test('斷線重連：重新取得最新狀態與完整事件，不漏不重複；斷線前送出、重連後重送的操作只執行一次', async () => {
   const dir = tmp('reconnect');
   const { hub, ep } = await sharedHub(dir);

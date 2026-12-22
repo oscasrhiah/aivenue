@@ -1849,6 +1849,13 @@ export interface Notice {
   text: string;
 }
 
+/** A newer Aivenue on its release page: a higher version, or a later build of this one (`rebuilt`). */
+export interface UpdateInfo {
+  version: string;
+  rebuilt?: boolean;
+  url: string;
+}
+
 // ---------- Hub <-> UI protocol ----------
 
 export interface RpcRequest {
@@ -1871,6 +1878,7 @@ export type PushMessage =
   /** A workflow deleted (in any window): a page that shows it says so, instead of keeping it as if it were there. */
   | { topic: 'deleted'; data: { id: string } }
   | { topic: 'notice'; data: Notice }
+  | { topic: 'update'; data: UpdateInfo | null }
   | { topic: 'agentEvent'; data: { workflowId: string; agentId: string; event: AgentEvent } }
   | { topic: 'providers'; data: ProviderInfo[] }
   | { topic: 'settings'; data: AppSettings }

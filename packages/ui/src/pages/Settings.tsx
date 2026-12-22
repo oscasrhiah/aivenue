@@ -10,6 +10,7 @@ import { useDragOrder, type DragProps } from '../components/DragOrder';
 import { CapabilitiesPane } from './Capabilities';
 import { MemoryPane } from './Memory';
 import { Hint, Seg } from '../components/Kit';
+import { UpdateLink } from '../components/UpdateLink';
 
 type Tab = 'general' | 'providers' | 'capabilities' | 'usage' | 'memory';
 
@@ -126,6 +127,22 @@ function GeneralPane() {
             <option value="all">{t('全部', 'All')}</option>
             <option value="waiting">{t('只有等你處理時', 'Only when needed')}</option>
             <option value="off">{t('關閉', 'Off')}</option>
+          </select>
+        </section>
+        <section className="setting">
+          <div>
+            <div className="setting-title">{t('檢查新版本', 'Check for updates')}</div>
+            <Hint
+              className="setting-desc"
+              text={t(
+                '每天最多向 GitHub 查詢一次，有新版本時在對話清單下方寫一行。只讀取發布頁上的版本和檔案時間，不送出其他資料，也不會自動下載或更新。',
+                'Asks GitHub at most once a day and shows a line under the chat list when a newer version is out. It only reads the version and file times of the release page, sends nothing else, and never downloads or updates by itself.',
+              )}
+            />
+          </div>
+          <select aria-label={t('檢查新版本', 'Check for updates')} value={s.checkUpdates === false ? 'off' : 'on'} onChange={(e) => saveSettings({ checkUpdates: e.target.value === 'on' })}>
+            <option value="on">{t('自動檢查', 'Automatic')}</option>
+            <option value="off">{t('不檢查', 'Never')}</option>
           </select>
         </section>
         {/* A path, not a control: under its name, left-aligned over the whole width. */}
@@ -444,7 +461,7 @@ function BuildInfo({ className }: { className?: string }) {
   const same = !host.build || host.build === ui;
   return (
     <div className={cx('build-info', className)} title={t(`畫面：${ui}\n背景程式：${host.build ?? '?'}`, `Window: ${ui}\nBackground service: ${host.build ?? '?'}`)}>
-      <span>Aivenue {host.version}</span> <span>{t('建置', 'Build')} {host.build ?? ui}</span>
+      <span>Aivenue {host.version}</span> <span>{t('建置', 'Build')} {host.build ?? ui}</span> <UpdateLink />
       {!same && (
         <div className="warn-text">
           {t('畫面和背景程式不是同一個建置：請重新載入視窗。VS Code 用 Developer: Reload Window。', 'The window and the background service are different builds: reload the window. In VS Code: Developer: Reload Window.')}

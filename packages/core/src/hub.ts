@@ -29,6 +29,7 @@ import { ProviderRegistry } from './providers/registry';
 import { RunStore, runRef } from './store';
 import { NOT_REPLAYED } from './replay';
 import { FileSecretStore, type SecretStore } from './secrets';
+import { UpdateCheck } from './updates';
 import { holdOsLock, lockName } from './osLock';
 import { OpLog } from './opLog';
 import { requestContext, type WindowRegistry } from './windows';
@@ -77,6 +78,8 @@ export interface HubOptions {
   windows?: WindowRegistry;
   /** How often the connection of a running tool call gets a space, so it is not given up on (default 1 minute; tests set less). */
   callBeatMs?: number;
+  /** Stands in for asking GitHub about the latest release (tests). */
+  askRelease?: () => Promise<Pick<Response, 'ok' | 'json'>>;
 }
 
 /** Another hub already serves this data folder and side. */
@@ -130,6 +133,7 @@ const READ_ONLY = new Set([
   'catalog.list', 'presets.list', 'assign.preview', 'workflows.list', 'workflows.get', 'agents.events', 'workflows.search',
   'workflows.preflight', 'workflows.memory', 'workflows.cost', 'workflows.sharedContext', 'memory.projects', 'memory.list',
   'resources.gpus', 'resources.gpuDetail', 'processes.inspect', 'graphify.status', 'graphify.graph', 'codegraph.status', 'codegraph.graph',
+  'update.get',
 ]);
 
 /** Constant-time token check. */
@@ -279,6 +283,10 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
   }, 3000);
   followTimer.unref();
 
+  const version = opts.version ?? (typeof __AIVENUE_VERSION__ === 'string' ? __AIVENUE_VERSION__ : '0.1.0');
+  const build = typeof __AIVENUE_BUILD__ === 'string' ? __AIVENUE_BUILD__ : 'dev';
+  const updates = new UpdateCheck({ dataDir, host: opts.hooks.host, version, build, on: () => settings.get().checkUpdates !== false, tell: (data) => push({ topic: 'update', data }), ask: opts.askRelease });
+
   const graphFolder = (cwd: unknown): string => {
     if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || !orchestrator.isRunFolder(cwd)) throw new Error(L('這不是任何對話的工作資料夾', 'Not the working folder of any chat'));
     return cwd;
@@ -289,8 +297,8 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
       host: opts.hooks.host,
       defaultCwd: opts.hooks.defaultCwd?.(),
       dataDir,
-      version: opts.version ?? (typeof __AIVENUE_VERSION__ === 'string' ? __AIVENUE_VERSION__ : '0.1.0'),
-      build: typeof __AIVENUE_BUILD__ === 'string' ? __AIVENUE_BUILD__ : 'dev',
+      version,
+      build,
       canPickFolder: !!opts.hooks.pickFolder,
       canPickFiles: !!opts.hooks.pickFiles,
       secureSecrets: registry.secureSecrets,
@@ -316,8 +324,10 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
       if (p.patch.cliIdleMinutes !== undefined) orchestrator.setCliIdleMinutes(v.cliIdleMinutes ?? 5);
       push({ topic: 'settings', data: v });
       if (p.patch.locale) void registry.checkAll();
+      if (p.patch.checkUpdates !== undefined) void updates.look();
       return v;
     },
+    'update.get': () => updates.newer(),
     'usage.get': (p?: { refresh?: boolean; last?: boolean }) => usage.summary(registry.specs(), { refresh: p?.refresh, last: p?.last }),
     // Antigravity's quota needs a Google sign-in of its own (the CLI's stays in the OS keyring).
     'quota.antigravity.status': () => usage.antigravity!.status(),
@@ -778,6 +788,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
         usage.flush();
         clearInterval(usageTimer);
         clearInterval(followTimer);
+        updates.close();
         extensions.shutdown();
         graphify.shutdown();
         codegraph.shutdown();
