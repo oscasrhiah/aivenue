@@ -411,7 +411,7 @@ async function runTurn(o: RunAgentOptions, files: string[]): Promise<RunAgentRes
   // ---- keep-alive: CLIs that take one message per stdin line stay running between turns of a session ----
   const persistent = o.keepAlive && spec.run.persistent && spec.run.prompt === 'stdin' ? spec.run.persistent : undefined;
   const fingerprint = persistent
-    ? JSON.stringify([spec.id, o.model ?? '', o.effort ?? '', modeKey, o.cwd, (o.mcpServers ?? []).map((s) => s.name).sort(), instructions ?? '', Object.keys(o.auth?.env ?? {}).sort(), o.auth?.args ?? [], !!o.bridge, o.advisorModel ?? '', extraDirs])
+    ? JSON.stringify([spec.id, resolved.file, resolved.prefixArgs, o.model ?? '', o.effort ?? '', modeKey, o.cwd, (o.mcpServers ?? []).map((s) => s.name).sort(), instructions ?? '', Object.entries(o.auth?.env ?? {}).sort(), o.auth?.args ?? [], !!o.bridge, o.advisorModel ?? '', extraDirs])
     : '';
   const pooled = persistent && canResume ? o.keepAlive!.pool.take(o.resumeSessionId!, fingerprint) : undefined;
   if (persistent && !pooled) args.push(...renderGroups(persistent.args, tokens));

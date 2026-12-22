@@ -474,9 +474,9 @@ export function backgroundRule(): string {
 }
 
 /** One ended background job as an agent is told about it: what, how long, how far, and its last log lines. */
-function endedJob(d: { pid: number; purpose: string; runtimeSec: number; percent?: number; endedEarly?: boolean; log?: string; logTail?: string[]; watchFile?: string; bytes?: number; expectedBytes?: number }): string {
+function endedJob(d: { pid: number; purpose: string; runtimeSec: number; percent?: number; endedEarly?: boolean; stoppedByUser?: boolean; log?: string; logTail?: string[]; watchFile?: string; bytes?: number; expectedBytes?: number }): string {
   const min = Math.floor(d.runtimeSec / 60);
-  const lines = [`- PID ${d.pid} (${d.purpose}): ended after ${min ? `${min} min ` : ''}${d.runtimeSec % 60} s${d.percent !== undefined ? `, last progress ${Math.round(d.percent)}%` : ''}${d.endedEarly ? ' (it stopped before 100%)' : ''}.`];
+  const lines = [`- PID ${d.pid} (${d.purpose}): ${d.stoppedByUser ? 'STOPPED BY THE USER' : 'ended'} after ${min ? `${min} min ` : ''}${d.runtimeSec % 60} s${d.percent !== undefined ? `, last progress ${Math.round(d.percent)}%` : ''}${d.endedEarly ? ' (it stopped before 100%)' : ''}.`];
   if (d.watchFile) lines.push(`  ${d.watchFile}: ${d.bytes ?? 'missing'}${d.bytes !== undefined ? ' bytes' : ''}${d.expectedBytes ? ` of ${d.expectedBytes} expected` : ''}.`);
   const tail = (d.logTail ?? []).join('\n').slice(-3000);
   if (d.log) lines.push(tail ? `  Last lines of ${d.log}:\n${tail.split('\n').map((l) => `    ${l}`).join('\n')}` : `  Its log ${d.log} is empty or missing.`);

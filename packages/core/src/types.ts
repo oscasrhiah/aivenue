@@ -1884,6 +1884,8 @@ export interface TrackedProcess {
   notify?: boolean;
   /** Aivenue already told the agent that it ended. */
   announced?: boolean;
+  /** The user stopped it: said to the agent that waits for it. */
+  stoppedByUser?: boolean;
 }
 
 /** A background process as the detail window shows it. */
@@ -1911,6 +1913,8 @@ export interface ProcessDetail {
   reportedAt?: number;
   /** It stopped before reaching 100%. */
   endedEarly?: boolean;
+  /** The user stopped it. */
+  stoppedByUser?: boolean;
 }
 
 /** One GPU with what runs on it, for the detail window. */
