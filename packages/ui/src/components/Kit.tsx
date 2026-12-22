@@ -109,6 +109,27 @@ export function useDialogKeys(box: React.RefObject<HTMLElement | null>, onEscape
 }
 
 /**
+ * The keyboard of a part that lies over the page while `open` (the chat list and the work panel in a narrow window): Tab
+ * and Shift+Tab go round inside it, Esc closes it. Not while something on top of it (`above`) takes the keys. Handled
+ * last, on the window, as a dialog's Tab is: a row's menu that closes on Tab has put the focus back on its button by
+ * then, and what takes the Esc for itself (a name being edited, a filter with text in it) has prevented it.
+ */
+export function useOverlayKeys(box: React.RefObject<HTMLElement | null>, open: boolean, onClose: () => void, above = '.modal-back, .lightbox') {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !box.current || document.querySelector(above)) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      } else if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey) tabInside(box.current, e);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+}
+
+/**
  * A dialog: a title and a close button in its head, its content scrolling in between, and a footer under that (never
  * over it). A click on the dimmed page closes it unless `keepOpen`. `size` sets its width; below 520px every dialog
  * becomes a full-height sheet. `lead` goes before the title (a back button), `onEscape` replaces closing on Esc.

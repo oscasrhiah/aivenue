@@ -194,3 +194,83 @@ test('對話多於 8 段時清單上方有篩選欄：比對標題與資料夾�
   await p.type('匯出');
   assert.equal(await p.until(`${LIST}.split('|').length < 11 && ${LIST}`), '今天|PDF 匯出');
 });
+
+test('窄視窗的對話清單蓋住頁面時，Tab 只在清單裡繞；Esc 一次關一層：篩選的字、選單、重新命名、刪除確認，最後才是清單；工作面板也一樣', onPage, async () => {
+  const runs = Array.from({ length: 9 }, (_, i) => chat(`c${i}`, `對話 ${i}`));
+  const p = await open({ runs }, { width: 900, hash: '#/run/c0' });
+  const inside = (sel) => `!!document.activeElement.closest(${JSON.stringify(sel)})`;
+  await p.click('.menu-btn');
+  await p.until(inside('.sidebar.open'));
+  // All the way round, both ways: every stop is in the list.
+  await p.at("window.left = 0; addEventListener('focusin', (e) => e.target.closest('.sidebar') || window.left++)");
+  await p.at("document.querySelector('.side-hide').focus()");
+  await p.press('Shift+Tab');
+  assert.equal(await p.at('document.activeElement.textContent.trim()'), '設定');
+  await p.press('Tab');
+  assert.equal(await p.at('document.activeElement.className'), 'icon-btn side-hide');
+  await p.press(...Array(25).fill('Tab'));
+  assert.equal(await p.at(`window.left + ' ' + ${inside('.sidebar')}`), '0 true');
+  assert.deepEqual(await p.at("(({ role, ariaModal }) => [role, ariaModal])(document.querySelector('.sidebar'))"), ['dialog', 'true']);
+  // A row's menu: Esc closes only it, Tab goes on from its button.
+  await p.at("document.querySelector('[href=\"#/run/c3\"]').focus()");
+  await p.press('Tab', 'Enter');
+  await p.until(inside('[role=menu]'));
+  await p.press('Escape');
+  await p.until("!document.querySelector('[role=menu]')");
+  assert.equal(await p.at(inside('.sidebar.open .side-more')), true);
+  await p.press('Enter');
+  await p.until(inside('[role=menu]'));
+  await p.press('Tab');
+  assert.equal(await p.until("!document.querySelector('[role=menu]') && document.activeElement.textContent"), await p.at("document.querySelector('[href=\"#/run/c4\"]').textContent"));
+  // Renaming: Esc ends it, Enter saves; the list stays.
+  await p.press('F2');
+  await p.until(inside('.renaming'));
+  await p.press('Escape');
+  assert.equal(await p.until("!document.querySelector('.renaming') && document.activeElement.textContent"), '對話 4');
+  await p.press('F2');
+  await p.until(inside('.renaming'));
+  await p.type('新名字');
+  await p.press('Enter');
+  assert.equal(await p.until("!document.querySelector('.renaming') && document.activeElement.textContent"), '新名字');
+  // The delete question lies on top: it keeps Tab and Esc.
+  await p.press('Tab', 'Enter');
+  await p.until(inside('[role=menu]'));
+  await p.press('ArrowDown', 'Enter');
+  await p.until(inside('.modal.ask'));
+  await p.press('Tab', 'Tab', 'Tab');
+  assert.equal(await p.at(inside('.modal.ask')), true);
+  await p.press('Escape');
+  await p.until("!document.querySelector('.modal.ask')");
+  assert.equal(await p.at("document.querySelectorAll('.sidebar.open .side-row').length"), 9);
+  // Deleted for real: the list stays open, its filter too (eight are left), and Tab finds its way back in.
+  await p.press('Enter');
+  await p.until(inside('[role=menu]'));
+  await p.press('ArrowDown', 'Enter');
+  await p.until(inside('.modal.ask'));
+  await p.press('Tab', 'Enter');
+  await p.until("document.querySelectorAll('.sidebar.open .side-row').length === 8 && !!document.querySelector('.side-filter')");
+  await p.press('Tab');
+  assert.equal(await p.at(inside('.sidebar.open')), true);
+  // The filter: Esc clears it, and with nothing in it closes the list (the focus goes back to ☰).
+  await p.at("document.querySelector('.side-filter input').focus()");
+  await p.type('對話 7');
+  await p.until("document.querySelectorAll('.side-row').length === 1");
+  await p.press('Escape');
+  await p.until("!!document.querySelector('.sidebar.open') && document.querySelectorAll('.side-row').length === 8");
+  await p.press('Escape');
+  await p.until("!document.querySelector('.sidebar.open') && document.activeElement.classList.contains('menu-btn')");
+  // The work panel, over the chat at the right: the same, and the chat list opened over it goes first.
+  await p.click('[aria-label="工作面板"]');
+  await p.until(inside('.work-panel'));
+  await p.press('Tab', 'Tab', 'Shift+Tab');
+  assert.equal(await p.at(inside('.work-panel')), true);
+  await p.click('.menu-btn');
+  await p.until(inside('.sidebar.open'));
+  await p.press('Tab', 'Shift+Tab', 'Shift+Tab');
+  assert.equal(await p.at(inside('.sidebar.open')), true);
+  await p.press('Escape');
+  await p.until("!document.querySelector('.sidebar.open')");
+  assert.equal(await p.at("!!document.querySelector('.work-panel')"), true);
+  await p.press('Escape');
+  await p.until("!document.querySelector('.work-panel')");
+});

@@ -4,6 +4,7 @@ import { useConnection, useHostInfo, useSettings, useThreads, type ThreadSummary
 import logoLight from './assets/logo.svg';
 import logoDark from './assets/logo-dark.svg';
 import { AskHost } from './components/Ask';
+import { useOverlayKeys } from './components/Kit';
 import { RenameInput } from './components/Rename';
 import { deleteConversation, MoreMenu } from './components/RunTools';
 import { saveSettings, SettingsProvider, useDarkTheme, useT } from './i18n';
@@ -199,6 +200,7 @@ function Sidebar({ route, open, drawer, onHide, workflows }: { route: Route; ope
   const [renaming, setRenaming] = useState<string | null>(null);
   const renamed = useRef<string | null>(null);
   const ref = useRef<HTMLElement>(null);
+  useOverlayKeys(ref, drawer && open, onHide);
   // Once there, the filter stays: deleting conversations must not take the field away while it is in use.
   const [filter, setFilter] = useState('');
   const filterable = useRef(false);
@@ -226,7 +228,7 @@ function Sidebar({ route, open, drawer, onHide, workflows }: { route: Route; ope
   }, [drawer, open]);
   let lastGroup = '';
   return (
-    <aside id="side-drawer" ref={ref} className={cx('sidebar', open && 'open')} aria-label={t('對話紀錄', 'Chat history')} inert={drawer && !open ? true : undefined}>
+    <aside id="side-drawer" ref={ref} className={cx('sidebar', open && 'open')} aria-label={t('對話紀錄', 'Chat history')} inert={drawer && !open ? true : undefined} {...(drawer && open ? { role: 'dialog', 'aria-modal': true } : {})}>
       <div className="side-top">
         <Logo />
         <span className="wordmark">Aivenue</span>
@@ -374,26 +376,15 @@ export function App() {
       document.removeEventListener('click', onClick, true);
     };
   }, []);
-  // The drawer open: Esc closes it. Closed, the focus goes back to ☰ when it was in the drawer (or nowhere).
+  // The drawer closed: the focus goes back to ☰ when it was in the drawer (or nowhere).
   const wasOpen = useRef(false);
   useEffect(() => {
     const open = drawer && menu;
-    if (open) {
-      // Not while a dialog over it (deleting a conversation) takes the Esc.
-      const onKey = (e: KeyboardEvent) => {
-        if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('.modal-back')) return;
-        e.preventDefault();
-        setMenu(false);
-      };
-      window.addEventListener('keydown', onKey);
-      wasOpen.current = true;
-      return () => window.removeEventListener('keydown', onKey);
-    }
-    if (wasOpen.current) {
-      wasOpen.current = false;
+    if (!open && wasOpen.current) {
       const a = document.activeElement;
       if (!a || a === document.body || document.getElementById('side-drawer')?.contains(a)) menuBtn.current?.focus();
     }
+    wasOpen.current = open;
   }, [drawer, menu]);
   return (
     <SettingsProvider>
