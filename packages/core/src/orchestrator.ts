@@ -2046,8 +2046,10 @@ export class Orchestrator {
       if (patch.verify.enabled) run.stages.verify ??= { key: 'verify', status: 'pending', rounds: [], roundLimit: 999 };
     }
     if (patch.limits) run.config.limits = patch.limits;
+    // (checkResets: a role that waited for a quota reset and has another account now goes on there at once.)
     if (!restart) {
       this.log(run, L('你調整了這段對話的設定（套用到接下來開始的 agent）', 'You changed this conversation\'s settings (applies to agents started from now on)'));
+      this.checkResets();
       return run;
     }
     const old = Object.values(run.agents).filter((a) => this.outOfDate(run, a));
@@ -2062,7 +2064,6 @@ export class Orchestrator {
     else if (again.length) this.log(run, L(`你按了「立即重新派發」：${zh} 會用新設定重來`, `Re-dispatch now: ${en} will start again with the new settings`), 'info', true);
     else if (!old.length) this.log(run, L('你按了「立即重新派發」：沒有 agent 需要重來，之後開始的都用現在的設定', 'Re-dispatch now: no agent had to start again; those that start from now on use the settings as they are'), 'info', true);
     this.touch(run);
-    // A role that waited for a quota reset and has another account now goes on there.
     this.checkResets();
     return run;
   }
