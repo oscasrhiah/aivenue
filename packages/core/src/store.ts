@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { writeAtomic } from './sharedFile';
 import type { AgentEvent, RunHost, WorkflowPreset, WorkflowRun, WorkflowSummary } from './types';
 import { requestContext } from './windows';
 
@@ -258,6 +259,6 @@ export class RunStore {
   }
 
   savePresets(presets: WorkflowPreset[]): void {
-    fs.writeFileSync(this.presetsFile, JSON.stringify(presets, null, 2));
+    writeAtomic(this.presetsFile, JSON.stringify(presets, null, 2));
   }
 }

@@ -278,12 +278,28 @@ export class ExtensionService {
     if (this.cfg().omniroute?.enabled) void this.startOmni().catch(() => undefined);
   }
 
+  /**
+   * The other hub switched something: a tool turned on there is looked for here too (its files are shared, whether it
+   * answers is this hub's own finding), and OmniRoute stops here as well when it was turned off.
+   */
+  follow() {
+    const c = this.cfg();
+    const found = () => this.changed();
+    if (c.graphify?.enabled && !this.graphifyVersion) void this.checkGraphify().then(found);
+    if (c.codegraph?.enabled && !this.codegraphVersion) void this.checkCodegraph().then(found);
+    if (c.impeccable?.enabled && !this.impeccableVersion) void this.checkImpeccable().then(found);
+    if (!c.omniroute?.enabled && this.omni) this.stopOmni();
+    this.changed();
+    this.o.onPackChange?.(this.packSkills());
+  }
+
   private cfg(): ExtensionsConfig {
     return this.o.capabilities.get().extensions ?? {};
   }
 
-  private save(next: ExtensionsConfig) {
-    this.o.capabilities.setExtensions(next);
+  /** One change to the settings as they are now: the other hub may have changed another of them. */
+  private save(change: (c: ExtensionsConfig) => ExtensionsConfig) {
+    this.o.capabilities.setExtensions(change);
     this.changed();
   }
 
@@ -371,11 +387,10 @@ export class ExtensionService {
   }
 
   async setEnabled(id: ExtensionId, enabled: boolean): Promise<ExtensionStatus[]> {
-    const c = this.cfg();
     // Turned on and its tool is not there yet: "preparing to install" from the first status on, not a "not installed"
     // error for the moment before the install starts.
     if (enabled && this.needsInstall(id) && !this.work.get(id)?.message) this.work.set(id, { message: L('準備安裝…', 'Preparing to install…'), since: Date.now() });
-    this.save({ ...c, [id]: { ...c[id], enabled } });
+    this.save((c) => ({ ...c, [id]: { ...c[id], enabled } }));
     if (id === 'omniroute') {
       // Turned on by the user: once it runs, connect OpenRouter's free models with the user's own account (one sign-in
       // in the browser), since OmniRoute's built-in no-sign-in sources cannot run an agent.
@@ -407,12 +422,13 @@ export class ExtensionService {
   }
 
   setOptions(p: { id: ExtensionId; level?: PonytailLevel; skill?: string; on?: boolean }): ExtensionStatus[] {
-    const c = this.cfg();
-    if (p.id === 'ponytail' && p.level) this.save({ ...c, ponytail: { enabled: !!c.ponytail?.enabled, ...c.ponytail, level: p.level } });
-    if (p.id === 'agent-skills' && p.skill) {
-      const cur = c['agent-skills'] ?? { enabled: false };
-      this.save({ ...c, 'agent-skills': { ...cur, skills: { ...cur.skills, [p.skill]: !!p.on } } });
-    }
+    const { level, skill } = p;
+    if (p.id === 'ponytail' && level) this.save((c) => ({ ...c, ponytail: { enabled: !!c.ponytail?.enabled, ...c.ponytail, level } }));
+    if (p.id === 'agent-skills' && skill)
+      this.save((c) => {
+        const cur = c['agent-skills'] ?? { enabled: false };
+        return { ...c, 'agent-skills': { ...cur, skills: { ...cur.skills, [skill]: !!p.on } } };
+      });
     return this.list();
   }
 
@@ -530,8 +546,7 @@ export class ExtensionService {
   setPackSkill(id: PackSkillId, on: boolean): PackSkillStatus[] {
     if (!(id in PACK_SKILLS)) throw new Error(L(`沒有這個內建 skill：${id}`, `No such built-in skill: ${id}`));
     if (on) this.syncSkills(id);
-    const c = this.cfg();
-    this.o.capabilities.setExtensions({ ...c, packSkills: { ...c.packSkills, [id]: on } });
+    this.o.capabilities.setExtensions((c) => ({ ...c, packSkills: { ...c.packSkills, [id]: on } }));
     const list = this.packSkills();
     this.o.onPackChange?.(list);
     return list;
@@ -703,8 +718,7 @@ export class ExtensionService {
     if (id !== 'codegraph' && id !== 'impeccable') throw new Error(L('只有 CodeGraph 與 impeccable 可以從這裡解除安裝', 'Only CodeGraph and impeccable can be uninstalled here'));
     const name = id === 'codegraph' ? 'CodeGraph' : 'impeccable';
     if (this.work.get(id)?.message) throw new Error(L(`${name} 正在安裝，請等它完成`, `${name} is being installed: wait for it to finish`));
-    const c = this.cfg();
-    this.save({ ...c, [id]: { ...c[id], enabled: false } });
+    this.save((c) => ({ ...c, [id]: { ...c[id], enabled: false } }));
     if (id === 'codegraph') {
       fs.rmSync(codegraphDir(this.toolsDir), { recursive: true, force: true });
       this.codegraphVersion = undefined;
@@ -882,7 +896,7 @@ export class ExtensionService {
       // Already running (another Aivenue window started it, or it survived a restart): use it.
       if (!(await omniUp(url, apiKey))) {
         const usePort = (await portFree(port)) ? port : await freePort();
-        if (usePort !== this.cfg().omniroute?.port) this.save({ ...this.cfg(), omniroute: { enabled: true, ...this.cfg().omniroute, port: usePort } });
+        if (usePort !== this.cfg().omniroute?.port) this.save((c) => ({ ...c, omniroute: { enabled: true, ...c.omniroute, port: usePort } }));
         step(L('啟動 OmniRoute…', 'Starting OmniRoute…'));
         this.phase('omniroute', { from: 90, to: 99, ms: 30000 });
         const dataDir = path.join(this.toolsDir, 'omniroute-data');
@@ -1112,11 +1126,12 @@ export class ExtensionService {
    */
   /** Check this connection with this model from now on (a key may serve only some models); null: automatic. Sends nothing. */
   omniSetTestModel(id: string, model: string | null): ExtensionStatus[] {
-    const c = this.cfg();
-    const testModels = { ...c.omniroute?.testModels };
-    if (model) testModels[id] = model;
-    else delete testModels[id];
-    this.save({ ...c, omniroute: { enabled: !!c.omniroute?.enabled, ...c.omniroute, testModels } });
+    this.save((c) => {
+      const testModels = { ...c.omniroute?.testModels };
+      if (model) testModels[id] = model;
+      else delete testModels[id];
+      return { ...c, omniroute: { enabled: !!c.omniroute?.enabled, ...c.omniroute, testModels } };
+    });
     this.changed();
     return this.list();
   }
@@ -1256,19 +1271,19 @@ export class ExtensionService {
 
   /** The user says this connection's unpriced models are free (NVIDIA's free endpoints): a check run may ask them. */
   omniVouch(id: string, on: boolean): ExtensionStatus[] {
-    const c = this.cfg();
-    const vouched = { ...c.omniroute?.vouched };
-    if (on) vouched[id] = true;
-    else delete vouched[id];
-    this.save({ ...c, omniroute: { enabled: !!c.omniroute?.enabled, ...c.omniroute, vouched } });
+    this.save((c) => {
+      const vouched = { ...c.omniroute?.vouched };
+      if (on) vouched[id] = true;
+      else delete vouched[id];
+      return { ...c, omniroute: { enabled: !!c.omniroute?.enabled, ...c.omniroute, vouched } };
+    });
     this.changed();
     return this.list();
   }
 
   /** Menus: only free models a check passed (on), or every model (off). */
   async omniOnlyChecked(on: boolean): Promise<ExtensionStatus[]> {
-    const c = this.cfg();
-    this.save({ ...c, omniroute: { enabled: !!c.omniroute?.enabled, ...c.omniroute, onlyChecked: on } });
+    this.save((c) => ({ ...c, omniroute: { enabled: !!c.omniroute?.enabled, ...c.omniroute, onlyChecked: on } }));
     this.syncOmniProvider();
     this.changed();
     return this.list();
@@ -1494,9 +1509,7 @@ export class ExtensionService {
   /** Keep one model from a pool in the menus (the user picked it to use on its own). */
   async omniPin(model: string): Promise<void> {
     const id = model.replace(new RegExp(`^${OMNI_PROVIDER}/`), '');
-    const c = this.cfg();
-    const pinned = [...new Set([...(c.omniroute?.pinned ?? []), id])];
-    this.save({ ...c, omniroute: { enabled: !!c.omniroute?.enabled, ...c.omniroute, pinned } });
+    this.save((c) => ({ ...c, omniroute: { enabled: !!c.omniroute?.enabled, ...c.omniroute, pinned: [...new Set([...(c.omniroute?.pinned ?? []), id])] } }));
     await this.refreshOmni(true);
   }
 
@@ -1573,11 +1586,19 @@ export class ExtensionService {
       profile: { plan: 2, review: 2, code: 3, speed: 3, vision: false, pdf: false, helperOnly: true },
     };
     const prev = this.o.registry.get(OMNI_PROVIDER);
-    if (JSON.stringify(prev) !== JSON.stringify(spec)) this.o.registry.upsert(spec);
-    void this.omniSecret('apiKey').then(async (k) => {
-      if (this.o.registry.authMode(OMNI_PROVIDER) !== 'api') await this.o.registry.setAuthMode(OMNI_PROVIDER, 'api');
-      if (!this.o.registry.list().find((p) => p.spec.id === OMNI_PROVIDER)?.hasApiKey) await this.o.registry.setApiKey(OMNI_PROVIDER, k);
-    });
+    // (Not saved now, e.g. the other hub is saving: the next refresh does it.)
+    const later = (e: Error) => console.warn(`[omniroute] ${e.message}`);
+    try {
+      if (JSON.stringify(prev) !== JSON.stringify(spec)) this.o.registry.upsert(spec);
+    } catch (e) {
+      return later(e as Error);
+    }
+    void this.omniSecret('apiKey')
+      .then(async (k) => {
+        if (this.o.registry.authMode(OMNI_PROVIDER) !== 'api') await this.o.registry.setAuthMode(OMNI_PROVIDER, 'api');
+        if (!this.o.registry.list().find((p) => p.spec.id === OMNI_PROVIDER)?.hasApiKey) await this.o.registry.setApiKey(OMNI_PROVIDER, k);
+      })
+      .catch(later);
   }
 
   /**

@@ -202,7 +202,7 @@ const ok = (stdout = '') => ({ code: 0, stdout, stderr: '' });
 
 function extension(cfg) {
   const dataDir = tmp();
-  const caps = { skillsDir: path.join(dataDir, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (next) => Object.assign(cfg, next) };
+  const caps = { skillsDir: path.join(dataDir, 'skills'), get: () => ({ extensions: cfg }), setExtensions: (change) => Object.assign(cfg, change(cfg)) };
   const s = new ext.ExtensionService({ dataDir, bundledDir: path.join(process.cwd(), 'packages', 'core', 'bundled'), capabilities: caps, registry: {}, secrets: {}, onChange() {} });
   const shim = path.join(dataDir, 'tools', 'codegraph', 'node_modules', '@colbymchenry', 'codegraph', 'npm-shim.js');
   return { s, caps, dataDir, shim };

@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { AgentRole, CapabilitiesConfig, ConfigValue, InstructionRole, McpServerConfig, ProjectSkillInfo, SkillApproval, SkillInfo, SkillReview, SkillScan } from './types';
+import type { AgentRole, CapabilitiesConfig, ConfigValue, ExtensionsConfig, InstructionRole, McpServerConfig, ProjectSkillInfo, SkillApproval, SkillInfo, SkillReview, SkillScan } from './types';
 import type { SecretStore } from './secrets';
+import { SharedJson } from './sharedFile';
 import { L } from './i18n';
 import { SCAN_RULES_VERSION, scanSkill, skillHash } from './skillScan';
 
@@ -87,9 +88,8 @@ function countFiles(dir: string): number {
  * (Agent Skills format: <name>/SKILL.md with name/description frontmatter) and per-role instructions.
  */
 export class CapabilityStore {
-  private file: string;
+  private file: SharedJson<CapabilitiesConfig>;
   readonly skillsDir: string;
-  private cfg: CapabilitiesConfig;
 
   /** The GitHub CLI's signed-in token, for servers configured with { ghToken: true }. */
   ghToken?: () => Promise<string | undefined>;
@@ -108,25 +108,26 @@ export class CapabilityStore {
   private scans = new Map<string, SkillScan>();
 
   constructor(dataDir: string, private secrets: SecretStore, o: { scan?: (dir: string) => SkillScan } = {}) {
-    this.file = path.join(dataDir, 'capabilities.json');
+    this.file = new SharedJson<CapabilitiesConfig>(path.join(dataDir, 'capabilities.json'), (stored) => ({ ...structuredClone(EMPTY), ...stored }));
     this.skillsDir = path.join(dataDir, 'skills');
     this.stagingDir = path.join(dataDir, 'skill-staging');
     this.reviewDir = path.join(dataDir, 'skill-review');
     this.scanner = o.scan ?? ((dir) => scanSkill(dir));
     fs.mkdirSync(this.skillsDir, { recursive: true });
-    try {
-      this.cfg = { ...EMPTY, ...JSON.parse(fs.readFileSync(this.file, 'utf8')) };
-    } catch {
-      this.cfg = structuredClone(EMPTY);
-    }
   }
 
   get(): CapabilitiesConfig {
     return this.cfg;
   }
 
-  private save() {
-    fs.writeFileSync(this.file, JSON.stringify(this.cfg, null, 2));
+  /** The saved capabilities, the other hub's changes included (looked at once a second). For reading only: every change goes through file.change(). */
+  private get cfg(): CapabilitiesConfig {
+    return this.file.get(1000);
+  }
+
+  /** Whether the other hub changed them since the last call. */
+  follow(): boolean {
+    return !!this.file.news();
   }
 
   // ---------- MCP servers ----------
@@ -141,22 +142,24 @@ export class CapabilityStore {
       const [kind, key] = [k.slice(0, k.indexOf(':')), k.slice(k.indexOf(':') + 1)] as ['env' | 'header', string];
       if (v) await this.secrets.set(secretKey(server.id, kind, key), v);
     }
-    const prev = this.cfg.mcpServers.find((s) => s.id === server.id);
-    // Drop secrets that are no longer referenced.
+    const prev = this.file.get().mcpServers.find((s) => s.id === server.id);
+    this.file.change((c) => {
+      c.mcpServers = c.mcpServers.filter((s) => s.id !== server.id).concat(server);
+    });
+    // Drop secrets that are no longer referenced (once that is saved).
     for (const [kind, map] of [['env', prev?.env], ['header', prev?.headers]] as const) {
       const next = kind === 'env' ? server.env : server.headers;
       for (const [k, v] of Object.entries(map ?? {})) if (typeof v === 'object' && !(next && typeof next[k] === 'object')) await this.secrets.delete(secretKey(server.id, kind, k));
     }
-    this.cfg.mcpServers = this.cfg.mcpServers.filter((s) => s.id !== server.id).concat(server);
-    this.save();
   }
 
   async deleteServer(id: string): Promise<void> {
-    const s = this.cfg.mcpServers.find((x) => x.id === id);
+    const s = this.file.get().mcpServers.find((x) => x.id === id);
+    this.file.change((c) => {
+      c.mcpServers = c.mcpServers.filter((x) => x.id !== id);
+    });
     for (const [k, v] of Object.entries(s?.env ?? {})) if (typeof v === 'object') await this.secrets.delete(secretKey(id, 'env', k));
     for (const [k, v] of Object.entries(s?.headers ?? {})) if (typeof v === 'object') await this.secrets.delete(secretKey(id, 'header', k));
-    this.cfg.mcpServers = this.cfg.mcpServers.filter((x) => x.id !== id);
-    this.save();
   }
 
   /** Enabled servers for one provider, with secret values filled in. */
@@ -204,18 +207,22 @@ export class CapabilityStore {
     return { name: s.id, transport: s.transport, command: s.command, args: s.args ?? [], env: env.values, secretEnv: env.secret, url: s.url, headers: headers.values, secretHeaders: headers.secret };
   }
 
-  setExtensions(extensions: CapabilitiesConfig['extensions']) {
-    this.cfg.extensions = extensions;
-    this.save();
+  setExtensions(change: (now: ExtensionsConfig) => ExtensionsConfig) {
+    this.file.change((c) => {
+      c.extensions = change(c.extensions ?? {});
+    });
   }
 
   // ---------- role instructions ----------
 
+  /** The roles given change (empty: removed); the others stay as they are. */
   setInstructions(instructions: CapabilitiesConfig['instructions']) {
-    const clean: CapabilitiesConfig['instructions'] = {};
-    for (const [k, v] of Object.entries(instructions)) if (v?.trim()) clean[k as InstructionRole] = v.trim();
-    this.cfg.instructions = clean;
-    this.save();
+    this.file.change((c) => {
+      for (const [k, v] of Object.entries(instructions) as [InstructionRole, string | undefined][]) {
+        if (v?.trim()) c.instructions[k] = v.trim();
+        else delete c.instructions[k];
+      }
+    });
   }
 
   instructionsFor(role: AgentRole): string | undefined {
@@ -282,6 +289,8 @@ export class CapabilityStore {
    * which no CLI is given; so does anything at its root starting with a dot, other than the extensions' `.bundled`.
    */
   private settleLibrary() {
+    // As it is this moment: a skill the other hub just approved must not go back to the review area.
+    const { skills } = this.file.get();
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(this.skillsDir, { withFileTypes: true });
@@ -297,7 +306,7 @@ export class CapabilityStore {
           continue;
         }
         if (!e.isDirectory() || !NAME_RE.test(e.name) || !fs.existsSync(path.join(from, 'SKILL.md'))) continue;
-        if (this.review(from, this.cfg.skills[e.name]?.approved).state !== 'approved') this.moveFolder(from, path.join(this.reviewDir, e.name));
+        if (this.review(from, skills[e.name]?.approved).state !== 'approved') this.moveFolder(from, path.join(this.reviewDir, e.name));
       } catch {
         // Could not move it (a file in use): it stays where it is, and is still not offered (skillsBlock checks again).
       }
@@ -336,12 +345,13 @@ export class CapabilityStore {
   approveSkill(name: string, hash: string, acceptFindings = false) {
     const dir = this.folderOf(name);
     if (!dir) throw new Error(L('找不到這個 skill', 'Skill not found'));
-    const st = this.cfg.skills[name];
-    const approved = this.approval(this.review(dir, st?.approved), hash, acceptFindings);
+    const approved = this.approval(this.review(dir, this.cfg.skills[name]?.approved), hash, acceptFindings);
+    // Recorded before it moves: the other hub sends what it finds in the library without an approval back to the review area.
+    this.file.change((c) => {
+      c.skills[name] = { ...c.skills[name], enabled: true, approved };
+    });
     const target = path.join(this.skillsDir, name);
     if (path.resolve(dir) !== path.resolve(target)) this.moveFolder(dir, target);
-    this.cfg.skills[name] = { ...st, enabled: true, approved };
-    this.save();
   }
 
   private approval(r: SkillReview, hash: string, acceptFindings: boolean): SkillApproval {
@@ -374,16 +384,17 @@ export class CapabilityStore {
   approveProjectSkill(dir: string, hash: string, acceptFindings = false) {
     const p = this.cfg.projectSkills?.[this.projectKey(dir)];
     if (!p || !fs.existsSync(path.join(p.dir, 'SKILL.md'))) throw new Error(L('找不到這個專案 skill', 'Project skill not found'));
-    p.approved = this.approval(this.review(p.dir, p.approved), hash, acceptFindings);
-    this.save();
+    const approved = this.approval(this.review(p.dir, p.approved), hash, acceptFindings);
+    this.file.change((c) => {
+      (c.projectSkills ??= {})[this.projectKey(dir)] = { ...p, approved };
+    });
   }
 
   /** Stop loading a project skill (its approval is dropped; the files stay). */
   disableProjectSkill(dir: string) {
-    const p = this.cfg.projectSkills?.[this.projectKey(dir)];
-    if (!p) return;
-    delete p.approved;
-    this.save();
+    this.file.change((c) => {
+      delete c.projectSkills?.[this.projectKey(dir)]?.approved;
+    });
   }
 
   /** The current hash of a project skill folder and whether that content is approved (undefined: no such folder). */
@@ -400,11 +411,10 @@ export class CapabilityStore {
    */
   trustProjectSkill(dir: string, before: { approved: boolean } | undefined) {
     if (before && !before.approved) return;
-    const key = this.projectKey(dir);
-    const all = (this.cfg.projectSkills ??= {});
-    const p = (all[key] ??= { dir: path.resolve(dir), name: path.basename(dir), cwd: path.resolve(dir, '..', '..', '..'), seenAt: Date.now() });
-    p.approved = { hash: skillHash(dir), at: Date.now(), by: 'aivenue' };
-    this.save();
+    this.file.change((c) => {
+      const p = ((c.projectSkills ??= {})[this.projectKey(dir)] ??= { dir: path.resolve(dir), name: path.basename(dir), cwd: path.resolve(dir, '..', '..', '..'), seenAt: Date.now() });
+      p.approved = { hash: skillHash(dir), at: Date.now(), by: 'aivenue' };
+    });
   }
 
   /** The project skills that may be loaded; the others are recorded as seen, for the user to check. */
@@ -412,22 +422,27 @@ export class CapabilityStore {
     const dir = path.join(cwd, '.aivenue', 'skills');
     if (!fs.existsSync(dir)) return [];
     const out: ExtraSkill[] = [];
-    let changed = false;
+    const seen: NonNullable<CapabilitiesConfig['projectSkills']> = {};
     for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       const sdir = path.join(dir, e.name);
       const file = path.join(sdir, 'SKILL.md');
       if (!e.isDirectory() || !fs.existsSync(file)) continue;
       const key = this.projectKey(sdir);
-      const all = (this.cfg.projectSkills ??= {});
-      if (!all[key]) {
-        all[key] = { dir: path.resolve(sdir), name: e.name, cwd: path.resolve(cwd), seenAt: Date.now() };
-        changed = true;
-      }
-      if (this.review(sdir, all[key].approved).state !== 'approved') continue;
+      const known = this.cfg.projectSkills?.[key];
+      if (!known) seen[key] = { dir: path.resolve(sdir), name: e.name, cwd: path.resolve(cwd), seenAt: Date.now() };
+      if (this.review(sdir, known?.approved).state !== 'approved') continue;
       const fm = parseFrontmatter(fs.readFileSync(file, 'utf8'));
       out.push({ name: e.name, description: `[PROJECT] ${fm.description ?? ''}`, path: file, outline: skillOutline(file) });
     }
-    if (changed) this.save();
+    if (Object.keys(seen).length) {
+      try {
+        this.file.change((c) => {
+          c.projectSkills = { ...seen, ...c.projectSkills };
+        });
+      } catch {
+        // The other hub was saving: the next turn records them. An agent's turn must not fail over it.
+      }
+    }
     return out;
   }
 
@@ -452,8 +467,9 @@ export class CapabilityStore {
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'SKILL.md'), content);
     if (ours) {
-      this.cfg.skills[name] = { ...cur, enabled: cur?.enabled ?? true, origin: 'editor', approved: { hash: skillHash(dir), at: Date.now(), by: 'editor' } };
-      this.save();
+      this.file.change((c) => {
+        c.skills[name] = { ...c.skills[name], enabled: c.skills[name]?.enabled ?? true, origin: 'editor', approved: { hash: skillHash(dir), at: Date.now(), by: 'editor' } };
+      });
     }
   }
 
@@ -502,10 +518,11 @@ export class CapabilityStore {
     }
     fs.rmSync(old, { recursive: true, force: true });
     fs.rmSync(oldLibrary, { recursive: true, force: true });
-    const cur = this.cfg.skills[name];
     // A new version waits for approval (the previous approval was for other content).
-    this.cfg.skills[name] = { enabled: cur?.enabled ?? true, ...(cur?.roles ? { roles: cur.roles } : {}), origin: 'imported' };
-    this.save();
+    this.file.change((c) => {
+      const cur = c.skills[name];
+      c.skills[name] = { enabled: cur?.enabled ?? true, ...(cur?.roles ? { roles: cur.roles } : {}), origin: 'imported' };
+    });
     return name;
   }
 
@@ -513,15 +530,17 @@ export class CapabilityStore {
     if (!NAME_RE.test(name)) throw new Error('invalid skill name');
     fs.rmSync(path.join(this.skillsDir, name), { recursive: true, force: true });
     fs.rmSync(path.join(this.reviewDir, name), { recursive: true, force: true });
-    delete this.cfg.skills[name];
-    this.save();
+    this.file.change((c) => {
+      delete c.skills[name];
+    });
   }
 
   /** The switch and the roles; the approval and where the skill came from stay. */
   setSkill(name: string, patch: { enabled?: boolean; roles?: InstructionRole[] }) {
-    const cur = this.cfg.skills[name] ?? { enabled: true };
-    this.cfg.skills[name] = { ...cur, enabled: patch.enabled ?? cur.enabled, roles: patch.roles ?? cur.roles };
-    this.save();
+    this.file.change((c) => {
+      const cur = c.skills[name] ?? { enabled: true };
+      c.skills[name] = { ...cur, enabled: patch.enabled ?? cur.enabled, roles: patch.roles ?? cur.roles };
+    });
   }
 
   /**

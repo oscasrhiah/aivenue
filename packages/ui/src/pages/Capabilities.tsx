@@ -52,8 +52,10 @@ function Instructions() {
   const [role, setRole] = useState<InstructionRole>('all');
   const [saved, setSaved] = useState(false);
   const { error, busy, run } = useBusy();
-  useEffect(() => setDraft(config.instructions), [config.instructions]);
-  const dirty = JSON.stringify(draft) !== JSON.stringify(config.instructions);
+  // (By what they say: any other change of the capabilities, here or in the other Aivenue, leaves what is being written.)
+  useEffect(() => setDraft(config.instructions), [JSON.stringify(config.instructions)]); // eslint-disable-line react-hooks/exhaustive-deps
+  const edited = ROLES.filter((r) => (draft[r] ?? '').trim() !== (config.instructions[r] ?? ''));
+  const dirty = edited.length > 0;
   return (
     <section className="cap">
       <div className="cap-head">
@@ -106,7 +108,7 @@ function Instructions() {
         }
       />
       <div className="row gap">
-        <button className="btn primary" disabled={!dirty || busy} onClick={() => run(() => hub.call('capabilities.setInstructions', { instructions: draft })).then((ok) => ok && setSaved(true))}>
+        <button className="btn primary" disabled={!dirty || busy} onClick={() => run(() => hub.call('capabilities.setInstructions', { instructions: Object.fromEntries(edited.map((r) => [r, draft[r] ?? ''])) })).then((ok) => ok && setSaved(true))}>
           {t('儲存', 'Save')}
         </button>
         {saved && !dirty && (

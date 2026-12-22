@@ -1844,6 +1844,8 @@ export interface HostInfo {
   canPickFiles: boolean;
   /** API keys are encrypted by the OS (false in standalone browser mode). */
   secureSecrets: boolean;
+  /** Data files that could not be read and were kept under another name, in dataDir ("providers.json.broken-20261222-231500-123"). */
+  brokenFiles?: string[];
 }
 
 // ---------- project memory (docs/memory-phase1.md) ----------

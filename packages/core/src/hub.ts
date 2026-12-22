@@ -20,6 +20,7 @@ import { CodeGraphService } from './codegraph';
 import { loadCatalog } from './catalog';
 import { setLocale } from './i18n';
 import { SettingsStore } from './settings';
+import { brokenFiles } from './sharedFile';
 import { UsageTracker } from './usage';
 import { Orchestrator } from './orchestrator';
 import { BUILTIN_PROVIDERS, PROVIDER_TEMPLATES } from './providers/builtin';
@@ -234,6 +235,20 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
   // Workflows an update or a restart cut off go on by themselves (Settings → General can turn it off).
   if (settings.get().autoResume !== false) setTimeout(() => orchestrator.autoResume(), 3000);
   void registry.checkAll();
+  // The app and VS Code run side by side on these files: what the other one changed shows here within seconds.
+  const followTimer = setInterval(() => {
+    try {
+      if (registry.follow()) push({ topic: 'providers', data: registry.list() });
+      if (capabilities.follow()) {
+        extensions.follow();
+        capsChanged();
+      }
+    } catch (e) {
+      // (A file edited by hand into something no version writes: not a reason to end the hub.)
+      console.warn(`[follow] ${(e as Error).message}`);
+    }
+  }, 3000);
+  followTimer.unref();
 
   const graphFolder = (cwd: unknown): string => {
     if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || !orchestrator.isRunFolder(cwd)) throw new Error(L('這不是任何對話的工作資料夾', 'Not the working folder of any chat'));
@@ -250,6 +265,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
       canPickFolder: !!opts.hooks.pickFolder,
       canPickFiles: !!opts.hooks.pickFiles,
       secureSecrets: registry.secureSecrets,
+      brokenFiles: brokenFiles(dataDir),
     }),
     'host.pickFolder': () => opts.hooks.pickFolder?.(),
     // Folders only: on the desktop, opening a file path would run it if it is a program or script.
@@ -703,7 +719,9 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
       new Promise((resolve) => {
         // Stop agent processes so no CLI keeps running after the app exits; the workflows stay resumable.
         orchestrator.suspendAll();
+        usage.flush();
         clearInterval(usageTimer);
+        clearInterval(followTimer);
         orchestrator.shutdown();
         extensions.shutdown();
         graphify.shutdown();

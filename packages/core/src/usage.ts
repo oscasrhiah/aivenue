@@ -8,6 +8,7 @@ import type { AntigravityQuota } from './antigravityQuota';
 import { L } from './i18n';
 import { readClaudeQuota } from './claudeQuota';
 import { readCopilotQuota } from './copilotQuota';
+import { SharedJson } from './sharedFile';
 
 interface Stored {
   /** providerId -> YYYY-MM-DD -> totals */
@@ -19,10 +20,24 @@ interface Stored {
   limits: Record<string, { at: number; message: string }>;
 }
 
+const none = (): Stored => ({ days: {}, models: {}, limits: {} });
+
 const empty = (): UsageTotals => ({ runs: 0, input: 0, output: 0, cached: 0, costUsd: 0, errors: 0 });
 
 function add(a: UsageTotals, b: UsageTotals): UsageTotals {
   return { runs: a.runs + b.runs, input: a.input + b.input, output: a.output + b.output, cached: a.cached + b.cached, costUsd: a.costUsd + b.costUsd, errors: a.errors + b.errors };
+}
+
+/** Add what a hub counted to the saved counts, in place; of the limits hit, the latest stays. */
+function count(to: Stored, more: Stored) {
+  for (const [p, days] of Object.entries(more.days)) for (const [d, t] of Object.entries(days)) (to.days[p] ??= {})[d] = add(to.days[p][d] ?? empty(), t);
+  for (const [p, days] of Object.entries(more.models))
+    for (const [d, models] of Object.entries(days))
+      for (const [m, t] of Object.entries(models)) {
+        const at = ((to.models[p] ??= {})[d] ??= {});
+        at[m] = add(at[m] ?? empty(), t);
+      }
+  for (const [p, l] of Object.entries(more.limits)) if (l.at >= (to.limits[p]?.at ?? 0)) to.limits[p] = l;
 }
 
 function day(ts = Date.now()): string {
@@ -51,8 +66,9 @@ export const LIMIT_PATTERN = /usage limit|rate[ _-]?limit|quota|429|resource[_ ]
 
 /** Tracks token usage of every agent run (per provider, per day) plus limit hits and official quotas. */
 export class UsageTracker {
-  private file: string;
-  private data: Stored = { days: {}, models: {}, limits: {} };
+  private file: SharedJson<Stored>;
+  /** What this hub counted since it last saved. The other hub counts into the same file: this is added to it, never written over it. */
+  private added = none();
   private timer?: NodeJS.Timeout;
   private official = new Map<string, { value: ProviderUsage['official']; readAt: number; error?: string }>();
   /** Reads Antigravity's quota from Google once the user connected an account. */
@@ -61,23 +77,17 @@ export class UsageTracker {
   githubToken?: () => Promise<string | undefined>;
 
   constructor(dataDir: string, private onChange: () => void) {
-    this.file = path.join(dataDir, 'usage.json');
-    try {
-      const raw = JSON.parse(fs.readFileSync(this.file, 'utf8'));
-      this.data = { days: raw.days ?? {}, models: raw.models ?? {}, modelsBackfilled: raw.modelsBackfilled, limits: raw.limits ?? {} };
-    } catch {
-      // first run
-    }
-    if (!this.data.modelsBackfilled) this.backfillModels(path.join(dataDir, 'runs'));
+    this.file = new SharedJson<Stored>(path.join(dataDir, 'usage.json'), (raw) => ({ ...raw, days: raw.days ?? {}, models: raw.models ?? {}, limits: raw.limits ?? {} }), 0);
+    if (!this.file.get().modelsBackfilled) this.backfillModels(path.join(dataDir, 'runs'));
   }
 
   private bucket(provider: string): UsageTotals {
-    const p = (this.data.days[provider] ??= {});
+    const p = (this.added.days[provider] ??= {});
     return (p[day()] ??= empty());
   }
 
-  private modelBucket(provider: string, model: string | undefined, date = day()): UsageTotals {
-    const d = ((this.data.models[provider] ??= {})[date] ??= {});
+  private modelBucket(provider: string, model: string | undefined, date = day(), to = this.added): UsageTotals {
+    const d = ((to.models[provider] ??= {})[date] ??= {});
     return (d[model ?? ''] ??= empty());
   }
 
@@ -87,6 +97,7 @@ export class UsageTracker {
    */
   private backfillModels(runsDir: string) {
     const since = Date.now() - 14 * 86400000;
+    const found = none();
     try {
       for (const id of fs.readdirSync(runsDir)) {
         try {
@@ -95,7 +106,7 @@ export class UsageTracker {
           const run = JSON.parse(fs.readFileSync(file, 'utf8')) as { agents?: Record<string, { provider: string; model?: string; startedAt?: number; tokens?: { input: number; output: number; cached: number } }> };
           for (const a of Object.values(run.agents ?? {})) {
             if (!a.startedAt || a.startedAt < since) continue;
-            const b = this.modelBucket(a.provider, a.model, day(a.startedAt));
+            const b = this.modelBucket(a.provider, a.model, day(a.startedAt), found);
             b.runs++;
             b.input += a.tokens?.input ?? 0;
             b.output += a.tokens?.output ?? 0;
@@ -108,18 +119,35 @@ export class UsageTracker {
     } catch {
       // no conversations yet
     }
-    this.data.modelsBackfilled = true;
-    this.changed();
+    try {
+      this.file.change((latest) => {
+        // (Unless the other hub, started at the same time, already did.)
+        if (!latest.modelsBackfilled) count(latest, found);
+        latest.modelsBackfilled = true;
+      });
+    } catch {
+      // the next start does it
+    }
   }
 
   private changed() {
-    if (this.timer) return;
-    this.timer = setTimeout(() => {
-      this.timer = undefined;
-      fs.mkdirSync(path.dirname(this.file), { recursive: true });
-      fs.writeFileSync(this.file, JSON.stringify(this.data));
+    this.timer ??= setTimeout(() => {
+      this.flush();
       this.onChange();
     }, 1000);
+  }
+
+  /** Save what is counted and not saved yet (also when the hub closes). */
+  flush() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    if (!Object.keys(this.added.days).length) return;
+    try {
+      this.file.change((latest) => count(latest, this.added));
+      this.added = none();
+    } catch {
+      // The other hub was saving, or the folder cannot be written: kept, and added with what is counted next.
+    }
   }
 
   recordRun(provider: string, model?: string) {
@@ -140,7 +168,7 @@ export class UsageTracker {
 
   recordError(provider: string, message: string) {
     this.bucket(provider).errors++;
-    if (LIMIT_PATTERN.test(message)) this.data.limits[provider] = { at: Date.now(), message: message.slice(0, 400) };
+    if (LIMIT_PATTERN.test(message)) this.added.limits[provider] = { at: Date.now(), message: message.slice(0, 400) };
     this.changed();
   }
 
@@ -162,16 +190,17 @@ export class UsageTracker {
     const today = day();
     const days: string[] = [];
     for (let i = 13; i >= 0; i--) days.push(day(Date.now() - i * 86400000));
+    // The saved counts, the other hub's among them, and what is not saved yet.
+    const counted = [this.file.get(1000), this.added];
     return specs.map((spec, i) => {
-      const p = this.data.days[spec.id] ?? {};
-      const daily = days.map((d) => ({ date: d, ...(p[d] ?? empty()) }));
+      const of = (d: string) => counted.reduce((sum, c) => add(sum, c.days[spec.id]?.[d] ?? empty()), empty());
+      const daily = days.map((d) => ({ date: d, ...of(d) }));
       const last7 = daily.slice(-7).reduce((acc, d) => add(acc, d), empty());
-      const limit = this.data.limits[spec.id];
+      const limit = counted.map((c) => c.limits[spec.id]).reduce((a, b) => (b && b.at >= (a?.at ?? 0) ? b : a));
       // Per model: today and the last 7 days.
       const perModel = new Map<string, { today: UsageTotals; last7: UsageTotals }>();
-      const pm = this.data.models[spec.id] ?? {};
       for (const d of days.slice(-7))
-        for (const [model, t] of Object.entries(pm[d] ?? {})) {
+        for (const [model, t] of counted.flatMap((c) => Object.entries(c.models[spec.id]?.[d] ?? {}))) {
           const e = perModel.get(model) ?? { today: empty(), last7: empty() };
           e.last7 = add(e.last7, t);
           if (d === today) e.today = add(e.today, t);
@@ -181,7 +210,7 @@ export class UsageTracker {
       const models = [...perModel].map(([model, v]) => ({ model, ...v })).sort((a, b) => tokens(b.last7) - tokens(a.last7) || b.last7.runs - a.last7.runs);
       return {
         providerId: spec.id,
-        today: p[today] ?? empty(),
+        today: of(today),
         last7,
         daily,
         models: models.length ? models : undefined,

@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { maskText } from './bundle';
 import { lockName, withOsLock } from './osLock';
+import { writeAtomic } from './sharedFile';
 import type { CheckoutVerification, MemoryEvidence, MemoryKind, MemorySource, ProjectMemory } from './types';
 
 /**
@@ -149,18 +150,6 @@ function maskCandidate(c: MemoryCandidate): MemoryCandidate {
 }
 
 const secretsLeft = (parts: (string | undefined)[]) => maskText(parts.filter(Boolean).join('\n')).count > 0;
-
-function writeAtomic(file: string, text: string) {
-  const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  const fd = fs.openSync(tmp, 'w');
-  try {
-    fs.writeSync(fd, text);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(tmp, file);
-}
 
 function appendDurable(file: string, text: string) {
   const fd = fs.openSync(file, 'a');
