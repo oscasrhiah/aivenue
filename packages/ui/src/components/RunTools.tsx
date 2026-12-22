@@ -4,7 +4,7 @@ import { Ico } from '../icons';
 import type { PreflightItem, ProviderInfo, WorkflowRun } from '../../../core/src/types';
 import { hub } from '../api';
 import { useT, type T } from '../i18n';
-import { cx, providerName, roleLabel } from '../util';
+import { agentRole, cx, providerName, roleLabel } from '../util';
 import { ask } from './Ask';
 import { RunMemoryWindow } from './Memory';
 import { CostWindow } from './Cost';
@@ -348,7 +348,7 @@ function RecordSearch({ run, providers, onClose }: { run: WorkflowRun; providers
                   <div className="tiny muted">
                     {/* Who, then where; the record's kind and the agent's id in the tooltip. */}
                     <span title={[h.kind, h.agentId?.slice(0, 8)].filter(Boolean).join('\n')}>
-                      {a ? `${providerName(providers, a.provider)} · ${roleLabel(t, a.role)}` : h.agentId === 'user' ? t('你', 'You') : ''}
+                      {a ? `${providerName(providers, a.provider)} · ${agentRole(t, a)}` : h.agentId === 'user' ? t('你', 'You') : ''}
                       {h.stage || h.round ? t('，', ', ') : ''}
                       {[h.stage, h.round ? t(`第 ${h.round} 輪`, `round ${h.round}`) : ''].filter(Boolean).join(' ')}
                     </span>

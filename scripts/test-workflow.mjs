@@ -37,7 +37,7 @@ const bundled = await build({
       export { msgTime, duration, waitKind, waitWord, askerOf, attention, attentionLabel, wfStatus, summaryWait, recentFolders, folderName, RECENT_FAILURE_MS } from './packages/ui/src/util';
       export { parseMarkdown, plain as mdPlain } from './packages/ui/src/markdown';
       export { resolveTarget as shotTarget, readPort, Cdp } from './packages/core/src/screenshot';
-      export { feed, preview as feedPreview, liveLine, turnSummary, reworkLine, plainPreview, stepState, isSubmissionText, groupLabel, groupCount, groupNames, checkRow, fullPath, errorPreview, isInternal, deliverableRows, batchesOf, batchCounts, runOverview, byFolder, shortTitle, deliverables, verificationStates, resultText, activityCounts, activityLabel, chatLines, issueCounts, verdictWords, reviseReason } from './packages/ui/src/timeline';
+      export { feed, preview as feedPreview, liveLine, turnSummary, reworkLine, plainPreview, stepState, isSubmissionText, groupLabel, groupCount, groupNames, checkRow, fullPath, errorPreview, isInternal, deliverableRows, batchesOf, batchCounts, runOverview, byFolder, shortTitle, deliverables, verificationStates, resultText, activityCounts, activityLabel, chatLines, issueCounts, verdictWords, reviseReason, talkOf, talkHead, talkState, workItems } from './packages/ui/src/timeline';
       export { actionsLink, ciDiagnosisBlock, diagnoseCi, failureSnippet, failureFocus, wantsCiDiagnosis } from './packages/core/src/ciDiagnose';
       export { storeCiLogs, ciLogPage, searchCiLogs } from './packages/core/src/ciLogs';
       export { fetchPrReviews, prReviewsBlock, wantsReviewComments } from './packages/core/src/prReviews';
@@ -4834,4 +4834,40 @@ test('複製審查報告：結論、受審範圍、摘要（表格、清單、�
   const code = W.parseMarkdown('說明\n\n```js\nconst a = 1;\n  b();\n```\n\n- 項目\n\n  ```\n  巢狀\n  ```').filter((b) => b.t === 'code' || b.t === 'list');
   assert.equal(code[0].v, 'const a = 1;\n  b();');
   assert.equal(code[1].items[0].c.find((b) => b.t === 'code').v, '巢狀');
+});
+
+test('agent 訊息：掛在相關的 agent 下、寫明誰對誰；沒有回覆或對方沒有讀到要說；計畫者的回答另有卡片，不重複列', () => {
+  const tr = (zh) => zh;
+  const agent = (id, role, status, o = {}) => [id, { id, role, status, stats: { filesChanged: [] }, ...o }];
+  const m = (id, from, to, kind, o = {}) => ({ id, from, to, kind, text: '…', ts: 1, ...o });
+  const run = {
+    agents: Object.fromEntries([agent('ex', 'executor', 'running'), agent('s1', 'subagent', 'running', { parentId: 'ex', title: '盤點' }), agent('s2', 'subagent', 'completed', { parentId: 'ex', title: '測試' }), agent('pl', 'advisor', 'completed', { parentId: 'ex', answersAs: 'planner' })]),
+    messages: [m('m1', 'ex', 'pl', 'question', { readAt: 1 }), m('m2', 'pl', 'ex', 'note', { replyTo: 'm1', readAt: 1 }), m('m3', 's1', 's2', 'question', { readAt: 1 }), m('m4', 's1', 'ex', 'question'), m('m5', 'ex', 's2', 'task'), m('m6', 's2', 's1', 'note', { readAt: 1 })],
+  };
+  assert.deepEqual(
+    run.messages.map((x) => [W.talkHead(tr, run, x), W.talkState(tr, run, x)?.label]),
+    [['實作者問計畫者', undefined], ['計畫者回答實作者', undefined], ['「盤點」問「測試」', '沒有回覆'], ['「盤點」問實作者', '等待回覆'], ['實作者交接給「測試」', '對方沒有讀到'], ['「測試」告訴「盤點」', undefined]],
+  );
+  const of = (id) => W.talkOf(run, run.agents[id]).map((x) => x.id);
+  assert.deepEqual([of('ex'), of('s1'), of('s2'), of('pl')], [['m3', 'm4', 'm5', 'm6'], ['m3', 'm4', 'm6'], ['m3', 'm5', 'm6'], []]);
+});
+
+test('工作面板：整個對話的檔案各列一次（新增後又改仍是新增，新增後又刪就不列），正在編輯的在最前、資料夾外的不列；執行中的程序與 agent 在前；只有主要 agent 在工作時不算有東西', () => {
+  const file = (path, status) => ({ path, abs: `C:\\p\\${path}`, status, size: 1 });
+  const agent = (id, role, status, startedAt, o = {}) => [id, { id, role, status, startedAt, stats: { filesChanged: [] }, ...o }];
+  const first = { id: 'r1', status: 'completed', config: { cwd: 'C:\\p' }, agents: {}, outputs: [file('a.js', 'added'), file('tmp.js', 'added'), file('old.js', 'modified')], processes: [{ pid: 7, startedAt: 1, endedAt: 2, alive: false }] };
+  const now = {
+    id: 'r2', status: 'running', config: { cwd: 'C:\\p' },
+    agents: Object.fromEntries([agent('s1', 'subagent', 'completed', 1, { parentId: 'ex' }), agent('pl', 'planner', 'completed', 0), agent('ex', 'executor', 'running', 2, { stats: { filesChanged: ['src/new.js', 'C:\\p\\sub\\b.js', 'C:\\other\\x.js', 'C:\\pq\\y.js', 'a.js'] } })]),
+    outputs: [file('a.js', 'modified'), file('tmp.js', 'deleted'), file('old.js', 'deleted')],
+    processes: [{ pid: 7, startedAt: 5, alive: true }],
+    waits: [{ id: 'w1', state: 'waiting' }, { id: 'w2', state: 'met' }],
+  };
+  const w = W.workItems([first, now]);
+  assert.deepEqual(w.files.map((f) => [f.path, f.status]), [['src/new.js', 'edited'], ['sub/b.js', 'edited'], ['a.js', 'added'], ['old.js', 'deleted']]);
+  assert.equal(w.files[1].abs, 'C:\\p/sub/b.js');
+  assert.deepEqual(w.procs.map((p) => p.workflowId), ['r2', 'r1']);
+  assert.deepEqual([w.waits.map((x) => x.id), w.agents.map((a) => a.id), w.any], [['w1'], ['ex', 's1'], true]);
+  const alone = W.workItems([{ id: 'r3', status: 'running', config: { cwd: '/p' }, agents: Object.fromEntries([agent('ex', 'executor', 'running', 1)]) }]);
+  assert.deepEqual([alone.agents.length, alone.any], [1, false]);
 });

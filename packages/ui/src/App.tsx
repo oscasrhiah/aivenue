@@ -46,7 +46,7 @@ const onWidth = (fn: () => void) => {
   mq.addEventListener('change', fn);
   return () => mq.removeEventListener('change', fn);
 };
-const useWide = (): boolean => useSyncExternalStore(onWidth, wide);
+export const useWide = (): boolean => useSyncExternalStore(onWidth, wide);
 
 /**
  * Narrow layouts (e.g. the VS Code side bar): history and settings move behind this bar. ☰ carries how many

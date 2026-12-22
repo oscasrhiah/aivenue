@@ -740,6 +740,8 @@ export interface AppSettings {
    * app's page comes from a hub on a new port each start, a new origin whose storage is empty.
    */
   sidebarHidden?: { app?: boolean; vscode?: boolean };
+  /** The work panel beside a conversation (the desktop app, wide windows): shown or not, as the user left it. Unset: shown once it has something in it. */
+  workPanel?: boolean;
 }
 
 // ---------- Workflow configuration ----------

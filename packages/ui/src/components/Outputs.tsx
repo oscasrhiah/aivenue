@@ -1,27 +1,63 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Ico } from '../icons';
 import type { OutputFile, WorkflowRun } from '../../../core/src/types';
 import { fileUrl, hub } from '../api';
 import { useT } from '../i18n';
 import { cx } from '../util';
+import { Window } from './DetailWindows';
 import { Markdown } from './Markdown';
 
-const IMG = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
-const fmt = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`);
+/** A picture the page shows itself (an SVG is shown as its text: it can hold scripts). */
+export const isImage = (path: string) => /\.(png|jpe?g|gif|webp|bmp)$/i.test(path);
+export const fileSize = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`);
+
+type FileText = { text?: string; truncated?: boolean; error?: string };
+const readFile = (abs: string): Promise<FileText> => hub.call<FileText>('files.read', { path: abs }).catch((e) => ({ error: (e as Error).message }));
+
+/** A file's content: Markdown rendered, anything else as its text. */
+function Content({ path, data }: { path: string; data: FileText }) {
+  const t = useT();
+  return (
+    <div className="out-preview">
+      {data.error ? <span className="muted small">{data.error}</span> : /\.(md|markdown)$/i.test(path) ? <Markdown text={data.text ?? ''} /> : <pre>{data.text}</pre>}
+      {data.truncated && <div className="muted tiny">{t('只顯示前 200 KB', 'First 200 KB only')}</div>}
+    </div>
+  );
+}
+
+/** One file in a window of its own (the work panel's rows): its content, to open it, to find it in its folder. */
+export function FileWindow({ path, abs, onClose }: { path: string; abs: string; onClose: () => void }) {
+  const t = useT();
+  const [data, setData] = useState<FileText>();
+  useEffect(() => void readFile(abs).then(setData), [abs]);
+  return (
+    <Window
+      title={path.replace(/\\/g, '/')}
+      onClose={onClose}
+      foot={
+        <>
+          <button type="button" className="btn" onClick={() => void hub.call('files.open', { path: abs, reveal: true }).catch((e) => setData({ error: (e as Error).message }))}>
+            {t('所在資料夾', 'Folder')}
+          </button>
+          <button type="button" className="btn" onClick={() => void hub.call('files.open', { path: abs }).catch((e) => setData({ error: (e as Error).message }))}>
+            {t('開啟', 'Open')}
+          </button>
+        </>
+      }
+    >
+      {data ? <Content path={path} data={data} /> : <span className="muted small">{t('讀取中…', 'Reading…')}</span>}
+    </Window>
+  );
+}
 
 function Row({ f, onImage }: { f: OutputFile; onImage: (src: string) => void }) {
   const t = useT();
-  const [preview, setPreview] = useState<{ text?: string; truncated?: boolean; error?: string } | null>(null);
-  const isImg = !f.count && IMG.test(f.path) && !/\.svg$/i.test(f.path);
+  const [preview, setPreview] = useState<FileText | null>(null);
+  const isImg = !f.count && isImage(f.path);
   const gone = f.status === 'deleted';
   const toggle = async () => {
-    if (preview) return setPreview(null);
-    try {
-      setPreview(await hub.call('files.read', { path: f.abs }));
-    } catch (e) {
-      setPreview({ error: (e as Error).message });
-    }
+    setPreview(preview ? null : await readFile(f.abs));
   };
   const label = f.status === 'added' ? t('新增', 'Added') : f.status === 'modified' ? t('修改', 'Modified') : t('刪除', 'Deleted');
   return (
@@ -37,7 +73,7 @@ function Row({ f, onImage }: { f: OutputFile; onImage: (src: string) => void }) 
           {f.path.replace(/\\/g, '/')}
           {f.count ? <span className="muted"> {t(` · ${f.count.toLocaleString()} 個檔案`, ` · ${f.count.toLocaleString()} files`)}</span> : null}
         </span>
-        <span className="muted tiny">{fmt(f.size)}</span>
+        <span className="muted tiny">{fileSize(f.size)}</span>
         {!gone && (
           <span className="out-actions">
             {!isImg && !f.count && (
@@ -54,18 +90,7 @@ function Row({ f, onImage }: { f: OutputFile; onImage: (src: string) => void }) 
           </span>
         )}
       </div>
-      {preview && (
-        <div className="out-preview">
-          {preview.error ? (
-            <span className="muted small">{preview.error}</span>
-          ) : /\.(md|markdown)$/i.test(f.path) ? (
-            <Markdown text={preview.text ?? ''} />
-          ) : (
-            <pre>{preview.text}</pre>
-          )}
-          {preview.truncated && <div className="muted tiny">{t('只顯示前 200 KB', 'First 200 KB only')}</div>}
-        </div>
-      )}
+      {preview && <Content path={f.path} data={preview} />}
     </div>
   );
 }

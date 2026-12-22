@@ -328,9 +328,10 @@ export function blockers(run: WorkflowRun, providers: ProviderInfo[], t: ReturnT
 /**
  * The workflow's progress above the input: open while it runs, folded to its one line once it ended. When it completed
  * with every step done and a result card is shown (`resultShown`), there is nothing left to say here: the panel goes, and
- * the result's header carries the same list behind a quiet "進度 7/7" (ProgressToggle).
+ * the result's header carries the same list behind a quiet "進度 7/7" (ProgressToggle). `beside`: the work panel is open
+ * and lists the agents at work and the background processes, so they are not listed here too.
  */
-export function ProgressPanel({ run, providers, resultShown = false }: { run: WorkflowRun; providers: ProviderInfo[]; resultShown?: boolean }) {
+export function ProgressPanel({ run, providers, resultShown = false, beside = false }: { run: WorkflowRun; providers: ProviderInfo[]; resultShown?: boolean; beside?: boolean }) {
   const t = useT();
   const isLive = run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human';
   const [open, setOpen] = useState(isLive);
@@ -349,8 +350,8 @@ export function ProgressPanel({ run, providers, resultShown = false }: { run: Wo
   const current = items.find((i) => i.state === 'active');
   const live = run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human';
   const block = live ? blockers(run, providers, t) : [];
-  const working = live ? Object.values(run.agents).filter((a) => a.status === 'running' && a.role !== 'compactor') : [];
-  const runningProcs = (run.processes ?? []).filter((p) => p.alive);
+  const working = live && !beside ? Object.values(run.agents).filter((a) => a.status === 'running' && a.role !== 'compactor') : [];
+  const runningProcs = beside ? [] : (run.processes ?? []).filter((p) => p.alive);
   const overview = runOverview(t, run, subTitle);
   // What holds it up beyond what the phase already says (「已暫停」 is the phase itself): the 「卡在」 line draws only
   // that. A blocker that starts with the phase's own word (「等你核准」 under 「等你核准 1 個動作」) adds only its rest
@@ -421,13 +422,13 @@ export function ProgressPanel({ run, providers, resultShown = false }: { run: Wo
               ))}
             </div>
           )}
-          {!!run.processes?.some((p) => p.alive) && (
+          {runningProcs.length > 0 && (
             <div className="pp-now">
               <span className="pp-sub">{t('背景程序', 'Background')}</span>
               {/* Ended ones move to the agent map, next to the round that started them. */}
-              {run.processes.filter((p) => p.alive).map((p) => (
-                <button key={p.pid} className={cx('pp-chip clickable', !p.alive && 'muted')} title={`${p.alive ? t('執行中', 'alive') : t('已結束', 'ended')}\n${t('點一下查看進度、速度與日誌', 'Click to see its progress, speed and log')}`} onClick={() => setDetail({ pid: p.pid })}>
-                  <span className={cx('am-dot', p.alive && 'live')} /> {p.pid} · {p.purpose}
+              {runningProcs.map((p) => (
+                <button key={p.pid} className="pp-chip clickable" title={`${t('執行中', 'alive')}\n${t('點一下查看進度、速度與日誌', 'Click to see its progress, speed and log')}`} onClick={() => setDetail({ pid: p.pid })}>
+                  <span className="am-dot live" /> {p.pid} · {p.purpose}
                 </button>
               ))}
             </div>

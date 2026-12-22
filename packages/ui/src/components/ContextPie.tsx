@@ -3,7 +3,7 @@ import type { AgentRunInfo, ProviderInfo, RoleConfig, WorkflowRun } from '../../
 import { hub } from '../api';
 import { ProviderSelect } from './RoleSettings';
 import { useT } from '../i18n';
-import { cx, fmtTokens, providerName, roleLabel } from '../util';
+import { agentRole, cx, fmtTokens, providerName } from '../util';
 
 /** Same defaults as the engine (orchestrator.ts). */
 const DEFAULT_CAPACITY = 256_000;
@@ -159,7 +159,7 @@ export function ContextPie({ run, providers }: { run: WorkflowRun; providers: Pr
               return (
                 <div key={a.id} className="ctx-agent">
                   <span className="grow">
-                    {roleLabel(t, a.role)} · {providerName(providers, a.provider)}
+                    {agentRole(t, a)} · {providerName(providers, a.provider)}
                     <span className={cx('small', p !== undefined ? level(p) && `${level(p)}-text` : 'muted')}>
                       {' '}
                       {p !== undefined
@@ -203,7 +203,7 @@ export function CompactFailedAsk({ run, providers }: { run: WorkflowRun; provide
     ask.job === 'organize'
       ? t('整理共用知識失敗', 'Organizing the shared knowledge failed')
       : ask.job === 'agent' && agent
-        ? t(`壓縮「${roleLabel(t, agent.role)} · ${providerName(providers, agent.provider)}」的對話失敗`, `Compacting ${roleLabel(t, agent.role)} · ${providerName(providers, agent.provider)}'s conversation failed`)
+        ? t(`壓縮「${agentRole(t, agent)} · ${providerName(providers, agent.provider)}」的對話失敗`, `Compacting ${agentRole(t, agent)} · ${providerName(providers, agent.provider)}'s conversation failed`)
         : t('壓縮共用上下文失敗', 'Compacting the shared context failed');
   const answer = (p?: RoleConfig | null) => hub.call('workflows.compactFailed', { id: run.id, pick: p ?? undefined }).catch(() => undefined);
   return (
@@ -238,7 +238,7 @@ export function ContextAsk({ run, providers }: { run: WorkflowRun; providers: Pr
   const agent = ask ? run.agents[ask.agentId] : undefined;
   if (!ask || !agent) return null;
   const pct = Math.round((ask.used / ask.window) * 100);
-  const who = `${roleLabel(t, agent.role)} · ${providerName(providers, agent.provider)}`;
+  const who = `${agentRole(t, agent)} · ${providerName(providers, agent.provider)}`;
   const answer = (action: 'compact' | 'later' | 'mute') => hub.call('workflows.contextAsk', { id: run.id, action }).catch(() => undefined);
   return (
     <div className="modal-back">

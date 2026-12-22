@@ -4,12 +4,13 @@ import { Ico } from '../icons';
 import type { AgentRunInfo, FailureKind, Handoff, IssueResponse, ObservedCheck, ProviderInfo, ReviewIssue, Round, WorkflowRun } from '../../../core/src/types';
 import { fileUrl, hub, useAgentEvents } from '../api';
 import { useT } from '../i18n';
-import { cx, duration, firstLine, fullTime, saidOwner, modelLabel, providerName, roleLabel, similar, subTitle, waitWord } from '../util';
+import { agentRole, cx, duration, firstLine, fullTime, saidOwner, modelLabel, providerName, similar, subTitle, waitWord } from '../util';
 import { Clamp } from './Clamp';
 import { SwitchProvider } from './RunTools';
 import { LiveFeed, Transcript, visible } from './Transcript';
 import { Approvals, permissionLabel } from './Safety';
-import { activityCounts, activityLabel, batchCounts, batchesOf, isInternal, liveLine, noCheckRun, readableError, reworkLine, roundOf, turnSummary, verdictWords, type Batch, type BatchState } from '../timeline';
+import { activityCounts, activityLabel, batchCounts, batchesOf, doingNow, isInternal, liveLine, noCheckRun, readableError, reworkLine, roundOf, talkOf, turnSummary, verdictWords, type Batch, type BatchState } from '../timeline';
+import { Talk } from './Talk';
 import { Markdown } from './Markdown';
 import { CopyButton } from './CopyButton';
 import { reviewMarkdown } from '../reviewText';
@@ -249,7 +250,7 @@ function hasVerdict(run: WorkflowRun, agent: AgentRunInfo): boolean {
 }
 
 /** The structured outcome of an agent turn: plan, review, verification, or work summary. The verdict is its first line. */
-function Outcome({ run, agent, lastMessage }: { run: WorkflowRun; agent: AgentRunInfo; lastMessage?: string }) {
+function Outcome({ run, agent }: { run: WorkflowRun; agent: AgentRunInfo }) {
   const t = useT();
   const [showPlan, setShowPlan] = useState(false);
   const [showReview, setShowReview] = useState(false);
@@ -410,8 +411,8 @@ function Outcome({ run, agent, lastMessage }: { run: WorkflowRun; agent: AgentRu
   if (agent.role === 'subagent' || agent.role === 'advisor') {
     return (
       <>
-        {/* The transcript usually already ends with this text. */}
-        {done && agent.finalText && agent.finalText.trim() !== lastMessage?.trim() && (
+        {/* What it came back with, in view: the activity log that also ends with it is folded. */}
+        {done && agent.finalText && (
           <div className="block">
             <Clamp height={140}>
               <Markdown className="prose" text={agent.finalText} />
@@ -735,6 +736,7 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
   const [taskOpen, setTaskOpen] = useState(false);
   const rework = reworkLine(t, run, agent);
   const mine = (run.approvals ?? []).filter((a) => a.agentId === agent.id);
+  const talk = talkOf(run, agent);
   const now = liveLine(agent, events, mine.length, run.status === 'paused');
   const noteCount = (run.notes ?? []).filter((n) => n.agentId === agent.id).length;
   const internalCount = new Set(events.filter(isInternal).map((e) => e.seq)).size;
@@ -829,7 +831,7 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
         >
           <span className="turn-who">{name}</span>{' '}
           <span className="turn-role">
-            {roleLabel(t, agent.role)}
+            {agentRole(t, agent)}
             {roundText}
           </span>
         </h3>
@@ -973,9 +975,15 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
             <Ico i={TriangleAlert} size={14} /> {t(`設定未套用：這一回合開始後你改了${outdated.join('、')}，下一回合才會套用；要立刻套用，請在設定裡按「立即重新派發」`, `Settings pending: you changed ${outdated.join(', ')} after this turn started; it applies from the next turn. To apply now, press "Re-dispatch now" in the settings`)}
           </div>
         )}
+        {talk.length > 0 && (
+          <div className="block">
+            <div className="block-label">{t('agent 訊息', 'Agent messages')}</div>
+            <Talk run={run} messages={talk} />
+          </div>
+        )}
         {/* An approval this agent waits for: beside its work, not at the bottom of the page. */}
         {mine.length > 0 && <Approvals run={run} providers={providers} agentId={agent.id} />}
-        {agent.role !== 'compactor' && <Outcome run={run} agent={agent} lastMessage={events.filter((e) => e.kind === 'message').pop()?.text} />}
+        {agent.role !== 'compactor' && <Outcome run={run} agent={agent} />}
         {agent.status === 'failed' && agent.error && <div className="tx-err"><Ico i={CircleX} size={14} /> {agent.error}</div>}
         {agent.failure && agent.status === 'failed' && agent.failure.action && <div className="turn-note muted"><Ico i={CornerDownRight} size={14} /> {agent.failure.action}</div>}
         {/* The details: always here, in the same place, for every card — named (what the checks and files point to) and
@@ -1094,9 +1102,7 @@ function BatchRow({ run, b, providers, open, onToggle, parentLive }: { run: Work
     b.state === 'blocked'
       ? [a.failure ? failureLabel(t, a.failure.kind) : a.endedWithoutResult ? t('沒有交出結果', 'no result handed in') : t('失敗', 'failed'), firstLine(readableError(a.failure?.message ?? a.error)).slice(0, 200)].filter(Boolean).join(' · ')
       : b.state === 'running'
-        ? run.status === 'paused'
-          ? t('已暫停', 'paused')
-          : (a.waiting ?? a.activity?.replace(/^\S+\s/, '') ?? t('正在處理', 'working')).slice(0, 160)
+        ? doingNow(t, run, a)
         : b.state === 'done'
           ? turnSummary(t, run, a).join(' · ')
           : t('已停止', 'stopped');

@@ -3444,6 +3444,13 @@ const until = async (fn, ms = 10000) => {
   }
 };
 
+test('正在編輯的檔案可以在工作面板開啟：只限工作資料夾裡、agent 用編輯工具改過的', () => {
+  const { orch, cwd } = setup();
+  orch.runs.set('r1', { id: 'r1', config: { cwd }, agents: { a: { stats: { filesChanged: ['src/a.js', path.join(cwd, 'b.js'), path.join(cwd, '..', 'out.js')] } } } });
+  const can = (f) => orch.isOutputFile(path.join(cwd, f));
+  assert.deepEqual([can('src/a.js'), can('b.js'), can('c.js'), can('../out.js')], [true, true, false, false]);
+});
+
 test('子 agent 問派它的實作者：正在等它的實作者馬上收到問題，回覆直接送到；兩邊都只收到新訊息', async () => {
   const { orch, cwd } = setup();
   const got = {};

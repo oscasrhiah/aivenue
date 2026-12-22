@@ -7,8 +7,9 @@ import type { AgentRunInfo, ProviderInfo, WorkflowRun } from '../../../core/src/
 import { hub, useAgentEvents } from '../api';
 import { failureLabel } from './AgentTurn';
 import { useT } from '../i18n';
-import { agentStatus, cx, elapsed, firstLine, fmtTokens, modelLabel, providerColor, providerName, roleLabel, roleTone, subTitle } from '../util';
+import { agentRole, agentStatus, cx, elapsed, firstLine, fmtTokens, modelLabel, providerColor, providerName, roleLabel, roleTone, subTitle } from '../util';
 import { Clamp } from './Clamp';
+import { isLive } from '../timeline';
 import { SwitchProvider } from './RunTools';
 import { ProcessWindow } from './DetailWindows';
 import type { TrackedProcess } from '../../../core/src/types';
@@ -17,8 +18,6 @@ import { tokenTips } from '../tokenCells';
 import { Transcript, visible } from './Transcript';
 
 type T = ReturnType<typeof useT>;
-
-const isLive = (a: AgentRunInfo) => a.status === 'running' || a.status === 'queued' || a.status === 'paused';
 
 /** Re-render every second while something runs, so elapsed times tick. */
 function useTick(on: boolean) {
@@ -36,7 +35,7 @@ const ABORT_MARK = /^(已取消|已停止|Cancelled|Stopped)$/;
 /** What the agent is for: a sub-agent's task, or its role in the workflow. */
 function titleOf(t: T, a: AgentRunInfo): string {
   if (a.role === 'subagent') return subTitle(a) || t('子 agent', 'Sub-agent');
-  if (a.role === 'advisor') return subTitle(a) ? `${roleLabel(t, a.role)} · ${subTitle(a)}` : roleLabel(t, a.role);
+  if (a.role === 'advisor') return subTitle(a) ? `${agentRole(t, a)} · ${subTitle(a)}` : agentRole(t, a);
   return `${roleLabel(t, a.role)}${a.round ? ` ${t(`第 ${a.round} 輪`, `round ${a.round}`)}` : ''}`;
 }
 
@@ -110,7 +109,7 @@ export function AgentMap({ run, providers, onClose }: { run: WorkflowRun; provid
           <>
             <div className="muted small num">
               {t(`${agents.length} 個 agent`, `${agents.length} agents`)}
-              {subs > 0 && t(`，其中 ${subs} 個子 agent 或顧問`, `, ${subs} of them sub-agents or advisors`)}
+              {subs > 0 && t(`，其中 ${subs} 個由其他 agent 派出`, `, ${subs} of them started by another agent`)}
               {live > 0 && t(`，${live} 個執行中`, `, ${live} running`)}
               {' · '}
               {t('點一下 agent 看詳細內容', 'click an agent for details')}
@@ -176,7 +175,7 @@ function groupRoots(roots: AgentRunInfo[]): Section[] {
   return out;
 }
 
-const STATUS_ICON: Record<AgentRunInfo['status'], LucideIcon> = { queued: CircleDashed, running: LoaderCircle, paused: Pause, completed: CircleCheck, failed: CircleX, cancelled: CircleStop };
+export const STATUS_ICON: Record<AgentRunInfo['status'], LucideIcon> = { queued: CircleDashed, running: LoaderCircle, paused: Pause, completed: CircleCheck, failed: CircleX, cancelled: CircleStop };
 
 /** An agent's state as an icon and a word (not a coloured dot alone); also the detail windows' (DetailWindows.tsx). */
 export function Status({ t, agent, small }: { t: T; agent: AgentRunInfo; small?: boolean }) {
@@ -289,7 +288,7 @@ function Detail({ t, run, agent, providers, onOpen }: { t: T; run: WorkflowRun; 
           <div>
             <dt>{t('角色', 'Role')}</dt>
             <dd>
-              {roleLabel(t, agent.role)}
+              {agentRole(t, agent)}
               {agent.readonly && t('，唯讀', ', read-only')}
             </dd>
           </div>

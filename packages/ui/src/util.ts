@@ -1,5 +1,6 @@
-import type { AgentRole, AgentStatus, ProviderInfo, StageRun, WorkflowRun, WorkflowStatus, WorkflowSummary } from '../../core/src/types';
+import type { AgentRole, AgentRunInfo, AgentStatus, ProviderInfo, StageRun, WorkflowRun, WorkflowStatus, WorkflowSummary } from '../../core/src/types';
 import type { T } from './i18n';
+import { ROLE_PERSON } from '../../core/src/rolePerson';
 import { taskTitle } from '../../core/src/taskTitle';
 
 export const roleLabel = (t: T, r: AgentRole): string =>
@@ -15,6 +16,21 @@ export const roleLabel = (t: T, r: AgentRole): string =>
     compactor: t('上下文壓縮', 'Compaction'),
     test: t('連線測試', 'Test'),
   })[r];
+
+/** An agent's role as its card, the map and the lists name it; one that only answers a question says in whose place. */
+export const agentRole = (t: T, a: Pick<AgentRunInfo, 'role' | 'answersAs'>): string => {
+  if (!a.answersAs) return roleLabel(t, a.role);
+  const [zh, en] = ROLE_PERSON[a.answersAs];
+  return t(`${zh}回答`, `Answering as ${en}`);
+};
+
+/** An agent in a sentence: a sub-agent by its task (「盤點供應商」), any other by who it is (實作者). */
+export const agentPerson = (t: T, a?: AgentRunInfo): string => {
+  if (!a) return t('已不在的 agent', 'an agent no longer there');
+  if (a.role === 'subagent') return t(`「${subTitle(a)}」`, `"${subTitle(a)}"`);
+  const [zh, en] = ROLE_PERSON[a.answersAs ?? a.role];
+  return t(zh, en);
+};
 
 export const agentStatus = (t: T, s: AgentStatus) =>
   ({
@@ -62,7 +78,7 @@ export function askerOf(t: T, run: Pick<WorkflowRun, 'pending' | 'agents'>, prov
   const m = /^(.+?) (?:問你：|asks: )/.exec(run.pending?.message ?? '');
   if (m) return m[1];
   const a = Object.values(run.agents).find((x) => x.status === 'paused' && !x.parentId);
-  return a ? `${providerName(providers, a.provider)} · ${roleLabel(t, a.role)}` : undefined;
+  return a ? `${providerName(providers, a.provider)} · ${agentRole(t, a)}` : undefined;
 }
 
 /** What a conversation in the chat list waits for from you (its summary says it; a summary without it: a decision). */

@@ -6,7 +6,7 @@ import { Status } from './AgentMap';
 import type { GpuDetail, ProcessDetail, ProviderInfo, WorkflowRun } from '../../../core/src/types';
 import { hub, useAgentEvents } from '../api';
 import { useT } from '../i18n';
-import { cx, elapsed, modelLabel, providerColor, providerName, roleLabel, subTitle } from '../util';
+import { agentRole, cx, elapsed, modelLabel, providerColor, providerName, subTitle } from '../util';
 import { Transcript } from './Transcript';
 
 /**
@@ -89,7 +89,7 @@ export function AgentWindow({ run, agentId, providers, onClose }: { run: Workflo
       onClose={onClose}
       title={
         <>
-          <span className="mark" style={{ background: providerColor(a.provider) }} /> {providerName(providers, a.provider)} · {a.role === 'subagent' ? subTitle(a) : roleLabel(t, a.role)}
+          <span className="mark" style={{ background: providerColor(a.provider) }} /> {providerName(providers, a.provider)} · {a.role === 'subagent' ? subTitle(a) : agentRole(t, a)}
         </>
       }
       foot={
@@ -218,7 +218,7 @@ export function ProcessWindow({ run, pid, providers, onClose, workflowId }: { ru
             </Row>
           )}
           <Row label={t('負責', 'Owner')}>
-            {owner ? `${providerName(providers, owner.provider)} · ${roleLabel(t, owner.role)}` : '—'}
+            {owner ? `${providerName(providers, owner.provider)} · ${agentRole(t, owner)}` : '—'}
             {t('，', ', ')}
             {{ aivenue: t('工作流結束時由 Aivenue 停止', 'Aivenue stops it when the workflow ends'), agent: t('由啟動它的 agent 停止', 'the agent that started it stops it'), keep: t('保留執行', 'keeps running') }[d.cleanup]}
           </Row>

@@ -1,13 +1,14 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Activity, ArrowDown, ArrowUp, ChevronDown, ChevronRight, ChevronUp, Circle, CircleCheck, CircleDashed, CircleHelp, CircleSlash, CircleStop, CircleX, GitBranch, Hand, LoaderCircle, LogIn, MessageCircleQuestionMark, Network, RefreshCw, Signpost, Target, Undo2, Waypoints, File, FileArchive, FileAudio, FileSpreadsheet, FileText, FileVideo, Folder, Image as ImageIcon, NotebookPen, Paperclip, Pause, Pencil, Play, Shuffle, Square, TriangleAlert, X, type LucideIcon } from 'lucide-react';
+import { Activity, ArrowDown, ArrowUp, ChevronDown, ChevronRight, ChevronUp, Circle, CircleCheck, CircleDashed, CircleHelp, CircleSlash, CircleStop, CircleX, GitBranch, Hand, LoaderCircle, LogIn, MessageCircleQuestionMark, Network, PanelRight, RefreshCw, Signpost, Target, Undo2, Waypoints, File, FileArchive, FileAudio, FileSpreadsheet, FileText, FileVideo, Folder, Image as ImageIcon, NotebookPen, Paperclip, Pause, Pencil, Play, Shuffle, Square, TriangleAlert, X, type LucideIcon } from 'lucide-react';
 import { Ico } from '../icons';
 import type { AdvisorConfig, AgentRunInfo, AssignmentResult, Attachment, HumanDecision, ModelInfo, PermissionLevel, PreflightItem, ProviderInfo, WorkflowConfig, WorkflowRun, WorkflowStatus } from '../../../core/src/types';
 import { fileUrl, hub, useAgentEvents, useDeleted, useHostInfo, useProviders, useThreads, useUsage, useWorkflow, useWorkflows } from '../api';
 import { SwitchChoices } from '../components/AccountSwitch';
 import { profileForInputs, readability, type Reason } from '../../../core/src/readability';
 import { decideProblemText, decideProblems } from '../../../core/src/reviewDecide';
-import { navigate } from '../App';
+import { navigate, useWide } from '../App';
 import { AgentMap } from '../components/AgentMap';
+import { WorkPanel } from '../components/WorkPanel';
 import { GraphWindow, useGraphViews } from '../components/GraphWindow';
 import { DeniedActions } from '../components/DeniedActions';
 import { AgentTurn } from '../components/AgentTurn';
@@ -22,7 +23,7 @@ import { defaultDraft, isAuto, RolePills, RoleSettings, useAssignPreview, type R
 import { saveSettings, useAppSettings, useT, type T } from '../i18n';
 import { draftInit, forNewConversations, type DraftInit } from '../draftInit';
 import { followUpGoal } from '../followUp';
-import { chatLines, deliverableRows, resultText, verificationStates, type ChatLine, type VerificationState } from '../timeline';
+import { chatLines, deliverableRows, resultText, verificationStates, workItems, type ChatLine, type VerificationState } from '../timeline';
 import { CheckRows } from '../components/Checks';
 import { FinalWho, ReviewResult, reviewShown } from '../components/ReviewResult';
 import { cx, duration, folderName, fullTime, modelLabel, providerName, recentFolders, roleLabel, saidOwner, waitKind, waitWord, wfStatus, type WaitKind } from '../util';
@@ -1229,6 +1230,19 @@ export function Chat({ id }: { id?: string }) {
   }, [run?.status]);
 
   const items = useMemo(() => (run ? timeline(run, t, true) : []), [run, t]);
+  // The work panel (the desktop app; VS Code's side bar has no room). Beside the chat, as the user left it, and by itself
+  // once there is something in it until they first choose; over the chat in a narrow window, only while asked for.
+  const work = useMemo(() => (run ? workItems([...earlier, run]) : undefined), [earlier, run]);
+  const isWide = useWide();
+  const [panelOver, setPanelOver] = useState(false);
+  const panelBtn = useRef<HTMLButtonElement>(null);
+  const hasPanel = !!work && !!host && host.host !== 'vscode';
+  const panel = hasPanel && (isWide ? (settings.workPanel ?? work.any) : panelOver);
+  const showPanel = (v: boolean) => {
+    if (!v) panelBtn.current?.focus();
+    if (!isWide) return setPanelOver(v);
+    saveSettings({ workPanel: v }).catch((e: Error) => setError(e.message));
+  };
   const preview = useAssignPreview(run ? null : draft, providers);
 
   // Content that grows on its own (a card's records arriving, a live step) keeps a following view at the bottom.
@@ -1519,7 +1533,7 @@ export function Chat({ id }: { id?: string }) {
     );
 
   return (
-    <div className="chat">
+    <div className={cx('chat', panel && 'paneled')}>
       {run && (
         <>
         {/* One row: the title (cut first, two lines at most in a narrow column; F2 or a double click renames it), its
@@ -1562,6 +1576,11 @@ export function Chat({ id }: { id?: string }) {
             {active && (
               <button className="btn small danger" onClick={() => void stopRun()}>
                 {t('停止', 'Stop')}
+              </button>
+            )}
+            {hasPanel && (
+              <button ref={panelBtn} type="button" className={cx('icon-btn', panel && 'on')} aria-expanded={panel} aria-controls="work-panel" aria-label={t('工作面板', 'Work panel')} title={t('工作面板：產出的檔案、背景程序、正在工作的 agent', 'Work panel: the files made, background processes, agents at work')} onClick={() => showPanel(!panel)}>
+                <Ico i={PanelRight} size={16} />
               </button>
             )}
           </div>
@@ -1745,10 +1764,12 @@ export function Chat({ id }: { id?: string }) {
                   </button>
                 </div>
               )}
-              <ProgressPanel key={run.id} run={run} providers={providers} resultShown={resultShown(run)} />
+              <ProgressPanel key={run.id} run={run} providers={providers} resultShown={resultShown(run)} beside={panel && isWide} />
               {composer}
             </div>
           </div>
+          {panel && !isWide && <div className="side-scrim" onClick={() => showPanel(false)} />}
+          {panel && <WorkPanel run={run} items={work} providers={providers} onImage={setLightbox} onClose={() => showPanel(false)} over={!isWide} />}
         </>
       )}
 
@@ -1803,7 +1824,7 @@ function AgentMapButton({ run, onOpen, thread }: { run: WorkflowRun; onOpen: () 
   const alive = procs.filter((p) => p.alive !== false && !p.endedAt).length;
   const title = [
     t('查看所有 agent 與子 agent：誰、用什麼模型、正在做什麼', 'See every agent and sub-agent: who, which model, what it is doing'),
-    helpers.length ? t(`這則訊息的子 agent 與顧問：${running} 個執行中，共 ${helpers.length} 個`, `Sub-agents and advisors in this message: ${running} running of ${helpers.length}`) : '',
+    helpers.length ? t(`這則訊息派出的 agent：${running} 個執行中，共 ${helpers.length} 個`, `Agents started in this message: ${running} running of ${helpers.length}`) : '',
     procs.length ? t(`背景程序：${alive} 個執行中，共 ${procs.length} 個`, `Background processes: ${alive} running of ${procs.length}`) : '',
   ]
     .filter(Boolean)

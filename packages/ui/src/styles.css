@@ -605,7 +605,9 @@ p {
   }
 }
 
+/* Positioned, so what is hidden for screen readers inside scrolls with it instead of making the page longer. */
 .thread {
+  position: relative;
   flex: 1;
   overflow-y: auto;
   padding: var(--sp-6) 0;
@@ -9542,4 +9544,208 @@ label > input[type="radio"] {
     outline: 2px solid Highlight;
     outline-offset: -2px;
   }
+}
+
+/* ============ messages between agents ============ */
+/* Who to whom before the text, on one line; opened, the text takes the lines under it. */
+.talk {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.talk-who {
+  flex-shrink: 0;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-2);
+}
+
+.talk .state-word {
+  flex-shrink: 0;
+}
+
+.talk .note-line.open .note-toggle {
+  flex-wrap: wrap;
+}
+
+.talk .note-line.open .talk-who {
+  max-width: calc(100% - 24px);
+  white-space: normal;
+}
+
+.talk .note-line.open .note-text {
+  flex-basis: 100%;
+  overflow-wrap: anywhere;
+}
+
+/* ============ the work panel (the desktop app) ============ */
+/* Files, background work and agents at the chat's right; in a narrow window over it, as the chat list is at its left. */
+.work-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+  min-width: 0;
+  padding: var(--sp-2) var(--sp-2) var(--sp-4);
+  overflow-y: auto;
+  background: var(--side);
+  border-left: 1px solid var(--line);
+  font-size: var(--fs-13);
+}
+
+@media not all and (max-width: 1100px) {
+  .chat.paneled {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 300px;
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
+  }
+
+  .chat.paneled > .topbar,
+  .chat.paneled > .run-cwd {
+    grid-column: 1 / -1;
+  }
+
+  .chat.paneled > .thread {
+    grid-area: 3 / 1;
+  }
+
+  .chat.paneled > .dock {
+    grid-area: 4 / 1;
+  }
+
+  .chat.paneled > .work-panel {
+    grid-area: 3 / 2 / 5;
+  }
+}
+
+@media (max-width: 1100px) {
+  .work-panel {
+    position: absolute;
+    z-index: 40;
+    inset: 0 0 0 auto;
+    width: min(320px, 86vw);
+    box-shadow: var(--shadow-dialog);
+  }
+}
+
+.wp-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: var(--sp-2);
+}
+
+.wp-title,
+.wp-head {
+  margin: 0;
+  font-size: var(--fs-13);
+  font-weight: 400;
+  line-height: var(--lh-ui);
+  color: var(--text);
+}
+
+.wp-head {
+  padding: 0 var(--sp-2) 2px;
+  font-size: var(--fs-12);
+  color: var(--text-2);
+}
+
+.work-panel > p,
+.wp-section > .link,
+.wp-section > .talk {
+  margin: 0;
+  padding: 0 var(--sp-2);
+}
+
+.wp-section {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* Messages in the panel's width: who to whom on a line, the text on the next. */
+.work-panel .talk .note-line {
+  align-items: flex-start;
+  line-height: var(--lh-ui);
+}
+
+.work-panel .talk .note-toggle {
+  flex-wrap: wrap;
+  gap: 0 var(--sp-2);
+  padding: var(--sp-1) 0;
+}
+
+.work-panel .talk-who {
+  max-width: calc(100% - 22px);
+  color: var(--text);
+}
+
+.work-panel .talk .note-text {
+  flex-basis: 100%;
+  padding-left: 22px;
+  font-size: var(--fs-12);
+}
+
+.work-panel .talk .state-word {
+  padding-top: var(--sp-1);
+  font-size: var(--fs-12);
+}
+
+.wp-row {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  gap: var(--sp-2);
+  align-items: baseline;
+  width: 100%;
+  min-height: 28px;
+  padding: var(--sp-1) var(--sp-2);
+  border: 0;
+  border-radius: var(--r-md);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  line-height: var(--lh-ui);
+  text-align: left;
+}
+
+.wp-row.muted {
+  color: var(--text-2);
+}
+
+button.wp-row {
+  cursor: pointer;
+}
+
+button.wp-row:hover {
+  background: var(--hover-bg);
+}
+
+.wp-row .ico {
+  align-self: start;
+  margin-top: 2px;
+  color: var(--muted);
+}
+
+.wp-row .ico.spin {
+  color: var(--accent-text);
+}
+
+.wp-name,
+.wp-sub {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wp-sub,
+.wp-side {
+  font-size: var(--fs-12);
+  color: var(--muted);
+}
+
+.wp-side {
+  white-space: nowrap;
 }

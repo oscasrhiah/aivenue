@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import type { AgentRole, CostBreakdown, CostModelRow, ObservedTotals, WorkflowRun } from '../../../core/src/types';
 import { hub, useProviders } from '../api';
 import { useT, type T } from '../i18n';
-import { fmtTokens, modelLabel, providerName, roleLabel } from '../util';
+import { agentRole, fmtTokens, modelLabel, providerName, roleLabel } from '../util';
 import { Dialog, Hint } from './Kit';
 
 const BLOCK_LABEL = (t: T, key: string) =>
@@ -118,7 +118,7 @@ export function CostWindow({ run, onClose }: { run: WorkflowRun; onClose: () => 
       .catch((e) => setError((e as Error).message));
   }, [run.id, run.updatedAt]);
   const label = (key: string, role: string, stage?: string) =>
-    key === 'librarian' ? t('整理共用筆記 · Aivenue 自動', 'Organizing notes · Aivenue') : key === 'compaction' ? t('壓縮對話 · Aivenue 自動', 'Compaction · Aivenue') : `${roleLabel(t, role as AgentRole)}${stage ? ` · ${stage}` : ''}`;
+    key === 'librarian' ? t('整理共用筆記 · Aivenue 自動', 'Organizing notes · Aivenue') : key === 'compaction' ? t('壓縮對話 · Aivenue 自動', 'Compaction · Aivenue') : key.startsWith('answer@') ? agentRole(t, { role: 'advisor', answersAs: role as AgentRole }) : `${roleLabel(t, role as AgentRole)}${stage ? ` · ${stage}` : ''}`;
   const promptTotal = data?.blocks.reduce((n, b) => n + b.tokens, 0) ?? 0;
   return createPortal(
     <Dialog title={t('成本分解', 'Cost breakdown')} onClose={onClose} size="xl" className="mem-window cost-window" back="detail-back">

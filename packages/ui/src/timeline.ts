@@ -1,8 +1,8 @@
 // What a workflow's timeline shows by default, as plain data (no React): the live line of a working agent, routine
 // activity folded into one line, the one-line result of a finished turn, why work came back, a readable preview of
 // a result, and the state of a plan step. The cards render these; the full records stay one click away.
-import type { AgentEvent, AgentRunInfo, ObservedCheck, PlanStep, Review, Round, WorkflowRun } from '../../core/src/types';
-import { waitKind, waitWord } from './util';
+import type { AgentEvent, AgentMessage, AgentRunInfo, ObservedCheck, OutputFile, PlanStep, Review, Round, TrackedProcess, WorkflowRun } from '../../core/src/types';
+import { agentPerson, waitKind, waitWord } from './util';
 
 export type Tr = (zh: string, en: string) => string;
 
@@ -732,6 +732,94 @@ export function errorPreview(out: string | undefined, max = 3): string[] {
   if (pair.length) pick.push(...pair.slice(0, 2).map((l) => l.trim()));
   else pick.push(...lines.slice(message + 1).filter((l) => /^\s*[+-]\s+\S/.test(l) && !/^\s*\+ actual - expected/.test(l)).slice(0, 2).map((l) => l.trim()));
   return pick.slice(0, max);
+}
+
+export const isLive = (a: AgentRunInfo) => a.status === 'running' || a.status === 'queued' || a.status === 'paused';
+
+/** What a working agent does now, in a line: what it waits for, else its latest action. */
+export const doingNow = (t: Tr, run: WorkflowRun, a: AgentRunInfo): string =>
+  run.status === 'paused' ? t('已暫停', 'paused') : (a.waiting ?? a.activity?.replace(/^\S+\s/, '') ?? t('正在處理', 'working')).slice(0, 160);
+
+export const procAlive = (p: TrackedProcess) => p.alive !== false && !p.endedAt;
+
+/** A file of the work panel. `edited`: an agent still at work changed it; the folder is compared when its turn ends. */
+export type WorkFile = Omit<OutputFile, 'status' | 'size'> & { status: OutputFile['status'] | 'edited'; size?: number };
+
+/**
+ * The files a conversation made (its messages oldest first), each once as it is now: one made in a message and changed
+ * in a later one is still new, one made and deleted again is gone. First those an agent is changing right now.
+ */
+export function workFiles(runs: WorkflowRun[]): WorkFile[] {
+  const files = new Map<string, WorkFile>();
+  for (const run of runs) {
+    const cwd = run.config.cwd;
+    for (const o of run.outputs ?? []) {
+      const key = fullPath(o.abs, cwd)!;
+      const isNew = files.get(key)?.status === 'added';
+      if (isNew && o.status === 'deleted') files.delete(key);
+      else files.set(key, isNew ? { ...o, status: 'added' } : o);
+    }
+    const root = `${fullPath('.', cwd)}/`;
+    for (const a of Object.values(run.agents).filter(isLive))
+      for (const f of a.stats.filesChanged) {
+        const key = fullPath(f, cwd);
+        // Only in the working folder: what the comparison covers.
+        if (!key?.startsWith(root) || files.has(key)) continue;
+        const rel = fullPath(f, undefined) ? f.replace(/\\/g, '/').slice(root.length) : f;
+        files.set(key, { path: rel, abs: `${cwd.replace(/[\\/]+$/, '')}/${rel}`, status: 'edited' });
+      }
+  }
+  const order = { edited: 0, added: 1, modified: 2, deleted: 3 };
+  return [...files.values()].sort((a, b) => order[a.status] - order[b.status] || a.path.localeCompare(b.path));
+}
+
+/**
+ * What the work panel lists for a conversation (its messages oldest first). `any`: there is more to see than the main
+ * agent at work, which the chat itself shows.
+ */
+export function workItems(runs: WorkflowRun[]) {
+  const run = runs[runs.length - 1];
+  const files = workFiles(runs);
+  // One that ended is history; several with one PID over time stay apart by their message.
+  const procs = runs.flatMap((r) => (r.processes ?? []).map((p) => ({ ...p, workflowId: r.id }))).sort((a, b) => Number(procAlive(b)) - Number(procAlive(a)) || b.startedAt - a.startedAt);
+  const waits = ['running', 'paused', 'waiting_human'].includes(run.status) ? (run.waits ?? []).filter((w) => w.state === 'waiting') : [];
+  const agents = Object.values(run.agents)
+    .filter((a) => a.role !== 'test' && !a.closed && (isLive(a) || a.parentId))
+    .sort((a, b) => Number(isLive(b)) - Number(isLive(a)) || (a.startedAt ?? 0) - (b.startedAt ?? 0));
+  return { files, procs, waits, agents, any: files.length + procs.length + waits.length > 0 || agents.some((a) => a.parentId) };
+}
+
+/**
+ * The messages shown with an agent: its own and, for one that started sub-agents, those between them. A question to a
+ * role that was not working is not among them: the turn that answered it, right below, is that question and its answer.
+ */
+export function talkOf(run: WorkflowRun, a: AgentRunInfo): AgentMessage[] {
+  const kin = (id: string) => id === a.id || run.agents[id]?.parentId === a.id;
+  return (run.messages ?? []).filter((m) => !run.agents[m.from]?.answersAs && !run.agents[m.to]?.answersAs && (m.from === a.id || m.to === a.id || (kin(m.from) && kin(m.to))));
+}
+
+/** Who said it to whom: 「盤點供應商」問實作者, 實作者回答「盤點供應商」. */
+export function talkHead(t: Tr, run: WorkflowRun, m: AgentMessage): string {
+  const from = agentPerson(t, run.agents[m.from]);
+  const to = agentPerson(t, run.agents[m.to]);
+  const s = m.replyTo
+    ? t(`${from}回答${to}`, `${from} answers ${to}`)
+    : m.kind === 'question'
+      ? t(`${from}問${to}`, `${from} asks ${to}`)
+      : m.kind === 'task'
+        ? t(`${from}交接給${to}`, `${from} hands work to ${to}`)
+        : t(`${from}告訴${to}`, `${from} tells ${to}`);
+  return s[0].toUpperCase() + s.slice(1);
+}
+
+/** What is left open about a message: a question without its answer, one its receiver ended without reading. */
+export function talkState(t: Tr, run: WorkflowRun, m: AgentMessage): { label: string; cls: 'muted' | 'warn' } | undefined {
+  const live = (id: string) => !!run.agents[id] && isLive(run.agents[id]);
+  if (m.kind === 'question' && !m.replyTo) {
+    if ((run.messages ?? []).some((x) => x.replyTo === m.id)) return undefined;
+    return live(m.from) && live(m.to) ? { label: t('等待回覆', 'waiting for an answer'), cls: 'muted' } : { label: t('沒有回覆', 'no answer'), cls: 'warn' };
+  }
+  return m.readAt || live(m.to) ? undefined : { label: t('對方沒有讀到', 'never read'), cls: 'warn' };
 }
 
 /** A tool call of Aivenue's own (records, progress, submission): kept in the details, not in the default view. */

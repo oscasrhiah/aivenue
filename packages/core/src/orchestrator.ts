@@ -2451,11 +2451,12 @@ export class Orchestrator {
     this.touch(run);
   }
 
-  /** True when the path is a file some run produced (so the UI may preview / open it). */
+  /** True when the path is a file some run produced (so the UI may preview / open it), or one in its folder that an agent still at work changed. */
   isOutputFile(abs: string): boolean {
     const p = path.resolve(abs);
     for (const r of this.runs.values()) {
       if (r.outputs?.some((o) => o.status !== 'deleted' && (path.resolve(o.abs) === p || (!!o.count && isInside(path.resolve(o.abs), p))))) return true;
+      if (isInside(path.resolve(r.config.cwd), p) && Object.values(r.agents).some((a) => a.stats.filesChanged.some((f) => path.resolve(r.config.cwd, f) === p))) return true;
       if (r.screenshots?.some((s) => path.resolve(s.path) === p)) return true;
     }
     return false;
