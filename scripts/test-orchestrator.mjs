@@ -4772,7 +4772,7 @@ test('對外動作等你核准時 agent 不等了：呼叫立刻結束，不算�
   assert.deepEqual(got.allowed, [0, 0, 0]);
   assert.match(got.next, /AIVENUE NOTICE:\nThe user has now allowed[^\n]*push origin main/);
   // It may do what the user read, not whatever it asks for now; that is what is recorded.
-  assert.match(got.again, /^approved[\s\S]*"git push origin main"[\s\S]*Do exactly that/);
+  assert.match(got.again, /^approved\. The user allowed this: push origin main: "git push origin main"\. Do exactly that/);
   assert.deepEqual(got.done, ['git push origin main']);
   assert.match(got.third, /^denied: not now/);
   assert.deepEqual(r.deniedActions.map((d) => [d.details, d.note, d.missed]), [['Push 1 more commit', 'not now', undefined]]);
@@ -4967,6 +4967,10 @@ test('工作流結束時沒等到回覆、或太晚才允許的對外動作：�
         got.push = await orSoon(o.callTool(secret, 'confirm_external_action', PUSH));
         await o.callTool(secret, 'submit_work', { summary: 'pushed' });
       },
+      async (o, secret) => {
+        got.elsewhere = await orSoon(o.callTool(secret, 'confirm_external_action', { kind: 'comment', target: 'o/r#2', details: 'Done' }));
+        await o.callTool(secret, 'submit_work', { summary: 'said' });
+      },
     ],
   });
   const r = await settle(orch, orch.start(withSubs(cwd)).id);
@@ -4981,12 +4985,16 @@ test('工作流結束時沒等到回覆、或太晚才允許的對外動作：�
 
   const next = await settle(orch, orch.continueDenied(r.id, a.id));
   assert.equal(next.status, 'completed', next.error);
-  assert.match(got.push, /^approved/);
+  assert.equal(got.push, 'approved. Go ahead with exactly what you described.');
   assert.deepEqual(next.sideEffects.map((e) => [e.kind, e.target]), [['push', 'origin main']]);
   assert.equal(r.deniedActions.find((d) => d.id === a.id).continuedIn, next.id);
   // The user denied nothing: the follow-up does not say so in their name.
   assert.match(next.config.goal, /推送：origin main/);
   assert.doesNotMatch(`${next.config.goal} ${next.config.userText} ${next.config.userTextNote}`, /拒絕|denied/);
+  // One that then asks for something else of the kind: it may do what the user allowed, and only that is recorded.
+  const other = await settle(orch, orch.continueDenied(r.id, b.id));
+  assert.match(got.elsewhere, /^approved\. The user allowed this: comment o\/r#1: "Fixed in v2"\. Do exactly that; for anything else ask again\.$/);
+  assert.deepEqual(other.sideEffects.map((e) => [e.kind, e.target, e.details]), [['comment', 'o/r#1', 'Fixed in v2']]);
 });
 
 test('停止時還沒回覆或太晚才允許的對外動作也列出；接續後回到卡片與「允許一次」，agent 再要求就接上，不再留在清單', async () => {

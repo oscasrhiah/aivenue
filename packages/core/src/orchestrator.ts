@@ -311,8 +311,8 @@ interface Decision {
   message?: string;
   /** Nobody waited for the answer any more: the user decided nothing. */
   gone?: boolean;
-  /** An external action the user allowed earlier, in the words they read then (it is worded differently now). */
-  allowed?: string;
+  /** An external action the user allowed earlier, as they read it then, when it is asked for in other words now. */
+  allowed?: { target: string; details: string };
 }
 
 /** A call that waits for the user's answer to a request. */
@@ -2028,21 +2028,15 @@ export class Orchestrator {
     if (card.external) {
       const x = card.external;
       const pre = run.config.preApproved ?? [];
-      const take = (p: (typeof pre)[number]) => pre.splice(pre.indexOf(p), 1);
-      // Allowed when the agent that asked had stopped waiting: goes through once, as the user read it.
-      const late = pre.filter((p) => p.late && sameAsk(tool, externalInput(p)) === same);
-      const p = late.find((e) => e.details === x.details) ?? late[0];
+      // What the user allowed when the agent that asked had stopped waiting, or with "allow and continue" after denying it,
+      // goes through once without asking again: as they read it, whatever words it is asked for in now.
+      const fits = pre.filter((p) => (p.late ? sameAsk(tool, externalInput(p)) === same : p.kind === x.kind));
+      const p = fits.find((e) => e.target === x.target && e.details === x.details) ?? fits[0];
       if (p) {
-        take(p);
-        this.log(run, L(`${card.summary} 直接通過，因為你先前已允許`, `${card.summary} went through: you had allowed it before`), 'info', true);
-        return through({ message: p.late!.note, ...(p.details !== x.details ? { allowed: p.details } : {}) });
-      }
-      // "Allow and continue": the action the user approved after denying it goes through once, without asking again.
-      const after = pre.find((e) => !e.late && e.kind === x.kind);
-      if (after) {
-        take(after);
-        this.log(run, L(`依你的「改成允許並繼續」執行：${card.summary}`, `Done as you allowed afterwards: ${card.summary}`), 'info', true);
-        return through({ message: L(`使用者先前允許的動作：${after.details.slice(0, 300)}`, `The action the user allowed: ${after.details.slice(0, 300)}`) });
+        pre.splice(pre.indexOf(p), 1);
+        const what = externalLabel(externalInput(p)).title;
+        this.log(run, p.late ? L(`${what} 直接通過，因為你先前已允許`, `${what} went through: you had allowed it before`) : L(`依你的「改成允許並繼續」執行：${what}`, `Done as you allowed afterwards: ${what}`), 'info', true);
+        return through({ message: p.late?.note, ...(p.target !== x.target || p.details !== x.details ? { allowed: { target: p.target, details: p.details } } : {}) });
       }
     }
     if (this.allowedOnce.get(run.id)?.delete(same)) {
@@ -2535,9 +2529,9 @@ export class Orchestrator {
         const d = await this.requestApproval(run, info, 'external_action', input, call);
         if (d.gone) return d.message!;
         // (As the user allowed it; once, also when two calls waited for the same answer.)
-        const details = d.allowed ?? input.details;
-        if (d.allow && !run.sideEffects?.some((e) => e.kind === kind && e.target === input.target && e.details === details)) {
-          (run.sideEffects ??= []).push({ kind, target: input.target, details, agentId: info.id, ts: now() });
+        const { target, details } = d.allowed ?? input;
+        if (d.allow && !run.sideEffects?.some((e) => e.kind === kind && e.target === target && e.details === details)) {
+          (run.sideEffects ??= []).push({ kind, target, details, agentId: info.id, ts: now() });
           this.touch(run);
         }
         if (!d.allow) {
@@ -2545,7 +2539,7 @@ export class Orchestrator {
           this.touch(run);
         }
         return d.allow
-          ? `approved${d.message ? ` — the user added: ${d.message}` : ''}. ${d.allowed ? `The user allowed it as you described it before: "${d.allowed}". Do exactly that; for anything else ask again.` : 'Go ahead with exactly what you described.'}`
+          ? `approved${d.message ? ` — the user added: ${d.message}` : ''}. ${d.allowed ? `The user allowed this: ${kind} ${target}: "${details}". Do exactly that; for anything else ask again.` : 'Go ahead with exactly what you described.'}`
           : `denied${d.message ? `: ${d.message}` : ''}. Do not do it (nor a variant of it); say in your report that it was skipped.`;
       }
       case 'capture_screenshot':
