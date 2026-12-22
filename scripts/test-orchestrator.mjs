@@ -488,6 +488,30 @@ test('共享上下文：後面的 agent 看得到目標、驗收差距與交接'
   assert.match(seen[0], /HAND-OFFS/);
 });
 
+test('停止一個 agent，它還在結束時又按一次：只停一次，紀錄也只寫一筆', async () => {
+  const { orch, cwd } = setup();
+  const pressed = [];
+  let id;
+  fakeAgents(orch, {
+    executor: [
+      async (o, _secret, a) => {
+        const me = Object.values(o.runs.get(id).agents).find((x) => x.role === 'executor');
+        a.signal.addEventListener('abort', () => pressed.push('stop'));
+        for (let i = 0; i < 2; i++) {
+          o.stopAgent(id, me.id);
+          await new Promise((res) => setTimeout(res, 50));
+        }
+        return { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: '已停止' };
+      },
+    ],
+  });
+  id = orch.start(config(cwd, { verify: undefined, plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id;
+  const r = await settle(orch, id);
+  assert.deepEqual([pressed, r.log.filter((l) => /^(你停止了 |You stopped )/.test(l.text)).length], [['stop'], 1]);
+  orch.cancel(id);
+  await finished(orch, id);
+});
+
 test('使用者停止、重跑 sub agent：上層 agent 收到通知並改收新的結果', async () => {
   const { orch, cwd } = setup();
   const seen = [];

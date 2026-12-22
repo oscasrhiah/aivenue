@@ -1669,7 +1669,8 @@ export class Orchestrator {
     const run = this.runs.get(workflowId);
     const a = run?.agents[agentId];
     if (!run || !a) throw new Error(L('找不到這個 agent', 'Agent not found'));
-    if (!['running', 'queued', 'paused'].includes(a.status)) return;
+    // (Pressed again while it is still ending: said once.)
+    if (!['running', 'queued', 'paused'].includes(a.status) || this.stoppedByUser.has(a.id)) return;
     this.stoppedByUser.add(a.id);
     this.pausedAgents.delete(a.id);
     this.agentAborts.get(a.id)?.abort();

@@ -91,6 +91,7 @@ export function AgentWindow({ run, agentId, providers, onClose, onGo }: { run: W
   const a = run.agents[agentId];
   const events = useAgentEvents(a?.workflowId ?? run.id, agentId);
   const [, tick] = useState(0);
+  const [stopping, setStopping] = useState(false);
   const [failed, setFailed] = useState<string>();
   useEffect(() => {
     const id = setInterval(() => tick((n) => n + 1), 1000);
@@ -99,6 +100,11 @@ export function AgentWindow({ run, agentId, providers, onClose, onGo }: { run: W
   if (!a) return null;
   // As on its card and in the agent map.
   const canStop = isLive(a) && a.role !== 'compactor' && ['running', 'paused', 'waiting_human'].includes(run.status);
+  const stop = () => {
+    setStopping(true);
+    setFailed(undefined);
+    hub.call('agents.stop', { workflowId: a.workflowId ?? run.id, agentId }).catch((e) => (setStopping(false), setFailed((e as Error).message)));
+  };
   return (
     <Window
       onClose={onClose}
@@ -109,7 +115,7 @@ export function AgentWindow({ run, agentId, providers, onClose, onGo }: { run: W
       }
       foot={
         <>
-          {canStop && <StopButton onStop={() => void hub.call('agents.stop', { workflowId: a.workflowId ?? run.id, agentId }).catch((e) => setFailed((e as Error).message))} />}
+          {canStop && <StopButton onStop={stop} busy={stopping} />}
           <button
             className="btn"
             onClick={() => {
