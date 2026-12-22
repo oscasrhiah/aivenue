@@ -2878,7 +2878,8 @@ test('CLI 說額度用完：重新查這個帳號，等的是用完的那幾項�
   clockAt(orch, at + 60 * HOUR + 60000);
   assert.equal((await settle(orch, id)).status, 'completed', r.error);
   assert.equal(prompts.length, 2);
-  assert.match(prompts[1], /USER NOTE: 先修測試/);
+  assert.match(prompts[1], /THE USER SENT YOU A MESSAGE[^\n]*\n先修測試/);
+  assert.equal(prompts[1].split('先修測試').length, 2, 'once');
   assert.match(prompts[1], /也要更新 README/, 'and what they said while it waited');
 
   // Its account cannot be read, or nothing there is used up: no time, no such option.
@@ -3298,6 +3299,95 @@ test('等重置的時候你說的話不會漏掉：選的時候寫的、暫停�
   assert.equal((await settle(again.orch, s.id)).status, 'completed', again.r.error);
   assert.equal(seen.length, 2);
   for (const p of seen) assert.match(p, /THE USER SENT YOU A MESSAGE[^\n]*\n欄位要有單位/);
+});
+
+test('等重置的時候寫的話，接下來工作的 agent 剛好收到一次，等的時候重新啟動也一樣：選「等到…」時寫的、暫停後按「繼續」時寫的、送的訊息', async () => {
+  const WORDS = '欄位照字母排';
+  for (const why of ['cap', 'cli']) {
+    for (const said of ['choice', 'resume', 'message']) {
+      for (const restart of [false, true]) {
+        const about = `${why}, ${said}, ${restart ? 'restarted' : 'not restarted'}`;
+        const prompts = [];
+        const works = { executor: [async (o, secret, a) => (prompts.push(a.prompt), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))], code_reviewer: [async (o, secret, a) => (prompts.push(a.prompt), void (await o.callTool(secret, 'submit_review', { verdict: 'approve', summary: 'ok', issues: [] })))] };
+        const note = said === 'choice' ? WORDS : undefined;
+        // (Agents that share only summaries: a message stands in no shared note besides.)
+        const sharing = { contextSharing: 'summary' };
+        let s = why === 'cap' ? await atCap({ note, script: works }, sharing) : await outOfQuota({ note, config: sharing }, { ...works, executor: [{ error: LIMIT }, ...works.executor] });
+        if (said === 'message') await s.orch.interject(s.id, WORDS);
+        if (said === 'resume') {
+          s.orch.pause(s.id);
+          s.orch.resume(s.id, WORDS);
+        }
+        if (restart) {
+          s = reopen(s);
+          fakeAgents(s.orch, works);
+          s.orch.autoResume();
+          await until(() => s.r.pending?.auto);
+        }
+        s.q.used = 0;
+        clockAt(s.orch, s.q.at + 60000);
+        assert.equal((await settle(s.orch, s.id)).status, 'completed', `${about}: ${s.r.error}`);
+        assert.deepEqual(prompts.map((p) => p.split(WORDS).length - 1), [1, 0], about);
+        assert.match(prompts[0], new RegExp(`THE USER SENT YOU A MESSAGE[^\\n]*\\n${WORDS}`), about);
+        assert.equal(s.r.untold, undefined, about);
+      }
+    }
+  }
+});
+
+test('詢問裡寫的話交給接下來工作的 agent，剛好一次：「調整上限」、「開始實作」、「完成」之後還要驗收的，以及審查者、驗收者、裁定者沒交出結果時的重新審查、重新驗收、換一家和等重置', async () => {
+  const WORDS = '先看登入那一頁';
+  const review = (verdict, issues = []) => ({ tool: 'submit_review', args: { verdict, summary: verdict, issues } });
+  const does = { ...defaults, code_reviewer: review('approve'), plan_reviewer: review('approve'), adjudicator: { tool: 'submit_ruling', args: { rulings: [{ issue_id: 'R1', ruling: 'dismiss', reason: 'it is right' }] } } };
+  const f = { provider: 'fake' };
+  const other = { provider: 'fake2' };
+  const stage = (o) => ({ enabled: true, author: other, reviewer: null, maxRounds: 5, humanGate: false, ...o });
+  const both = { plan: stage(), implement: stage({ reviewer: f }), verify: undefined };
+  /** Runs it with these answers, one per question; returns who read the words, in order. */
+  const readBy = async (over, answers, { fails = {}, first = {}, ...o } = {}) => {
+    const { q, windows } = quota(o.caps ? 85 : 100);
+    const s = setup({ windows, ids: ['fake', 'fake2', 'fake3'], ...o });
+    const got = [];
+    const turn = (role) => (step) => async (orch, secret, a) => {
+      for (let i = a.prompt.split(WORDS).length; i > 1; i--) got.push(role);
+      if (step.error) return ended('', { exitCode: 1, error: step.error });
+      await orch.callTool(secret, step.tool, step.args);
+    };
+    fakeAgents(s.orch, Object.fromEntries(Object.keys(does).filter((r) => does[r].tool).map((r) => [r, [...(first[r] ?? []), ...(fails[r] ?? []), does[r]].map(turn(r))])));
+    const id = s.orch.start(config(s.cwd, over)).id;
+    const r = s.orch.runs.get(id);
+    for (const [option, text] of answers) {
+      await waitPending(s.orch, id);
+      assert.ok(r.pending.options.some((x) => x.id === option), `${option} in ${ofPending(r)}`);
+      s.orch.decide(id, r.pending.id, option, text);
+      if (option !== 'wait') continue;
+      await until(() => r.pending?.auto);
+      q.used = 0;
+      clockAt(s.orch, q.at + 60000);
+    }
+    assert.equal((await settle(s.orch, id)).status, 'completed', r.error ?? r.pending?.message);
+    return got.join();
+  };
+  const cap = { caps: { fake: { '300:': 80 } } };
+  // The number stands on the first line, as the page sends it.
+  assert.equal(await readBy({ ...both, implement: stage({ author: f }) }, [['raise', `100\n${WORDS}`]], cap), 'executor');
+  assert.equal(await readBy({ ...both, plan: stage({ humanGate: true }) }, [['continue', WORDS]]), 'executor');
+  assert.equal(await readBy({ ...both, implement: stage({ humanGate: true }), verify: { enabled: true, by: 'independent', verifier: f } }, [['continue', WORDS]]), 'verifier');
+
+  const limit = [{ error: LIMIT }];
+  const roles = {
+    plan_reviewer: { ...both, plan: stage({ reviewer: f }) },
+    code_reviewer: both,
+    verifier: { ...both, implement: stage(), verify: { enabled: true, by: 'independent', verifier: f } },
+  };
+  for (const [role, over] of Object.entries(roles)) for (const pick of ['retry', 'wait', 'switch:fake3']) assert.equal(await readBy(over, [[pick, WORDS]], { fails: { [role]: limit } }), role, `${role}, ${pick}`);
+  // The reviewer's yes taken for given: the next one is who goes on.
+  assert.equal(await readBy({ ...both, plan: stage({ reviewer: f }) }, [['accept', WORDS]], { fails: { plan_reviewer: limit } }), 'executor');
+  assert.equal(await readBy({ ...both, implement: stage({ reviewer: f, maxRounds: 1 }), verify: { enabled: true, by: 'independent', verifier: other } }, [['accept', WORDS]], { first: { code_reviewer: [review('revise', [{ id: 'R1', severity: 'major', title: 'x' }])] } }), 'verifier');
+  // A dispute: the issue comes back after the author rebutted it, and the one who rules (fake, the only one left) is out of quota.
+  const issue = [{ id: 'R1', severity: 'major', title: 'use a mutex' }];
+  const dispute = { code_reviewer: [review('revise', issue), review('revise', issue)], executor: [defaults.executor, { tool: 'submit_work', args: { summary: 'no change', responses: [{ issue_id: 'R1', action: 'rebutted', note: 'one thread' }] } }] };
+  for (const pick of ['retry', 'wait']) assert.equal(await readBy({ ...both, implement: stage({ reviewer: { provider: 'fake3' } }) }, [[pick, WORDS]], { fails: { adjudicator: limit }, first: dispute }), 'adjudicator', pick);
 });
 
 test('等重置的時候重新啟動：不管隔幾天、接續過幾次都自己接著等，不問你、也不啟動 agent；再重開一次也一樣；時間過了就直接從中斷的那一輪做', async () => {
