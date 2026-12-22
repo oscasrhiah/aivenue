@@ -212,9 +212,9 @@ const opened = new Set<string>();
 /**
  * A section of a long window folded to one row: its name and what is set in it now, marked (`changed`) when anything in
  * it is not the default. A `control` beside the name (a switch) works folded too. With an `alert` (something in it needs
- * a look) it opens by itself.
+ * a look) it opens by itself. `part`: a name to find it by, for the page that leads there.
  */
-export function FoldSect({ title, titleId, value, tone, changed, alert, control, children }: { title: string; titleId?: string; value: string; tone?: '' | 'warn' | 'err'; changed?: boolean; alert?: boolean; control?: ReactNode; children: ReactNode }) {
+export function FoldSect({ title, titleId, value, tone, changed, alert, control, part, children }: { title: string; titleId?: string; value: string; tone?: '' | 'warn' | 'err'; changed?: boolean; alert?: boolean; control?: ReactNode; part?: string; children: ReactNode }) {
   const t = useT();
   const id = useId();
   const [open, setOpen] = useState(() => opened.has(title) || !!alert);
@@ -227,7 +227,7 @@ export function FoldSect({ title, titleId, value, tone, changed, alert, control,
     else opened.add(title);
   };
   return (
-    <section className={cx('sect sect-fold', open && 'open')}>
+    <section className={cx('sect sect-fold', open && 'open')} data-part={part}>
       <div className="sect-head">
         <h4 className="sect-title">
           <Fold className="sect-toggle" open={open} controls={open ? id : undefined} onToggle={toggle}>
@@ -274,6 +274,19 @@ export function Hint({ text, className, full }: { text: string; className?: stri
           )}
         </>
       )}
+    </div>
+  );
+}
+
+/** What did not work, and why, until it does or the user closes it. */
+export function ErrorNote({ children, onClose }: { children: ReactNode; onClose: () => void }) {
+  const t = useT();
+  return (
+    <div className="note err closable" role="alert">
+      <div>{children}</div>
+      <button type="button" className="icon-btn tiny" onClick={onClose} aria-label={t('關閉', 'Close')} title={t('關閉', 'Close')}>
+        <Ico i={X} size={13} />
+      </button>
     </div>
   );
 }

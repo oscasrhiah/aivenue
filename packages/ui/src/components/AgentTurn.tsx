@@ -990,7 +990,7 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
           </div>
         )}
         {/* An approval this agent waits for: beside its work, not at the bottom of the page. */}
-        {mine.length > 0 && <Approvals run={run} providers={providers} from={(id) => id === agent.id} />}
+        <Approvals run={run} providers={providers} from={(id) => id === agent.id && isLive(agent)} />
         {agent.role !== 'compactor' && <Outcome run={run} agent={agent} />}
         {agent.status === 'failed' && agent.error && <div className="tx-err"><Ico i={CircleX} size={14} /> {agent.error}</div>}
         {agent.failure && agent.status === 'failed' && agent.failure.action && <div className="turn-note muted"><Ico i={CornerDownRight} size={14} /> {agent.failure.action}</div>}

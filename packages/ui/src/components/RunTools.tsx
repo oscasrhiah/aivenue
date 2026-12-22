@@ -178,14 +178,19 @@ export function MoreMenu({ label, items, className, openSignal }: { label: strin
 
 /**
  * Delete a conversation (every message of it) after one confirmation, the same from the chat's ⋯ and from its row in
- * the chat list. Project files are not touched; an isolated copy nobody dealt with (`copyLeft`) goes too, which the
- * question then says. True when it was deleted.
+ * the chat list. Project files are not touched; an isolated copy nobody dealt with (`copyLeft`) goes too, background
+ * processes still running (`processes`: how many) go on: the question then says so. True when it was deleted.
  */
-export async function deleteConversation(t: T, ids: string[], copyLeft?: boolean): Promise<boolean> {
+export async function deleteConversation(t: T, ids: string[], copyLeft?: boolean, processes?: number): Promise<boolean> {
   const sure = await ask(ids.length > 1 ? t(`刪除這段對話的 ${ids.length} 則訊息？`, `Delete this chat's ${ids.length} messages?`) : t('刪除這段對話？', 'Delete this chat?'), {
     detail: [
       t('紀錄一起刪除，無法復原。不會動到專案檔案。', 'Its records go too, for good. Project files are not touched.'),
       copyLeft && t('它的隔離副本還沒有處理，裡面的變更和分支也會刪除。', 'Its isolated copy was not dealt with yet: the changes in it and its branch go too.'),
+      !!processes &&
+        t(
+          `還有 ${processes} 個背景程序在執行，刪除後會繼續，之後只能從系統的工作管理員停止。`,
+          processes > 1 ? `${processes} background processes still run: they go on, and after this only the system's task manager can stop them.` : "1 background process still runs: it goes on, and after this only the system's task manager can stop it.",
+        ),
     ]
       .filter(Boolean)
       .join(t('', ' ')),
@@ -198,7 +203,7 @@ export async function deleteConversation(t: T, ids: string[], copyLeft?: boolean
     for (const id of ids) await hub.call('workflows.delete', { id });
     return true;
   } catch (e) {
-    await ask(t('對話沒有刪除', 'The chat was not deleted'), { detail: (e as Error).message, ok: t('知道了', 'OK') });
+    await ask(t('對話沒有刪除', 'The chat was not deleted'), { detail: (e as Error).message, ok: t('知道了', 'OK'), cancel: false });
     return false;
   }
 }

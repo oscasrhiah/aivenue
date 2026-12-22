@@ -1998,6 +1998,13 @@ details[open] > summary .fold-chev {
   word-break: break-all;
 }
 
+/* (What it covers may be long: a program by its path.) */
+.approval .btn {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .approval-input {
   margin: 0;
   font-size: var(--fs-12);
@@ -2962,6 +2969,11 @@ details[open] > summary .fold-chev {
   margin: auto;
 }
 
+/* A conversation being read: said only when it takes a moment, so going through the list does not flash. */
+.center-fill.loading {
+  animation: fade var(--dur-1) 0.3s both;
+}
+
 /* ============ controls ============ */
 .btn {
   border: 1px solid var(--line);
@@ -3298,6 +3310,24 @@ textarea.code {
 .note.warn {
   color: var(--warn);
   background: var(--warn-bg);
+}
+
+/* What went wrong, with its ✕ at the right. */
+.note.closable {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+}
+
+.note.closable > :first-child {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.note.closable > .icon-btn {
+  color: inherit;
 }
 
 .ok-text {
@@ -8713,6 +8743,13 @@ label > input[type="radio"] {
   background: var(--raised);
 }
 
+/* What went wrong with a change made in the window: a line of its own over the buttons, always in view. */
+.modal.dialog .dialog-foot > .note {
+  flex: 1 0 100%;
+  max-height: 30vh;
+  overflow-y: auto;
+}
+
 /* ---- the workflow settings window: sections with a heading and quiet dividers, no card per section ---- */
 .modal.dialog.wf-modal {
   width: min(600px, 94vw);
@@ -8905,6 +8942,7 @@ label > input[type="radio"] {
 
 /* A section heading inside a window: the same as a section in the workflow settings window (14/600, the text colour). */
 .dw-heading {
+  overflow-wrap: anywhere;
   margin: var(--sp-2) 0 0;
   font-size: var(--fs-14);
   font-weight: 600;

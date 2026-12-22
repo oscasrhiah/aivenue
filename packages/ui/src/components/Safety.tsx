@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { ChevronDown, ChevronRight, ClipboardList, GitBranch, Hand, Pencil, ShieldAlert, Square, SquareCheck, TriangleAlert, Zap, type LucideIcon } from 'lucide-react';
 import { Ico } from '../icons';
-import type { PermissionLevel, ProviderInfo, WorkflowRun } from '../../../core/src/types';
+import type { ApprovalRequest, PermissionLevel, ProviderInfo, WorkflowRun } from '../../../core/src/types';
 import { hub } from '../api';
 import { useT, type T } from '../i18n';
 import { cx, providerName } from '../util';
@@ -9,7 +9,7 @@ import { ask } from './Ask';
 import { CopyChanges } from './Diff';
 import { useMenuKeys } from './RunTools';
 import { byFolder } from '../timeline';
-import { FoldSect, RadioList, useDialogKeys } from './Kit';
+import { ErrorNote, FoldSect, RadioList, useDialogKeys } from './Kit';
 
 export const PERMISSION_ICON: Record<PermissionLevel, LucideIcon> = { plan: ClipboardList, ask: Hand, edit: Pencil, auto: Zap, full: ShieldAlert };
 
@@ -326,14 +326,32 @@ export function SafetySection({ permission, isolation, providers, roleProviders,
 
 /**
  * Actions waiting for the user's approval, those of the agents `from` accepts. One no agent waits for any more (its CLI
- * gave up on the call, it was stopped, Aivenue was restarted) says so, with what "allow" does then.
+ * gave up on the call, it was stopped, Aivenue was restarted) says so, with what "allow" does then. A decision the hub
+ * refuses says why at its card, also when that is gone (it was answered in another window).
  */
 export function Approvals({ run, providers, from }: { run: WorkflowRun; providers: ProviderInfo[]; from: (agentId: string) => boolean }) {
   const t = useT();
   const [open, setOpen] = useState<string>();
+  // Decided: its card goes a moment later, and a second press until then would only be refused.
+  const [decided, setDecided] = useState<string[]>([]);
+  const [refused, setRefused] = useState<{ card: ApprovalRequest; why: string }>();
   const list = (run.approvals ?? []).filter((a) => from(a.agentId));
-  if (!list.length) return null;
-  const decide = (approvalId: string, decision: 'allow' | 'always' | 'deny') => hub.call('workflows.approve', { id: run.id, approvalId, decision }).catch(() => undefined);
+  if (!list.length && !refused) return null;
+  const decide = (card: ApprovalRequest, decision: 'allow' | 'always' | 'deny') => {
+    setRefused(undefined);
+    setDecided((ids) => [...ids, card.id]);
+    hub.call('workflows.approve', { id: run.id, approvalId: card.id, decision }).catch((e) => {
+      setDecided((ids) => ids.filter((id) => id !== card.id));
+      setRefused({ card, why: (e as Error).message });
+    });
+  };
+  const gone = refused && !list.some((a) => a.id === refused.card.id);
+  const why = refused && (
+    <ErrorNote onClose={() => setRefused(undefined)}>
+      {gone && <div className="mono">{refused.card.summary}</div>}
+      {t(`你的選擇沒有生效：${refused.why}`, `Your choice did not take effect: ${refused.why}`)}
+    </ErrorNote>
+  );
   return (
     <div className="approvals">
       {list.map((a) => (
@@ -350,18 +368,20 @@ export function Approvals({ run, providers, from }: { run: WorkflowRun; provider
           {open === a.id && <pre className="approval-input">{a.input}</pre>}
           {a.abandoned && <div className="small">{t('agent 已經沒有在等這個回覆。允許之後，下次要求同一個動作時會直接通過。', 'The agent no longer waits for this answer. If you allow it, the next request for the same action goes through without asking.')}</div>}
           <div className="row gap wrap">
-            <button className="btn primary" onClick={() => decide(a.id, 'allow')}>
+            <button className="btn primary" disabled={decided.includes(a.id)} onClick={() => decide(a, 'allow')}>
               {t('允許', 'Allow')}
             </button>
-            <button className="btn" onClick={() => decide(a.id, 'always')}>
-              {t(`這次對話都允許「${a.tool}」`, `Always allow "${a.tool}" in this chat`)}
+            <button className="btn" disabled={decided.includes(a.id)} onClick={() => decide(a, 'always')}>
+              {t(`這次對話都允許「${a.always ?? a.tool}」`, `Always allow "${a.always ?? a.tool}" in this chat`)}
             </button>
-            <button className="btn danger" onClick={() => decide(a.id, 'deny')}>
+            <button className="btn danger" disabled={decided.includes(a.id)} onClick={() => decide(a, 'deny')}>
               {t('拒絕', 'Deny')}
             </button>
           </div>
+          {refused?.card.id === a.id && why}
         </div>
       ))}
+      {gone && why}
     </div>
   );
 }

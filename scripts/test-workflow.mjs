@@ -33,7 +33,7 @@ const bundled = await build({
       export { applyReview, applyStandard, editFlow, flowInUse, flowModeOf, keepFlowMark, matchesStandard, ownLeft, pickFlow, settingsOf, setupOf, STANDARD_ROUNDS, withSettings } from './packages/core/src/flowMode';
       export { normalizeReview, workspaceChanges, workspaceState, workspaceUnknown } from './packages/core/src/reviewTarget';
       export { DECIDE_ITEM_MAX, DECIDE_MAX, decideItems, decideProblemText, decideProblems } from './packages/core/src/reviewDecide';
-      export { draftInit, forNewConversations, forNextMessage, onceOnly, runPatch, withKept } from './packages/ui/src/draftInit';
+      export { draftInit, forNewConversations, forNextMessage, onceOnly, runChange, runPatch, withKept } from './packages/ui/src/draftInit';
       export { followUpGoal } from './packages/ui/src/followUp';
       export { reviewMarkdown } from './packages/ui/src/reviewText';
       export { msgTime, duration, waitKind, waitWord, askerOf, attention, attentionLabel, wfStatus, summaryWait, recentFolders, folderName, RECENT_FAILURE_MS } from './packages/ui/src/util';
@@ -2470,10 +2470,13 @@ test('為下一則訊息改的設定和文字一起留著：離開再回來時�
   assert.deepEqual([again.implement.author.provider, again.permission, again.securityReview, again.flow], ['gemini', 'ask', true, 'standard']);
   // Chosen while it was over; then its next message was started in another window, with other roles, and is running now:
   // it is shown as it runs, and the roles chosen here are not pushed into it by the next small change.
-  const kept = W.forNextMessage(W.applyStandard(heavyDraft()), config, false);
-  const elsewhere = { ...heavyDraft(), title: 't', goal: 'g' };
+  const before = { ...heavyDraft(), permission: 'auto' };
+  const kept = W.forNextMessage(W.applyStandard(before), before, false);
+  const elsewhere = { ...heavyDraft(), title: 't', goal: 'g', permission: 'ask' };
   assert.deepEqual(W.withKept(elsewhere, kept, true).plan, heavyDraft().plan);
   assert.equal(W.withKept(elsewhere, kept, false).plan.enabled, false, 'over again: the choice is back');
+  // What was not chosen here is that workflow's own, not what the one before had.
+  assert.equal(W.withKept(elsewhere, kept, false).permission, 'ask');
   // Whole-computer access is given again on purpose.
   assert.equal(back({ ...config, permission: 'full' }).permission, 'auto');
   assert.equal(back({ ...config, permission: 'full' }, false, { ...config, permission: 'full' }).permission, 'full', 'the conversation has it already');
@@ -2501,6 +2504,30 @@ test('執行中換流程：原本沒有的設定也換回去，常用組合的�
   assert.deepEqual(of(W.withKept(reviewing, W.forNextMessage(own, reviewing, true), true)), [true, true, true, 'gemini']);
   // Its reviewer can still be changed, also after a look at the other setup.
   assert.deepEqual(of(takes(W.applyReview(own), reviewing)), [false, false, false, 'gemini']);
+});
+
+test('執行中改設定，只把這次改的交給工作流：階段與子 agent 只送改到的欄位，工作流自己換過的角色不會被帶回去；拿掉的設定照樣送；沒有改到的就不送', () => {
+  const run = { ...heavyDraft(), goal: 'g', title: 't' };
+  // As the page shows it: the implementer was moved to another account meanwhile.
+  const moved = { ...run, implement: { ...run.implement, author: { provider: 'gemini' } } };
+  const change = (patch, at = moved) => W.runChange(at, { ...at, ...patch }, moved);
+  assert.deepEqual(change({ permission: 'ask' }), { permission: 'ask' });
+  assert.deepEqual(change({ implement: { ...moved.implement, maxRounds: 5 } }), { implement: { maxRounds: 5 } });
+  assert.deepEqual(change({ implement: { ...moved.implement, reviewer: null }, subagents: { ...run.subagents, maxDepth: 2 } }), { implement: { reviewer: null }, subagents: { maxDepth: 2 } });
+  assert.deepEqual(change({ implement: { ...moved.implement, author: { provider: 'gemini', model: 'm' } } }), { implement: { author: { provider: 'gemini', model: 'm' } } });
+  assert.deepEqual(change({}), {});
+  // The page is a moment behind: it still shows the old account, and only what it changed goes out.
+  assert.deepEqual(change({ permission: 'edit' }, run), { permission: 'edit' });
+  // Taken away: sent as what that means, the mark of the flow as null.
+  const preset = { ...run, ...W.applyStandard(run), preset: 'p', advisor: { mode: 'cross', provider: 'qwen' }, permission: 'ask' };
+  const { advisor: _a, permission: _p, preset: _x, flow: _f, ...plain } = preset;
+  assert.deepEqual(W.runChange(preset, plain, preset), { flow: null, preset: null, permission: 'auto', advisor: { mode: 'off' } });
+  // A review chosen for the next message while it builds, and taken back again: the workflow has its roles, so nothing goes.
+  const review = W.applyReview(moved);
+  assert.deepEqual(W.runChange(moved, review, moved), {});
+  assert.deepEqual(W.runChange(review, moved, moved), {});
+  // The way back goes to a setup with other roles: those go.
+  assert.deepEqual(W.runChange(review, { ...moved, plan: { ...run.plan, enabled: false } }, moved), { plan: { enabled: false } });
 });
 
 test('新對話選了獨立審查，之後的新對話仍是原本的流程：原本是標準就還是標準，不會換成更早記住的設定；同時改的權限照樣留下', () => {

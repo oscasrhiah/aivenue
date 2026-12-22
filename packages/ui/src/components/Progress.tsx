@@ -336,8 +336,9 @@ export function blockers(run: WorkflowRun, providers: ProviderInfo[], t: ReturnT
  * the result's header carries the same list behind a quiet "進度 7/7" (ProgressToggle). `beside`: the work panel is open
  * and lists the agents at work and the background processes, so they are not listed here too. `side`: whose choice of
  * open or folded is kept (the app and VS Code each have their own); `wide`: a wide window, open without a choice.
+ * `onSaved`: the choice was saved, or why it was not.
  */
-export function ProgressPanel({ run, providers, onGo, resultShown = false, beside = false, wide, side, onError }: { run: WorkflowRun; providers: ProviderInfo[]; onGo: (a: AgentRunInfo) => void; resultShown?: boolean; beside?: boolean; wide: boolean; side: 'app' | 'vscode'; onError: (message: string) => void }) {
+export function ProgressPanel({ run, providers, onGo, resultShown = false, beside = false, wide, side, onSaved }: { run: WorkflowRun; providers: ProviderInfo[]; onGo: (a: AgentRunInfo) => void; resultShown?: boolean; beside?: boolean; wide: boolean; side: 'app' | 'vscode'; onSaved: (error?: string) => void }) {
   const t = useT();
   const isLive = run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human';
   // While it runs: as the user left the panel last, else open in a wide window. `own`: what they did with this one. One
@@ -348,10 +349,13 @@ export function ProgressPanel({ run, providers, onGo, resultShown = false, besid
   const toggle = () => {
     setOwn(!open);
     if (isLive)
-      saveSettings({ progressPanel: { [side]: !open } }).catch((e: Error) => {
-        setOwn(undefined);
-        onError(t(`進度面板的開合沒有存下來，已恢復原狀：${e.message}`, `The progress panel's change was not saved and was undone: ${e.message}`));
-      });
+      saveSettings({ progressPanel: { [side]: !open } }).then(
+        () => onSaved(),
+        (e: Error) => {
+          setOwn(undefined);
+          onSaved(t(`進度面板的開合沒有存下來，已恢復原狀：${e.message}`, `The progress panel's change was not saved and was undone: ${e.message}`));
+        },
+      );
   };
   // When the workflow ends, the panel folds to its one line: the final result is what is read then, and the space
   // above the input is freed. A step not reported done is still said on that line; the list is one click away.

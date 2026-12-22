@@ -38,6 +38,21 @@ export function navigate(path: string) {
   location.hash = '#/' + path;
 }
 
+/** The address of the page shown (the app's first page, the new chat's, has none of its own). */
+export const pageNow = () => location.hash || '#/new';
+
+/** Where 「返回對話」 in Settings leads: set by the app while it is shown. */
+let wayBack: ((from: string, to: string) => void) | undefined;
+
+/**
+ * On to the workflow `id` that was started from the page `from` (pageNow() as it was sent; the answer can take a while).
+ * A page the user opened meanwhile stays; then only the way back to `from` leads to that workflow.
+ */
+export function goOn(from: string, id: string) {
+  if (pageNow() === from) navigate(`run/${id}`);
+  else wayBack?.(from, `#/run/${id}`);
+}
+
 /**
  * Wide layouts show the chat list beside the chat; narrower ones keep it in a drawer. The same query as styles.css
  * (max-width: 1100px), negated: a width between 1100 and 1101 (a scaled display) is not "neither".
@@ -174,12 +189,22 @@ function SideRow({ w, active, onRename }: { w: ThreadSummary; active: boolean; o
   const about = [w.title, wait ? waitWord(t, wait) : justDone || st.label, w.messages > 1 && t(`${w.messages} 則訊息`, `${w.messages} messages`), w.cwd, `${day.getFullYear()}/${day.getMonth() + 1}/${day.getDate()}`].filter(Boolean).join('\n');
   const [menu, setMenu] = useState(0);
   const live = w.status === 'running' || w.status === 'paused' || w.status === 'waiting_human';
+  const row = useRef<HTMLDivElement>(null);
   const remove = async () => {
-    if (!(await deleteConversation(t, w.ids, w.copyLeft))) return;
-    if (active) navigate('new');
+    // Where the focus goes once this row is gone: to the next one, else the one before, else 「新對話」.
+    const side = row.current!.closest('.sidebar')!;
+    const links = [...side.querySelectorAll<HTMLElement>('a.side-item')];
+    const at = links.findIndex((a) => row.current!.contains(a));
+    const then = [...links.slice(at + 1), ...links.slice(0, at).reverse(), side.querySelector<HTMLElement>('a.side-link')];
+    if (!(await deleteConversation(t, w.ids, w.copyLeft, w.processes))) return;
+    // (The open one: on to a new chat, whose message box takes the focus. Not when another page was opened meanwhile.)
+    if (w.ids.some((id) => location.hash === `#/run/${id}`)) return navigate('new');
+    const now = document.activeElement;
+    if (!now || now === document.body || row.current?.contains(now)) then.find((a) => a?.isConnected)?.focus();
   };
   return (
     <div
+      ref={row}
       className="side-row"
       onContextMenu={(e) => {
         e.preventDefault();
@@ -377,6 +402,12 @@ export function App() {
     if (route.page === 'run') setLastChat(`#/run/${route.id}`);
     if (route.page === 'new') setLastChat('#/new');
   }, [route]);
+  useEffect(() => {
+    wayBack = (from, to) => setLastChat((now) => (now === from ? to : now));
+    return () => {
+      wayBack = undefined;
+    };
+  }, []);
   useEffect(() => {
     const on = () => {
       setRoute(parseHash());

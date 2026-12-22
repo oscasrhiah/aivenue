@@ -92,12 +92,13 @@ type Settings = Omit<WorkflowConfig, 'goal' | 'title'>;
  * What a running workflow takes over from changed settings (`d`), from its next agent on; the rest waits for the next
  * message. A setting that is not there is sent as what that means: left out, the workflow would keep its own (a preset's
  * advisor, after going back to a setup without one). Between a review and a build the roles wait too: a build gets no
- * reviewer it did not have, and a review, which only reads, no sub-agents.
+ * reviewer it did not have, and a review, which only reads, no sub-agents. With the roles goes the mark of the flow they
+ * came from (null: none).
  */
 export function runPatch(d: Settings, running: WorkflowConfig) {
   return {
     ...(!d.review === !running.review ? { implement: d.implement, assignment: d.assignment ?? (running.assignment && { ...running.assignment, mode: 'manual' as const }) } : {}),
-    ...(!d.review && !running.review ? { plan: d.plan, subagents: d.subagents, verify: d.verify ?? { enabled: false, by: 'planner' as const } } : {}),
+    ...(!d.review && !running.review ? { plan: d.plan, subagents: d.subagents, verify: d.verify ?? { enabled: false, by: 'planner' as const }, flow: d.flow ?? null, preset: d.preset ?? null } : {}),
     permission: d.permission ?? 'auto',
     advisor: d.advisor ?? { mode: 'off' as const },
     limits: d.limits ?? { enabled: false },
@@ -107,15 +108,34 @@ export function runPatch(d: Settings, running: WorkflowConfig) {
   };
 }
 
+const differs = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify(b);
+
+/**
+ * Of what a running workflow takes over from changed settings (`d`), only what this change changed (`before`: as the page
+ * showed them). The workflow's own change too, automatic failover moves a role to another account: a change of the
+ * permission must not put it back. Of a stage and the sub-agents only the fields, which the hub puts into those it has.
+ */
+export function runChange(before: Settings, d: Settings, running: WorkflowConfig): Record<string, unknown> {
+  const was: Record<string, unknown> = { ...runPatch(running, running), ...runPatch(before, running) };
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(runPatch(d, running))) {
+    if (!differs(v, was[k])) continue;
+    const old = was[k] as Record<string, unknown> | undefined;
+    out[k] = old && ['plan', 'implement', 'subagents'].includes(k) ? Object.fromEntries(Object.entries(v as object).filter(([f, x]) => differs(x, old[f]))) : v;
+  }
+  return out;
+}
+
 /**
  * The settings chosen for a conversation's next message (`d`), kept with its text to be laid over its workflow's own
- * (`config`) when the page is opened again. One that was taken away is kept as taken away; what a running workflow takes
- * over at once is not kept, it has it; nor is whole-computer access (see onceOnly).
+ * (`config`) when the page is opened again: those that differ from them, so that the rest stays that workflow's. One that
+ * was taken away is kept as taken away; what a running workflow takes over at once is not kept, it has it; nor is
+ * whole-computer access (see onceOnly).
  */
 export function forNextMessage(d: Settings, config: WorkflowConfig, running: boolean): Partial<WorkflowConfig> {
   const taken = running ? Object.keys(runPatch(d, config)) : [];
-  const keys = Object.keys({ ...settingsOf(config), ...settingsOf(d) }).filter((k) => !taken.includes(k) && !(k === 'permission' && d.permission === 'full'));
-  return Object.fromEntries(keys.map((k) => [k, d[k as keyof typeof d]]));
+  const keys = (Object.keys({ ...settingsOf(config), ...settingsOf(d) }) as (keyof Settings)[]).filter((k) => !taken.includes(k) && !(k === 'permission' && d.permission === 'full') && differs(d[k], config[k]));
+  return Object.fromEntries(keys.map((k) => [k, d[k]]));
 }
 
 /** A workflow's settings with those kept laid over them. While it runs, what it takes over at once is read from it. */

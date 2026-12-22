@@ -18,15 +18,23 @@ const { Cdp, findBrowser, readPort } = mod.exports;
 const browser = findBrowser();
 const onPage = { skip: !browser && 'no Chromium-based browser' };
 
-/** The hub in the page (this function's text runs there). `window.saved`: every settings change asked for. */
+/**
+ * The hub in the page (this function's text runs there). `window.saved`: every settings change asked for;
+ * `window.calls`: every call; `window.refused`: the reason, for a method it refuses; `window.hold`: methods it only
+ * gets to once `window.go()` is called.
+ */
 function standInHub(data) {
   let socket;
   window.hub = data;
   window.saved = [];
-  window.asked = {};
+  window.calls = [];
+  window.refused = {};
+  window.hold = [];
+  const held = [];
+  window.go = () => held.splice(0).forEach((f) => f());
   window.push = (topic, d) => setTimeout(() => socket.onmessage({ data: JSON.stringify({ push: { topic, data: d } }) }));
   window.relist = () => window.push('workflows', lists());
-  const lists = () => data.runs.map((r) => ({ id: r.id, threadId: r.id, title: r.config.title, status: r.status, waiting: r.waiting, createdAt: r.createdAt, updatedAt: r.updatedAt, cwd: r.config.cwd }));
+  const lists = () => data.runs.map((r) => ({ id: r.id, threadId: r.config.threadId ?? r.id, title: r.config.title, status: r.status, waiting: r.waiting, createdAt: r.createdAt, updatedAt: r.updatedAt, cwd: r.config.cwd, ...r.summary }));
   const methods = {
     'host.info': () => ({ host: data.vscode ? 'vscode' : 'desktop', defaultCwd: '/work/app' }),
     'settings.get': () => data.settings,
@@ -43,7 +51,7 @@ function standInHub(data) {
     // What the capabilities page reads besides.
     ...Object.fromEntries(['extensions.list', 'extensions.packSkills', 'capabilities.presets'].map((m) => [m, () => []])),
     'github.status': () => ({ git: { installed: false }, gh: { installed: false }, auth: { loggedIn: false }, gitCredential: false, checkedAt: 0 }),
-    ...(data.caps && { 'capabilities.get': () => data.caps, 'capabilities.setInstructions': (p) => void (window.asked.setInstructions = p), 'capabilities.saveServer': (p) => void (window.asked.saveServer = p) }),
+    ...(data.caps && { 'capabilities.get': () => data.caps }),
     'providers.setSharedOnly': ({ id, on }) => {
       data.providers = data.providers.map((p) => (p.spec.id === id ? { ...p, sharedOnly: on || undefined } : p));
       window.push('providers', data.providers);
@@ -52,16 +60,38 @@ function standInHub(data) {
     'workflows.list': lists,
     'workflows.get': ({ id }) => data.runs.find((r) => r.id === id),
     'workflows.cost': ({ id }) => data.costs[id],
-    'workflows.preflight': ({ config }) => config.extraDirs.map((d) => ({ level: 'error', area: 'path', message: `找不到額外資料夾：${d}` })),
+    'workflows.preflight': ({ config }) => data.checks ?? (config.extraDirs ?? []).map((d) => ({ level: 'error', area: 'path', message: `找不到額外資料夾：${d}` })),
     'workflows.rename': ({ id, title }) => {
       data.runs.find((r) => r.id === id).config.title = title;
       window.push('workflows', lists());
     },
     'workflows.delete': ({ id }) => {
       data.runs = data.runs.filter((r) => r.id !== id);
+      window.push('deleted', { id });
       window.push('workflows', lists());
     },
+    'attachments.upload': ({ name }) => ({ name, path: `/up/${name}`, size: 1 }),
+    'processes.inspect': () => data.process,
+    // A message starts the workflow the test has ready (`next`).
+    'workflows.start': ({ config }) => {
+      data.runs.push({ ...data.next, config });
+      window.push('workflows', lists());
+      return data.next.id;
+    },
+    'workflows.edit': ({ id, goal, config }) => {
+      data.runs.find((r) => r.id === id).replacedBy = data.next.id;
+      return methods['workflows.start']({ config: { ...config, goal, title: goal, replaces: id } });
+    },
+    // As the hub does it: a stage's fields are put into the ones it has, and the page hears of it a moment later.
+    'workflows.updateConfig': ({ id, patch }) => {
+      const { config } = data.runs.find((r) => r.id === id);
+      for (const [k, v] of Object.entries(patch)) config[k] = ['plan', 'implement', 'subagents'].includes(k) ? { ...config[k], ...v } : (v ?? undefined);
+      setTimeout(() => window.show(id), 250);
+      return true;
+    },
   };
+  /** The workflow as it is now, pushed to the page (`change`: what became of it meanwhile). */
+  window.show = (id, change) => window.push('workflow', Object.assign(data.runs.find((r) => r.id === id), change));
   window.WebSocket = class {
     static OPEN = 1;
     readyState = 1;
@@ -71,13 +101,19 @@ function standInHub(data) {
     }
     send(text) {
       const { id, method, params } = JSON.parse(text);
-      let answer;
-      try {
-        answer = { id, result: methods[method]?.(params) ?? null };
-      } catch (e) {
-        answer = { id, error: e.message };
-      }
-      setTimeout(() => this.onmessage({ data: JSON.stringify(answer) }));
+      window.calls.push({ method, params });
+      const run = () => {
+        let answer;
+        try {
+          if (window.refused[method]) throw new Error(window.refused[method]);
+          answer = { id, result: methods[method]?.(params) ?? null };
+        } catch (e) {
+          answer = { id, error: e.message };
+        }
+        setTimeout(() => this.onmessage({ data: JSON.stringify(answer) }));
+      };
+      if (window.hold.includes(method)) held.push(run);
+      else run();
     }
     close() {}
   };
@@ -119,8 +155,8 @@ test.after(async () => {
 
 const KEYS = { Tab: 9, Enter: 13, Escape: 27, Space: 32, ArrowDown: 40, F2: 113 };
 let pages = 0;
-/** The page at `hash` in a window `width` wide, on a stand-in hub with `data`. */
-async function open(data, { width = 1300, hash = '#/new' } = {}) {
+/** The page at `hash` in a window `width` wide, on a stand-in hub with `data`. `rows`: the conversations in the list. */
+async function open(data, { width = 1300, hash = '#/new', rows = data.runs.length } = {}) {
   const { cdp } = await start();
   const file = path.join(dir, `page-${++pages}.html`);
   const json = JSON.stringify({ settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6' }, ...data }).replace(/</g, '\\u003c');
@@ -144,20 +180,21 @@ async function open(data, { width = 1300, hash = '#/new' } = {}) {
     },
     async press(...keys) {
       for (const k of keys) {
-        const key = k.replace('Shift+', '');
-        for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key: key === 'Space' ? ' ' : key, code: key, windowsVirtualKeyCode: KEYS[key], modifiers: k === key ? 0 : 8, ...(type === 'keyDown' ? { text: { Enter: '\r', Space: ' ' }[key] } : {}) });
+        const key = k.replace(/^(Shift|Ctrl)\+/, '');
+        for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key: key === 'Space' ? ' ' : key, code: key, windowsVirtualKeyCode: KEYS[key], modifiers: k === key ? 0 : k.startsWith('Ctrl') ? 2 : 8, ...(type === 'keyDown' ? { text: { Enter: '\r', Space: ' ' }[key] } : {}) });
       }
     },
     width: (width) => cdp.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false }),
     type: (text) => cdp.send('Input.insertText', { text }),
     /** Text an input method still composes (type() then ends it). */
     compose: (text) => cdp.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length }),
-    async click(selector) {
+    /** `nth`: which click of a double click this is. */
+    async click(selector, nth = 1) {
       const [x, y] = await p.until(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); e?.scrollIntoView({ block: 'nearest' }); const r = e?.getBoundingClientRect(); return r?.width && [r.x + r.width / 2, r.y + r.height / 2]; })()`);
-      for (const type of ['mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+      for (const type of ['mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: nth });
     },
   };
-  await p.until(`document.querySelectorAll('.side-row').length === ${data.runs.length} && ${hash.startsWith('#/run/')} === !!document.querySelector('.topbar')`);
+  await p.until(`document.querySelectorAll('.side-row').length === ${rows} && ${hash.startsWith('#/run/')} === !!document.querySelector('.topbar')`);
   return p;
 }
 
@@ -350,7 +387,7 @@ test('進度面板記得上次的開合（桌面版和 VS Code 各自一份）�
   assert.equal(await p.at(open_), 'true');
   await p.at("window.refuse = ''");
   await p.click('.pp-head');
-  await p.until(`${open_} === 'false'`);
+  await p.until(`${open_} === 'false' && !document.querySelector('.dock .note.err')`);
   assert.equal(await go(p, 'b'), 'false');
   // VS Code keeps its own.
   p = await open({ ...data(), vscode: true, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', progressPanel: { app: false } } }, { hash: '#/run/a' });
@@ -358,6 +395,86 @@ test('進度面板記得上次的開合（桌面版和 VS Code 各自一份）�
   await p.click('.pp-head');
   await p.until('window.saved.length');
   assert.deepEqual(await p.at('window.saved'), [{ progressPanel: { vscode: false } }]);
+});
+
+/** What makes a conversation of chat() one whose workflow still works. */
+const LIVE = { status: 'running', endedAt: undefined, stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'running', rounds: [] } } };
+/** What was asked of the hub with one method, `what` taken from each call's params (`c`). */
+const asked = (method, what) => `JSON.stringify(window.calls.filter((c) => c.method === '${method}').map(({ params: c }) => ${what}))`;
+const BOX = "document.querySelector('.composer textarea')";
+const SEND = "document.querySelector('.composer .send').getAttribute('aria-label')";
+const NOTE = "document.querySelector('.dock .note.err')?.textContent";
+
+test('連按兩次 Enter，執行中的工作流只收到一次：還在送的時候輸入框照常能用，改寫過的和後來附的檔案照樣送得出去，離開再回來也不會重送；沒送成時文字留著，可以再送', onPage, async () => {
+  const p = await open({ runs: [chat('a', 'a', { run: LIVE }), chat('b', 'b')] }, { hash: '#/run/a' });
+  const said = asked('workflows.say', "[c.text, ...c.attachments.map((a) => a.name)].join(' + ')");
+  await p.at("window.hold = ['workflows.say']");
+  await p.click('.composer textarea');
+  await p.type('先看 README');
+  await p.press('Enter', 'Enter');
+  assert.equal(await p.at(said), '["先看 README"]');
+  // Attached since: it goes, without the text that is on its way. Written on: the whole of it goes, without that file.
+  await p.at("(() => { const files = new DataTransfer(); files.items.add(new File(['x'], 'b.txt')); const i = document.querySelector('.composer input[type=file]'); i.files = files.files; i.dispatchEvent(new Event('change', { bubbles: true })); })()");
+  await p.until("document.querySelector('.composer .att-size')?.textContent === '1 KB'");
+  await p.press('Enter', 'Enter');
+  await p.type('，再看 docs');
+  await p.press('Enter', 'Enter');
+  assert.equal(await p.at(said), '["先看 README"," + b.txt","先看 README，再看 docs"]');
+  // Another page looked at meanwhile: what is on its way still shows, and is still not sent again.
+  await p.at("location.hash = '#/run/b'");
+  await p.until("document.querySelector('.title-text')?.textContent === 'b'");
+  await p.at("location.hash = '#/run/a'");
+  assert.equal(await p.until(`document.querySelector('.title-text')?.textContent === 'a' && ${BOX}.value`), '先看 README，再看 docs');
+  await p.at(`${BOX}.focus()`);
+  await p.press('Enter');
+  assert.equal(await p.at(`JSON.parse(${said}).length`), 3);
+  await p.at('window.go()');
+  await p.until(`${BOX}.value === '' && !document.querySelector('.composer .att')`);
+  // Refused: the text stays, with the reason, and can be sent again.
+  await p.at("window.hold = []; window.refused['workflows.say'] = 'too late'");
+  await p.type('還有一件事');
+  await p.press('Enter');
+  assert.equal(await p.until(NOTE), 'too late');
+  await p.at("window.refused = {}");
+  await p.press('Enter');
+  await p.until(`${BOX}.value === ''`);
+  assert.deepEqual(JSON.parse(await p.at(said)).slice(3), ['還有一件事', '還有一件事']);
+});
+
+test('暫停後帶著一句話繼續也只送一次；同一顆按鈕按下去就換成別的動作，連按兩下的第二下不會按到新的那個', onPage, async () => {
+  const p = await open({ runs: [chat('a', 'a', { run: { ...LIVE, status: 'paused' } })] }, { hash: '#/run/a' });
+  const notes = asked('workflows.resume', 'c.note');
+  await p.at("window.hold = ['workflows.resume']");
+  await p.click('.composer textarea');
+  await p.type('改用表格');
+  await p.press('Enter', 'Enter');
+  await p.click('.send');
+  assert.equal(await p.at(notes), '["改用表格"]');
+  await p.at('window.go()');
+  await p.until(`${BOX}.value === ''`);
+  // It goes on, and the page has not heard of it yet: pressed again, no second call (which the hub would refuse).
+  await p.click('.send');
+  assert.equal(await p.at(`${notes} + (${NOTE} ?? '')`), '["改用表格"]');
+  await p.at("window.show('a', { status: 'running' })");
+  await p.until(`${SEND} === '暫停'`);
+  await p.click('.send', 2);
+  await p.click('.composer textarea');
+  await p.type('快一點');
+  await p.click('.send');
+  await p.until(`${SEND} === '暫停'`);
+  await p.click('.send', 2);
+  // By keyboard on the button: the cursor goes back into the box, and a second Enter there has nothing to send.
+  await p.click('.composer textarea');
+  await p.type('再快一點');
+  await p.at("document.querySelector('.send').focus()");
+  await p.press('Enter');
+  await p.until(`${BOX}.value === ''`);
+  await p.press('Enter');
+  assert.equal(await p.at(`document.activeElement === ${BOX}`), true);
+  assert.equal(await p.at(asked('workflows.say', 'c.text')), '["快一點","再快一點"]');
+  assert.equal(await p.at(asked('workflows.pause', 'c.id')), '[]');
+  await p.click('.send');
+  assert.equal(await p.until(asked('workflows.pause', 'c.id')), '["a"]', 'pressed once, it pauses');
 });
 
 const provider = (id, name, spec) => ({ spec: { id, name, ...spec }, installed: true, auth: { state: 'logged_in' } });
@@ -433,6 +550,7 @@ test('能力頁：另一邊存了別的角色的指示時，正在寫的那段�
   const caps = (instructions, missingKeys = {}) => ({ config: { mcpServers: [server], instructions, skills: {} }, skills: [], projectSkills: [], missingKeys });
   const p = await open({ runs: [], caps: caps({ planner: '先看測試' }, { docs: ['Authorization'] }) }, { hash: '#/settings/capabilities' });
   const box = "document.querySelector('.cap textarea')";
+  const asked = (what) => `window.calls.find((c) => c.method === 'capabilities.${what}')?.params`;
   const press = (within, text) => p.until(`(() => { const b = [...document.querySelectorAll(${JSON.stringify(within)})].find((e) => e.textContent.trim().startsWith(${JSON.stringify(text)})); b?.click(); return !!b; })()`);
   await p.until(`!!${box}`);
   await p.at(`${box}.focus()`);
@@ -444,13 +562,13 @@ test('能力頁：另一邊存了別的角色的指示時，正在寫的那段�
   await press('[role=radio]', '撰寫計畫');
   assert.equal(await p.until(`${box}.value`), '先看規格');
   await press('.cap button', '儲存');
-  assert.deepEqual(await p.until('window.asked.setInstructions'), { instructions: { all: '註解用中文' } });
+  assert.deepEqual(await p.until(asked('setInstructions')), { instructions: { all: '註解用中文' } });
 
   assert.match(await p.until("document.querySelector('.crow .note.warn')?.innerText"), /^這一邊還沒有它的金鑰（Authorization）.*請按「編輯」再輸入一次/s);
   await press('.crow button', '編輯');
   assert.deepEqual(await p.until("[...document.querySelectorAll('.kvrow input.grow')].map((i) => i.placeholder)"), ['這一邊還沒有，請輸入', '值']);
   await press('dialog button, [role=dialog] button', '儲存');
-  const saved = await p.until('window.asked.saveServer');
+  const saved = await p.until(asked('saveServer'));
   assert.deepEqual([saved.server.headers, saved.secrets], [server.headers, {}]);
 });
 
@@ -498,6 +616,449 @@ test('成本分解：角色表有「模型呼叫」，不完整的寫「至少�
   await p.until("[...document.querySelectorAll('[role=menuitem]')].some((b) => b.textContent.startsWith('Cost breakdown') && (b.click(), true))");
   await p.until("!!document.querySelector('.cost-blocks li')");
   assert.deepEqual(await p.at("[document.querySelectorAll('.cost-table th')[2].textContent, document.querySelector('.cost-table-wrap').scrollWidth - document.querySelector('.cost-table-wrap').clientWidth]"), ['Model calls', 0]);
+});
+
+test('核准沒有生效時，原因留在卡片那裡，卡片收掉後也看得到是哪一個，自己關掉才消失；一張卡片只回覆一次，連按兩下不會變成錯誤', onPage, async () => {
+  const agent = { id: 'x1', role: 'executor', provider: 'codex', stage: 'implement', round: 1, depth: 0, status: 'running', task: '', startedAt: NOW, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] } };
+  const card = (id, summary) => ({ id, agentId: 'x1', provider: 'codex', tool: '對外動作', always: '推送', summary, ts: NOW });
+  const live = (id, ...approvals) => chat(id, id, { run: { ...LIVE, agents: { x1: agent }, approvals } });
+  const p = await open({ runs: [live('a', card('k1', '推送：origin main'), card('k2', '留言：#12'))] }, { hash: '#/run/a' });
+  const decided = asked('workflows.approve', "c.approvalId + ' ' + c.decision");
+  const button = (n, i) => `.approval:nth-child(${n}) .row .btn:nth-child(${i})`;
+  await p.until("document.querySelectorAll('.approval').length === 2");
+  // Accepted; the card goes a moment later. Pressed twice, it is still one decision.
+  await p.click(button(2, 1));
+  await p.click(button(2, 1), 2);
+  await new Promise((r) => setTimeout(r, 100));
+  await p.click(button(2, 3));
+  assert.equal(await p.at(decided), '["k2 allow"]');
+  assert.equal(await p.at("document.querySelector('.approvals .note.err')"), null);
+  // Answered in another window: the reason stands at the card, and stays once the card is gone.
+  await p.at("window.refused['workflows.approve'] = '這個核准請求已經失效'");
+  await p.click(button(1, 2));
+  assert.match(await p.until("document.querySelector('.approval:nth-child(1) .note.err')?.textContent"), /沒有生效：這個核准請求已經失效/);
+  assert.equal(await p.at(`document.querySelector('${button(1, 2)}').disabled`), false, 'it can be tried again');
+  await p.at("window.show('a', { approvals: [] })");
+  assert.match(await p.until("!document.querySelector('.approval') && document.querySelector('.approvals .note.err')?.textContent"), /推送：origin main[\s\S]*這個核准請求已經失效/);
+  await p.click('.approvals .note.err button');
+  await p.until("!document.querySelector('.approvals')");
+});
+
+test('工作面板的開合沒存成時的紅字：下一次存成了就消失，也可以自己關掉；別的事出的錯不會跟著消失', onPage, async () => {
+  const p = await open({ runs: [chat('a', 'a', { run: LIVE })] }, { hash: '#/run/a' });
+  const button = '.topbar [aria-label="工作面板"]';
+  const shown = "!!document.querySelector('.work-panel')";
+  await p.at("window.refuse = 'settings.json is locked'");
+  await p.click(button);
+  assert.equal(await p.until(NOTE), '工作面板的開合沒有存下來：settings.json is locked');
+  assert.equal(await p.at(shown), false);
+  await p.at("window.refuse = ''");
+  await p.click(button);
+  await p.until(`${shown} && !${NOTE}`);
+  await p.at("window.refuse = 'settings.json is locked'");
+  await p.click(button);
+  await p.until(NOTE);
+  await p.click('.dock .note.err button');
+  await p.until(`!${NOTE}`);
+  // Something else went wrong: a choice that is saved says nothing about that.
+  await p.at("window.refuse = ''; window.refused['workflows.pause'] = 'cannot pause now'");
+  await p.click('.send');
+  assert.equal(await p.until(NOTE), 'cannot pause now');
+  await p.click(button);
+  await p.until(`!${shown}`);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(await p.at(NOTE), 'cannot pause now');
+});
+
+test('送出後先去別的頁面，開始後留在那裡，不會被帶到新的對話；設定頁的「返回對話」則到剛送出的那一則；還沒開始就回來的，照樣接著顯示；編輯後重新送出也一樣', onPage, async () => {
+  const over = chat('b', 'b', { run: { config: { ...chat('b', 'b').config, threadId: 'b' } } });
+  const p = await open({ runs: [over, chat('c', 'c')], providers: PROVIDERS, next: chat('n1', 'n1', { run: LIVE }) }, { hash: '#/new' });
+  const started = async (id) => {
+    await p.at('window.go()');
+    await p.until(`window.hub.runs.some((r) => r.id === '${id}')`);
+    await new Promise((r) => setTimeout(r, 200));
+    return p.at('location.hash');
+  };
+  const send = async (text, id, thread) => {
+    await p.at(`window.hub.next = { ...window.hub.next, id: '${id}' }; window.hold = ['workflows.start', 'workflows.edit']`);
+    await p.click('.composer textarea');
+    await p.type(text);
+    await p.press('Enter');
+    await p.until(`window.calls.filter((c) => c.method === 'workflows.start' && c.params.config.userText === '${text}').length === 1`);
+  };
+  const go = async (hash, shown) => {
+    await p.at(`location.hash = '${hash}'`);
+    await p.until(shown);
+  };
+  const title = (s) => `document.querySelector('.title-text')?.textContent === '${s}'`;
+  const back = "document.querySelector('.settings-back')?.getAttribute('href')";
+  await send('新的任務', 'n1');
+  await go('#/run/c', title('c'));
+  assert.equal(await started('n1'), '#/run/c');
+  await go('#/new', `!!${BOX}`);
+  assert.equal(await p.at(`${BOX}.value`), '', 'sent');
+  // A follow-up; its answer comes while the settings are open: the way back is not the page from before it.
+  await go('#/run/b', title('b'));
+  await send('接著做', 'n2');
+  await go('#/settings/general', back);
+  assert.equal(await p.at(back), '#/run/b');
+  assert.equal(await started('n2'), '#/settings/general');
+  assert.equal(await p.until(`${back} !== '#/run/b' && ${back}`), '#/run/n2');
+  // Away and back again before it started: it goes on as if one had stayed.
+  await go('#/run/b', title('b'));
+  await send('再接著做', 'n3');
+  await go('#/run/c', title('c'));
+  await go('#/run/b', title('b'));
+  assert.equal(await started('n3'), '#/run/n3');
+  // The app's first page has no address of its own; the new chat one comes back to has.
+  await p.at("history.replaceState(null, '', location.pathname); dispatchEvent(new HashChangeEvent('hashchange'))");
+  await p.until(`!!${BOX} && !document.querySelector('.topbar')`);
+  await send('第一則', 'n5');
+  await go('#/settings/general', back);
+  await go('#/new', `!!${BOX}`);
+  assert.equal(await started('n5'), '#/run/n5');
+  // Edited and sent again: stopping the one at work can take a while.
+  await go('#/run/c', title('c'));
+  await p.at("window.hub.next = { ...window.hub.next, id: 'n4' }");
+  await p.at("[...document.querySelectorAll('.user-actions button')].find((b) => b.textContent.trim() === '重新送出').click()");
+  await go('#/run/b', title('b'));
+  assert.equal(await started('n4'), '#/run/b');
+});
+
+test('改到一半的已送出訊息，看完別的頁面回來還在；取消或送出後才清掉，送不出去時留著；還在重新送出時回來，不能再送一次；別的視窗已經重新送出的，不能再送', onPage, async () => {
+  const p = await open({ runs: [chat('a', '第一版'), chat('b', 'b')], providers: PROVIDERS, next: chat('a2', '第二版') }, { hash: '#/run/a' });
+  const edit = "document.querySelector('.user-edit-box textarea')";
+  const start = async () => {
+    await p.at("[...document.querySelectorAll('.user-actions button')].find((b) => b.textContent.trim() === '編輯').click()");
+    await p.until(`${edit} && document.activeElement === ${edit}`);
+    await p.at(`${edit}.setSelectionRange(99, 99)`);
+  };
+  const away = async () => {
+    await p.at("location.hash = '#/run/b'");
+    await p.until("document.querySelector('.title-text')?.textContent === 'b'");
+    await p.at("location.hash = '#/run/a'");
+    await p.until("document.querySelector('.title-text')?.textContent === '第一版'");
+  };
+  const buttons = "[...document.querySelectorAll('.user-edit-box button')].map((b) => b.textContent + (b.disabled ? '-' : ''))";
+  await start();
+  await p.type('，加上表格');
+  await away();
+  assert.equal(await p.at(`${edit}?.value`), '第一版，加上表格');
+  assert.equal(await p.at(`document.activeElement === ${edit}`), false, 'coming back does not take the focus');
+  await p.at("document.querySelector('.user-edit-box .btn').click()");
+  await away();
+  assert.equal(await p.at(edit), null, 'cancelled');
+  // Refused: kept, with the reason; then on its way while another page is looked at.
+  await start();
+  // (As it was: nothing to send again.)
+  await p.press('Ctrl+Enter');
+  await p.type('，加上圖');
+  await p.at("window.refused['workflows.edit'] = 'no such folder'");
+  await p.click('.user-edit-box .btn.primary');
+  assert.equal(await p.until("document.querySelector('.user-edit-box .note.err')?.textContent"), 'no such folder');
+  await p.at("window.refused = {}; window.hold = ['workflows.edit']");
+  await p.at(`${edit}.focus()`);
+  await p.press('Ctrl+Enter', 'Ctrl+Enter');
+  await away();
+  assert.deepEqual(await p.at(buttons), ['取消-', '處理中…-']);
+  await p.at('window.go()');
+  await p.until("location.hash === '#/run/a2' && document.querySelector('.title-text')?.textContent === '第一版，加上圖'");
+  assert.equal(await p.at(asked('workflows.edit', 'c.goal')), '["第一版，加上圖","第一版，加上圖"]');
+  await p.at("location.hash = '#/run/a'");
+  await p.until("document.querySelector('.title-text')?.textContent === '第一版'");
+  assert.equal(await p.at(edit), null, 'sent');
+  // Sent again in another window while it is written here.
+  await p.at("location.hash = '#/run/b'");
+  await p.until("document.querySelector('.title-text')?.textContent === 'b'");
+  await start();
+  await p.type('！');
+  assert.deepEqual(await p.at(buttons), ['取消', '重新送出']);
+  await p.at("window.show('b', { replacedBy: 'x' })");
+  await p.until(`${buttons}[1] === '重新送出-'`);
+  await p.press('Ctrl+Enter');
+  assert.equal(await p.at(`JSON.parse(${asked('workflows.edit', 'c.id')}).includes('b')`), false);
+  assert.equal(await p.at(`${edit}.value`), 'b！');
+});
+
+test('對話載入時寫「載入中…」，找不到的寫明並可以開新對話，都不是新對話的首頁：那裡打的字不會變成新的任務', onPage, async () => {
+  const p = await open({ runs: [chat('a', 'a')], providers: PROVIDERS });
+  const main = "document.querySelector('.main').innerText.trim()";
+  await p.at("window.hold = ['workflows.get']; location.hash = '#/run/a'");
+  assert.equal(await p.until(`!document.querySelector('.home') && ${main}`), '載入中…');
+  assert.equal(await p.at(BOX), null);
+  await p.at('window.go()');
+  await p.until("document.querySelector('.title-text')?.textContent === 'a'");
+  // An old link, or a conversation deleted while this window was closed.
+  await p.at("window.hold = []; location.hash = '#/run/gone'");
+  assert.match(await p.until(`document.querySelector('.chat-deleted') && ${main}`), /^找不到這段對話，可能已經刪除，或這是舊的連結。\s+開新對話$/);
+  assert.equal(await p.at(BOX), null);
+  await p.click('.chat-deleted .btn');
+  await p.until(`location.hash === '#/new' && !!${BOX}`);
+});
+
+test('背景程序的視窗在 290 px 的側欄裡，很長的日誌路徑也不會超出視窗', onPage, async () => {
+  const proc = { pid: 4321, purpose: '下載資料', cleanup: 'keep', agentId: 'x', startedAt: NOW, alive: true };
+  const log = 'C:\\Users\\someone\\AppData\\Local\\Temp\\downloads_of_today\\test_data_part_1.log';
+  const p = await open({ vscode: true, runs: [chat('a', 'a', { run: { ...LIVE, processes: [proc], steps: [{ id: '1', title: 'x', status: 'in_progress' }] } })], process: { ...proc, runtimeSec: 5, log, logTail: ['10%'] } }, { width: 290, hash: '#/run/a' });
+  await p.click('.pp-head');
+  await p.at("[...document.querySelectorAll('.pp-chip')].find((b) => b.textContent.includes('4321')).click()");
+  const [text, path_, inside] = await p.until("(() => { const h = document.querySelector('.detail-window .dw-heading .mono'); if (!h) return; const box = document.querySelector('.detail-window .dialog-body'); const range = document.createRange(); range.selectNodeContents(h); return [h.textContent, Math.round(Math.max(...[...range.getClientRects()].map((r) => r.right))), Math.round(box.getBoundingClientRect().right - parseFloat(getComputedStyle(box).paddingRight))]; })()");
+  assert.equal(text, log);
+  assert.ok(path_ <= inside, `the path ends at ${path_}, the window's text at ${inside}`);
+});
+
+/** Deletes the conversation of a row through its ⋯ menu, by keyboard, up to the question (then `yes`). */
+const askDelete = async (p, id) => {
+  await p.at(`document.querySelector('[href="#/run/${id}"]').focus()`);
+  await p.press('Tab', 'Enter');
+  await p.until("!!document.activeElement.closest('[role=menu]')");
+  await p.press('ArrowDown', 'Enter');
+  await p.until("!!document.querySelector('.modal.ask')");
+};
+const QUESTION = "[...document.querySelectorAll('.modal.ask p')].map((e) => e.textContent)";
+const FOCUS = "document.activeElement.getAttribute('href') ?? document.activeElement.tagName";
+
+test('刪除對話的詢問說出還在執行的背景程序：整段對話加起來有幾個、刪除後會繼續、之後怎麼停，從清單和從對話的選單都一樣；沒有就不提', onPage, async () => {
+  const later = chat('a2', 'a', { run: { summary: { processes: 1 } } });
+  later.config.threadId = 'a1';
+  const p = await open({ runs: [chat('a1', 'a', { daysAgo: 1, run: { summary: { processes: 1, copyLeft: true } } }), later, chat('b', 'b')] }, { hash: '#/run/a2', rows: 2 });
+  const two = ['刪除這段對話的 2 則訊息？', '紀錄一起刪除，無法復原。不會動到專案檔案。它的隔離副本還沒有處理，裡面的變更和分支也會刪除。還有 2 個背景程序在執行，刪除後會繼續，之後只能從系統的工作管理員停止。'];
+  await askDelete(p, 'a2');
+  assert.deepEqual(await p.at(QUESTION), two);
+  await p.press('Escape');
+  await p.click('.topbar .more-btn');
+  await p.until("!!document.activeElement.closest('[role=menu]')");
+  await p.at("[...document.querySelectorAll('.topbar [role=menuitem]')].at(-1).click()");
+  await p.until("!!document.querySelector('.modal.ask')");
+  assert.deepEqual(await p.at(QUESTION), two);
+  await p.press('Escape');
+  await askDelete(p, 'b');
+  assert.deepEqual(await p.at(QUESTION), ['刪除這段對話？', '紀錄一起刪除，無法復原。不會動到專案檔案。']);
+});
+
+test('從清單刪除對話後，焦點到下一列；最後一列刪掉就到前一列，都沒有了就到「新對話」；刪掉開著的那一段，游標在新對話的輸入框；刪除途中自己去了別處，不會被拉回來', onPage, async () => {
+  const p = await open({ runs: ['a', 'b', 'c', 'd', 'e'].map((id) => chat(id, id)), providers: PROVIDERS }, { hash: '#/run/e' });
+  const remove = async (id, rows, meanwhile) => {
+    await askDelete(p, id);
+    if (meanwhile) await p.at("window.hold = ['workflows.delete']");
+    await p.press('Tab', 'Enter');
+    if (meanwhile) await p.at(`${meanwhile}; window.go(); window.hold = []`);
+    await p.until(`document.querySelectorAll('.side-row').length === ${rows}`);
+    return p.until(`document.activeElement !== document.body && (${FOCUS})`);
+  };
+  assert.equal(await remove('b', 4), '#/run/c');
+  assert.equal(await remove('e', 3), 'TEXTAREA', 'the open one: a new chat, ready to write in');
+  assert.equal(await p.at('location.hash'), '#/new');
+  assert.equal(await remove('d', 2), '#/run/c');
+  // Writing somewhere else by then: the focus stays there.
+  assert.equal(await remove('c', 1, `${BOX}.focus()`), 'TEXTAREA');
+  assert.equal(await remove('a', 0), '#/new');
+});
+
+test('刪除開著的對話途中去看另一段對話，刪完後留在那裡', onPage, async () => {
+  const p = await open({ runs: ['a', 'b'].map((id) => chat(id, id)) }, { hash: '#/run/a' });
+  await askDelete(p, 'a');
+  await p.at("window.hold = ['workflows.delete']");
+  await p.press('Tab', 'Enter');
+  await p.at("location.hash = '#/run/b'");
+  await p.until("document.querySelector('.title-text')?.textContent === 'b'");
+  await p.at('window.go()');
+  await p.until("document.querySelectorAll('.side-row').length === 1");
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(await p.at('location.hash'), '#/run/b');
+});
+
+test('沒有刪成的說明只有一顆「知道了」：游標在它上面，Esc 和點旁邊都能關；要你決定的照樣有「取消」', onPage, async () => {
+  const p = await open({ runs: [chat('a', 'a')] });
+  await p.at("window.refused['workflows.delete'] = 'a program is using it'");
+  const buttons = "[...document.querySelectorAll('.modal.ask button')].map((b) => b.textContent + (b === document.activeElement ? '*' : ''))";
+  const failed = async () => {
+    await askDelete(p, 'a');
+    assert.deepEqual(await p.at(buttons), ['取消*', '刪除對話']);
+    await p.press('Tab', 'Enter');
+    await p.until(`${QUESTION}[0] === '對話沒有刪除'`);
+    assert.deepEqual(await p.at(buttons), ['知道了*']);
+    // (Drawn after an answer, not after a key: its keys work a moment after it shows.)
+    await p.at('new Promise((r) => setTimeout(r, 50))');
+  };
+  await failed();
+  await p.press('Escape');
+  await p.until("!document.querySelector('.modal.ask')");
+  await failed();
+  // Beside the box, on the dimmed page.
+  await p.at("document.querySelector('.ask-back').dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))");
+  await p.until("!document.querySelector('.modal.ask')");
+  await failed();
+  await p.press('Enter');
+  await p.until("!document.querySelector('.modal.ask')");
+});
+
+/** A choice in one of the composer's menus. */
+const choose = async (p, button, label) => {
+  await p.click(`.composer ${button}`);
+  await p.until("!!document.querySelector('.composer [role=menu]')");
+  await p.at(`[...document.querySelectorAll('.composer [role=menu] .perm-item')].find((b) => b.textContent.startsWith('${label}')).click()`);
+};
+/** A conversation at work with every role set, the implementer on Codex. */
+const working = (o) => {
+  const run = chat('a', 'a', { run: LIVE });
+  Object.assign(run.config, { plan: { ...stage, reviewer: { provider: 'claude' } }, implement: { ...stage, reviewer: { provider: 'claude' } }, assignment: { mode: 'manual' }, permission: 'auto', ...o });
+  return run;
+};
+const patches = asked('workflows.updateConfig', 'c.patch');
+
+test('執行中改設定只送出這次改的那一項：自動換手把實作者換到別的帳號後，改權限或輪數不會把它換回來，設定視窗也照工作流現在的樣子顯示；連著改的，畫面不會跳回前一個', onPage, async () => {
+  const p = await open({ runs: [working()], providers: PROVIDERS }, { hash: '#/run/a' });
+  await choose(p, '.perm-btn', '手動核准');
+  await p.until(`${patches} === '[{"permission":"ask"}]'`);
+  // Automatic failover: the hub moves the implementer.
+  await p.at("window.hub.runs[0].config.implement.author = { provider: 'claude' }; window.show('a')");
+  await p.click('.composer .wf-folder');
+  const author = "[...document.querySelectorAll('.wf-modal .sect')].find((s) => s.querySelector('h4')?.textContent === '實作').querySelector('select')";
+  assert.equal(await p.until(`${author}?.value === 'claude' && ${author}.value`), 'claude');
+  // The rounds, typed in quickly: each key is a change; an older one that is confirmed late does not come back.
+  const rounds = "[...document.querySelectorAll('.wf-modal .sect')].find((s) => s.querySelector('h4')?.textContent === '實作').querySelector('input[type=number]')";
+  await p.at(`${rounds}.focus(); ${rounds}.select(); window.values = []; new MutationObserver(() => window.values.push(${rounds}.value)).observe(document.body, { subtree: true, childList: true, attributes: true, characterData: true })`);
+  await p.type('1');
+  await p.type('2');
+  assert.equal(await p.at(`${rounds}.value`), '12');
+  await new Promise((r) => setTimeout(r, 700));
+  assert.equal(await p.at(`${rounds}.value`), '12');
+  assert.deepEqual(await p.at("window.values.slice(window.values.indexOf('12')).filter((v) => v !== '12')"), []);
+  await p.press('Escape');
+  await choose(p, '.perm-btn', '自動編輯');
+  assert.deepEqual(JSON.parse(await p.at(patches)), [{ permission: 'ask' }, { implement: { maxRounds: 1 } }, { implement: { maxRounds: 12 } }, { permission: 'edit' }]);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.deepEqual(await p.at('(({ implement: i, permission }) => [i.author.provider, i.maxRounds, permission])(window.hub.runs[0].config)'), ['claude', 12, 'edit']);
+  // Changed in another window: shown here too, also after a change of one's own.
+  await p.at("window.hub.runs[0].config.permission = 'plan'; window.show('a')");
+  await p.until("document.querySelector('.composer .perm-label').textContent === '唯讀規劃'");
+});
+
+test('執行中的改動被拒絕時，設定視窗恢復成工作流真正的設定，並在視窗裡寫出原因；下一次改成功或關掉視窗，原因就消失', onPage, async () => {
+  const p = await open({ runs: [working()], providers: PROVIDERS }, { hash: '#/run/a' });
+  await p.click('.composer .wf-folder');
+  await p.until(`!!${row('額外資料夾')}`);
+  await p.at(`${row('額外資料夾')}.querySelector('.sect-toggle').click()`);
+  await p.until("!!document.querySelector('[aria-label=\"額外資料夾路徑\"]')");
+  const add = async (dir) => {
+    await p.click('[aria-label="額外資料夾路徑"]');
+    await p.type(dir);
+    await p.press('Enter');
+  };
+  const dirs = "JSON.stringify([...document.querySelectorAll('.extra-dirs li')].map((l) => l.textContent.trim()))";
+  await p.at("window.hold = ['workflows.updateConfig']; window.refused['workflows.updateConfig'] = '找不到額外資料夾：/gone'");
+  await add('/gone');
+  assert.equal(await p.until(`${dirs} !== '[]' && ${dirs}`), '["/gone"]', 'on its way: as chosen');
+  await p.at('window.go()');
+  assert.equal(await p.until("document.querySelector('.wf-modal .note.err')?.textContent"), '找不到額外資料夾：/gone');
+  assert.equal(await p.at(dirs), '[]');
+  // In view, wherever the window is scrolled, and not behind it as well.
+  assert.equal(await p.at("(() => { const r = document.querySelector('.wf-modal .note.err').getBoundingClientRect(); const e = document.elementFromPoint(r.x + 9, r.y + 9); return !!e.closest('.note.err'); })()"), true);
+  assert.equal(await p.at(NOTE), undefined);
+  await p.at("window.hold = []; window.refused = {}");
+  await add('/lib');
+  await p.until(`${dirs} === '["/lib"]' && !document.querySelector('.wf-modal .note.err')`);
+  await p.at("window.refused['workflows.updateConfig'] = 'again'");
+  await add('/gone');
+  await p.until("!!document.querySelector('.wf-modal .note.err')");
+  await p.press('Escape');
+  await p.until("!document.querySelector('.wf-modal')");
+  assert.equal(await p.at(NOTE), undefined);
+  // Without the window (the menus beside the message box), above the box.
+  await choose(p, '.perm-btn', '手動核准');
+  assert.equal(await p.until(NOTE), 'again');
+  assert.equal(await p.at("document.querySelector('.composer .perm-label').textContent"), '全自動');
+});
+
+test('執行中選「標準」，工作流連同標記一起收到，重新載入後選單還是「標準」；換回原本的設定，標記也拿掉；選下一則才生效的獨立審查，執行中的工作流什麼都不會收到', onPage, async () => {
+  const data = { runs: [working()], providers: PROVIDERS };
+  const p = await open(data, { hash: '#/run/a' });
+  const inUse = async (q = p) => {
+    await q.click('.composer .wf-btn');
+    const on = await q.until("document.querySelector('.composer .flow-menu [aria-checked=true] .perm-item-title')?.textContent");
+    await q.press('Escape');
+    return on;
+  };
+  await choose(p, '.wf-btn', '標準');
+  await p.until(`${patches} !== '[]'`);
+  assert.deepEqual(JSON.parse(await p.at(patches)), [{ implement: { maxRounds: 2 }, plan: { enabled: false }, flow: 'standard' }]);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(await inUse(), '標準');
+  const again = await open({ ...data, runs: [await p.at('window.hub.runs[0]')] }, { hash: '#/run/a' });
+  assert.equal(await inUse(again), '標準');
+  await choose(again, '.wf-btn', '獨立審查');
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(await inUse(again), '獨立審查');
+  assert.equal(await again.at(patches), '[]');
+  await choose(again, '.wf-btn', '自訂');
+  assert.equal(await again.until(`${patches} !== '[]' && ${patches}`), '[{"flow":null}]');
+});
+
+test('送出前的預檢有錯誤時，「先不送，我去處理」開啟工作流設定並停在有問題的地方：供應商與模型到角色，路徑到資料夾或額外資料夾，其他到自己展開的預檢；原因寫在視窗裡，文字留著；只是提醒的「先不送」不開視窗', onPage, async () => {
+  const draft = { cwd: '/work/app', plan: stage, implement: stage, subagents: { enabled: true, allowed: ['codex'], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' }, extraDirs: ['/lib'] };
+  const data = { runs: [], providers: PROVIDERS, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', draft } };
+  let p = await open(data);
+  await p.until(`!!${BOX}`);
+  await p.at(`${BOX}.focus()`);
+  await p.type('改成表格');
+  const found = async (checks, button) => {
+    // (By keyboard: a page just opened still moves the button about while its lists arrive.)
+    await p.at(`window.hub.checks = ${JSON.stringify(checks)}; ${BOX}.focus()`);
+    await p.press('Enter');
+    assert.equal(await p.until("document.querySelector('.note .row .btn')?.textContent"), button);
+    await p.click('.note .row .btn');
+  };
+  // The heading of the section the focus is in, whether that is in view, and what the window says.
+  const at = "(() => { const h = document.activeElement.closest('.wf-modal .sect')?.querySelector('h4'); const v = document.querySelector('.wf-modal .dialog-body')?.getBoundingClientRect(); const r = h?.getBoundingClientRect(); return h && [(h.querySelector('span') ?? h).textContent, r.top >= v.top && r.bottom <= v.bottom, document.querySelector('.wf-modal .note.err').textContent]; })()";
+  const section = "document.activeElement.closest('.sect').querySelector('.sect-in').textContent";
+  const error = (area, message) => ({ level: 'error', area, message });
+  const close = async () => {
+    await p.press('Escape');
+    await p.until("!document.querySelector('.wf-modal')");
+    assert.equal(await p.at(`${BOX}.value`), '改成表格');
+    assert.equal(await p.at("!!document.querySelector('.note.err')"), false);
+    assert.match(await p.at("document.activeElement.closest('.composer') ? document.activeElement.className : ''"), /wf-(folder|summary)/, 'the note it came from is gone: the focus goes to the settings beside the box');
+  };
+  await found([{ level: 'ok', area: 'path', message: 'ok' }, error('provider', '實作：Codex 尚未登入')], '先不送，我去處理');
+  assert.deepEqual(await p.until(at), ['計畫', true, '實作：Codex 尚未登入']);
+  await close();
+  await found([error('path', '工作資料夾不存在：/work/app')], '先不送，我去處理');
+  assert.deepEqual(await p.until(at), ['工作資料夾', true, '工作資料夾不存在：/work/app']);
+  assert.equal(await p.at('document.activeElement.value'), '/work/app');
+  // Changed there: the reason goes.
+  await p.type('2');
+  await p.until("!document.querySelector('.wf-modal .note.err')");
+  await close();
+  await found([error('path', '找不到額外資料夾：/lib')], '先不送，我去處理');
+  assert.deepEqual(await p.until(at), ['額外資料夾', true, '找不到額外資料夾：/lib']);
+  assert.match(await p.at(section), /\/lib/);
+  await close();
+  await found([error('recovery', 'Aivenue 資料夾不能寫入：/data')], '先不送，我去處理');
+  assert.deepEqual(await p.until(at), ['預檢與試跑', true, 'Aivenue 資料夾不能寫入：/data']);
+  assert.match(await p.at(section), /Aivenue 資料夾不能寫入：\/data/);
+  await close();
+  await found([{ level: 'warn', area: 'path', ask: true, message: '另一段對話也在這個資料夾' }], '先不送');
+  await p.until("!document.querySelector('.note .btn')");
+  assert.equal(await p.at(`!!document.querySelector('.wf-modal') + ${BOX}.value`), 'false改成表格');
+  // The same in a side bar, where the controls beside the box are one.
+  p = await open({ ...data, vscode: true }, { width: 290 });
+  await p.until(`!!${BOX}`);
+  await p.at(`${BOX}.focus()`);
+  await p.type('改成表格');
+  await found([error('path', '工作資料夾不存在：/work/app')], '先不送，我去處理');
+  assert.deepEqual(await p.until(at), ['工作資料夾', true, '工作資料夾不存在：/work/app']);
+  await close();
+});
+
+test('角色用的帳號已經移除時，工作流設定照實寫出來，不會顯示成清單的第一家；改選第一家也選得了', onPage, async () => {
+  const draft = { cwd: '/work/app', plan: { ...stage, enabled: false }, implement: { ...stage, author: { provider: 'codex~work' } }, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' } };
+  const p = await open({ runs: [], providers: PROVIDERS, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', draft } });
+  await p.click('.composer .wf-folder');
+  const chosen = "(() => { const s = document.querySelector('.wf-modal .role-pick select'); return s && [s.value, s.selectedOptions[0].textContent, s.options.length]; })()";
+  assert.deepEqual(await p.until(chosen), ['codex~work', 'codex~work · 已移除', 3]);
+  await p.at("(() => { const s = document.querySelector('.wf-modal .role-pick select'); s.value = 'claude'; s.dispatchEvent(new Event('change', { bubbles: true })); })()");
+  assert.deepEqual(await p.until(`(${chosen})[2] === 2 && ${chosen}`), ['claude', 'Claude Code', 2]);
 });
 
 // No page shows this view at the moment, so it is drawn without a browser.

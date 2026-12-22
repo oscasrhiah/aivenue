@@ -213,6 +213,8 @@ export interface ApprovalRequest {
   summary: string;
   input?: string;
   ts: number;
+  /** What allowing it for the whole chat covers, in words: the kind of an external action, a command's program (or only that line), else the tool. */
+  always?: string;
   /** An external action (confirm_external_action): what it would do, whole. */
   external?: { kind: string; target: string; details: string };
   /**
@@ -1928,6 +1930,8 @@ export interface WorkflowSummary {
   damaged?: string;
   /** Its isolated copy was not applied, kept or discarded yet: deleting the conversation removes it too. */
   copyLeft?: boolean;
+  /** Its background processes that have not ended: they go on after the conversation is deleted, and nothing leads to them then. */
+  processes?: number;
 }
 
 /** What happened to a workflow that the user may not see right now: it waits for them, an agent of it is silent, or it is over (attention.ts). */

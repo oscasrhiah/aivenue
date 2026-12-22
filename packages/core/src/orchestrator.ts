@@ -305,16 +305,29 @@ const within = <T>(ms: number, p: Promise<T>, otherwise: () => T): Promise<T> =>
   return Promise.race([p, new Promise<T>((r) => (timer = setTimeout(() => r(otherwise()), ms)))]).finally(() => clearTimeout(timer));
 };
 
+/** A chained or substituted command. */
+const CHAINED = /[;&|`$<>\n]/;
+
 /**
- * What "always allow" covers: a shell command's program (allowing `npm test` does not allow `curl`),
- * otherwise the tool itself.
+ * What "always allow" covers: an external action's kind, a shell command's program (allowing `npm test` does not allow
+ * `curl`), otherwise the tool itself.
  */
 function alwaysKey(tool: string, input: unknown): string {
   const cmd = typeof (input as { command?: unknown })?.command === 'string' ? ((input as { command: string }).command as string) : undefined;
   if (cmd === undefined) return tool;
-  // A chained or substituted command is only covered by the exact same line.
-  if (/[;&|`$<>\n]/.test(cmd)) return `${tool}\0${cmd.trim()}`;
+  // A chained or substituted command is only covered by the exact same line. (A kind may be words of the agent's own:
+  // allowing "send email" does not allow "send money".)
+  if (tool === 'external_action' || CHAINED.test(cmd)) return `${tool}\0${cmd.trim()}`;
   return `${tool}\0${cmd.trim().split(/\s+/)[0] ?? ''}`;
+}
+
+/** The same in words, for the button that offers it (`name`: the tool's, as on the card). */
+function alwaysWords(tool: string, input: unknown, name: string): string {
+  const what = alwaysKey(tool, input).split('\0')[1];
+  if (!what) return name;
+  if (tool === 'external_action') return what === 'other' ? L('其他對外動作', 'other external actions') : (externalLabel(input).kind ?? what);
+  if (CHAINED.test(what)) return L('同一行指令', 'this exact command');
+  return what.length > 30 ? `…${what.slice(-29)}` : what;
 }
 
 /**
@@ -391,7 +404,7 @@ function normalizeKind(raw: string): string {
 }
 
 /** Approval card text for confirm_external_action. */
-function externalLabel(input: unknown): { name: string; title: string } {
+function externalLabel(input: unknown): { name: string; title: string; kind?: string } {
   const i = (input ?? {}) as { command?: string; target?: string };
   const kinds: Record<string, [string, string]> = {
     push: ['推送', 'Push'],
@@ -402,8 +415,10 @@ function externalLabel(input: unknown): { name: string; title: string } {
     release: ['發布版本', 'Publish a release'],
     deploy: ['部署', 'Deploy'],
   };
-  const k = kinds[i.command ?? ''] ?? ['對外動作', 'External action'];
-  return { name: L('對外動作', 'External action'), title: `${L(k[0], k[1])}：${i.target ?? ''}` };
+  const k = kinds[i.command ?? ''];
+  const name = L('對外動作', 'External action');
+  const kind = k && L(k[0], k[1]);
+  return { name, title: `${kind ?? name}：${i.target ?? ''}`, kind };
 }
 
 /** Model and effort names an agent may pick for a sub-agent: they end up on a command line. */
@@ -1626,6 +1641,8 @@ export class Orchestrator {
       cwd: old.worktree?.origCwd ?? base.cwd,
       title: goal.trim().split('\n')[0].slice(0, 60),
       goal: goal.trim() + context,
+      // What the messages after it are told the user said is this text, not the one before the edit.
+      ...(goal.trim() === base.userText?.trim() ? {} : { userText: goal.trim(), userTextNote: undefined }),
       replaces: id,
     });
     return next.id;
@@ -1635,7 +1652,7 @@ export class Orchestrator {
    * Change settings of a conversation while it runs. Applies to agents started from now on;
    * running agents keep theirs. The working folder and isolation are fixed once a run started.
    */
-  updateConfig(id: string, patch: Partial<Pick<WorkflowConfig, 'plan' | 'implement' | 'subagents' | 'permission' | 'contextSharing' | 'context' | 'assignment' | 'advisor' | 'extraDirs' | 'verify' | 'limits'>>, restart = false): WorkflowRun {
+  updateConfig(id: string, patch: Partial<Pick<WorkflowConfig, 'plan' | 'implement' | 'subagents' | 'permission' | 'contextSharing' | 'context' | 'assignment' | 'advisor' | 'extraDirs' | 'verify' | 'limits'>> & { flow?: WorkflowConfig['flow'] | null; preset?: string | null }, restart = false): WorkflowRun {
     const run = this.runs.get(id);
     if (!run) throw new Error(L('找不到工作流', 'Workflow not found'));
     // "Apply now": the agents of a changed role stop and start again with the new settings (same round, same task).
@@ -1672,6 +1689,9 @@ export class Orchestrator {
     if (patch.contextSharing) run.config.contextSharing = patch.contextSharing;
     if (patch.context) run.config.context = patch.context;
     if (patch.assignment) run.config.assignment = patch.assignment;
+    // Where these roles came from (null: from no flow or preset any more).
+    if (patch.flow !== undefined) run.config.flow = patch.flow ?? undefined;
+    if (patch.preset !== undefined) run.config.preset = patch.preset ?? undefined;
     if (patch.advisor) run.config.advisor = patch.advisor;
     if (patch.extraDirs) run.config.extraDirs = checkExtraDirs(patch.extraDirs, run.worktree?.origCwd ?? run.config.cwd);
     if (patch.verify) {
@@ -2165,11 +2185,11 @@ export class Orchestrator {
   private lateNews = new Map<string, Map<string, string>>();
 
   /** What a request for approval says on its card. */
-  private cardOf(run: WorkflowRun, tool: string, input: unknown): Pick<ApprovalRequest, 'tool' | 'summary' | 'input' | 'external'> {
+  private cardOf(run: WorkflowRun, tool: string, input: unknown): Pick<ApprovalRequest, 'tool' | 'summary' | 'input' | 'always' | 'external'> {
     const ask = tool === 'ask_role' ? (input as { to: string; question: string }) : undefined;
     const c = tool === 'external_action' ? externalLabel(input) : ask ? { name: L('向其他角色提問', 'Ask another role'), title: `${ask.to}：${oneLine(ask.question, 300)}` } : classifyTool(tool, input, run.config.cwd);
     const x = input as { command: string; target: string; details: string };
-    return { tool: c.name, summary: c.title, input: JSON.stringify(input ?? {}, null, 2).slice(0, 4000), external: tool === 'external_action' ? { kind: x.command, target: x.target, details: x.details } : undefined };
+    return { tool: c.name, summary: c.title, always: alwaysWords(tool, input, c.name), input: JSON.stringify(input ?? {}, null, 2).slice(0, 4000), external: tool === 'external_action' ? { kind: x.command, target: x.target, details: x.details } : undefined };
   }
 
   /**

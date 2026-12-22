@@ -186,8 +186,8 @@ export function useConnection() {
   return useSyncExternalStore(hub.subscribeStatus, () => hub.status);
 }
 
-/** Load with `method`, then keep in sync from pushes on `topic`. */
-function useSynced<T>(method: string, params: unknown, topic: string, initial: T, accept?: (data: any) => boolean): [T, (v: T) => void] {
+/** Load with `method`, then keep in sync from pushes on `topic`. `none`: the value when the hub has nothing. */
+function useSynced<T>(method: string, params: unknown, topic: string, initial: T, accept?: (data: any) => boolean, none = initial): [T, (v: T) => void] {
   const [value, setValue] = useState<T>(initial);
   const key = JSON.stringify(params ?? null);
   useEffect(() => {
@@ -195,7 +195,7 @@ function useSynced<T>(method: string, params: unknown, topic: string, initial: T
     const load = () =>
       hub
         .call<T>(method, params)
-        .then((v) => alive && setValue(v ?? initial))
+        .then((v) => alive && setValue(v ?? none))
         .catch(() => undefined);
     void load();
     const offPush = hub.on(topic, (data) => {
@@ -352,7 +352,7 @@ export function groupThreads(all: WorkflowSummary[]): ThreadSummary[] {
       const live = sorted.filter((w) => !w.replacedBy);
       const latest = (live.length ? live : sorted)[(live.length ? live : sorted).length - 1];
       // (Not the title of a first message whose record cannot be read, while another's can.)
-      return { ...latest, title: (sorted.find((w) => !w.damaged) ?? latest).title, ids: sorted.map((w) => w.id), messages: live.length || sorted.length, copyLeft: sorted.some((w) => w.copyLeft) };
+      return { ...latest, title: (sorted.find((w) => !w.damaged) ?? latest).title, ids: sorted.map((w) => w.id), messages: live.length || sorted.length, copyLeft: sorted.some((w) => w.copyLeft), processes: sorted.reduce((n, w) => n + (w.processes ?? 0), 0) };
     })
     .sort((a, b) => b.createdAt - a.createdAt);
 }
@@ -363,8 +363,9 @@ export function useThreads(): ThreadSummary[] {
   return useMemo(() => groupThreads(all), [all]);
 }
 
-export function useWorkflow(id: string | undefined): WorkflowRun | null {
-  const [run, setRun] = useSynced<WorkflowRun | null>('workflows.get', { id }, 'workflow', null, (d: WorkflowRun) => d.id === id);
+/** The workflow `id` as it is now: undefined while it is loaded, null when there is none (deleted, an old link). */
+export function useWorkflow(id: string | undefined): WorkflowRun | null | undefined {
+  const [run, setRun] = useSynced<WorkflowRun | null | undefined>('workflows.get', { id }, 'workflow', undefined, (d: WorkflowRun) => d.id === id, null);
   // Deleted (here or in another window): no longer shown as if it were still there.
   useEffect(() => hub.on('deleted', (d: { id: string }) => d?.id === id && setRun(null)), [id]); // eslint-disable-line react-hooks/exhaustive-deps
   return id ? run : null;

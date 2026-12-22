@@ -13,7 +13,7 @@ import { editFlow, flowModeOf, setupOf, STANDARD_ROUNDS, type Setup } from '../.
 import { FlowButton, roleCount, useFitsRight, useFlowPick, usePresets } from './FlowMenu';
 import { useT } from '../i18n';
 import { cx, modelLabel, providerColor, providerName } from '../util';
-import { Dialog, FoldSect, Hint, RadioList, Seg, Switch } from './Kit';
+import { Dialog, ErrorNote, FoldSect, Hint, RadioList, Seg, Switch } from './Kit';
 import { folderExample } from '../settingsView';
 
 export type RoleDraft = Omit<WorkflowConfig, 'goal' | 'title'>;
@@ -353,6 +353,8 @@ export function ProviderSelect({ value, providers, onChange, disabled }: { value
   return (
     <div className="role-pick">
       <select disabled={disabled} value={value?.provider ?? ''} onChange={(e) => onChange(e.target.value ? { provider: e.target.value } : null)}>
+        {/* (Not in the list any more: shown as such, or the browser would show the first one as chosen.) */}
+        {value && !info && providers.length > 0 && <option value={value.provider}>{t(`${value.provider} · 已移除`, `${value.provider} · removed`)}</option>}
         {providers.map((p) => (
           <option key={p.spec.id} value={p.spec.id}>
             {p.spec.name}
@@ -376,7 +378,7 @@ function ReviewSection({ draft, providers, auto, disabled, onChange }: { draft: 
   const decideOver = decideProblems(r.decide);
   const reviewer = draft.implement.reviewer ?? draft.implement.author;
   return (
-    <section className="sect">
+    <section className="sect" data-part="roles">
       <h4 className="sect-title">{t('審查目標', 'What to review')}</h4>
       <Hint
         className="muted small"
@@ -442,7 +444,7 @@ function ReviewSection({ draft, providers, auto, disabled, onChange }: { draft: 
 function StageSection({ title, hint, authorLabel, reviewerLabel, stage, providers, onChange, disabled, auto }: { title: string; hint: string; authorLabel: string; reviewerLabel: string; stage: StageConfig; providers: ProviderInfo[]; onChange: (s: StageConfig) => void; disabled?: boolean; auto?: boolean }) {
   const t = useT();
   return (
-    <section className="sect">
+    <section className="sect" data-part="roles">
       <div className="sect-head">
         <div>
           <h4 className="sect-title">{title}</h4>
@@ -588,6 +590,7 @@ function PreflightSection({ draft, onDryRun, items, setItems, runId }: { draft: 
   };
   return (
     <FoldSect
+      part="check"
       title={t('預檢與試跑', 'Preflight and dry run')}
       value={busy ? t('檢查中…', 'Checking…') : errors ? t(`${errors} 個錯誤`, `${errors} error(s)`) : warnings ? t(`${warnings} 個警告`, `${warnings} warning(s)`) : items ? t('沒有問題', 'No problems') : t('送出時自動檢查', 'Checked when you send')}
       tone={errors ? 'err' : warnings ? 'warn' : ''}
@@ -1112,6 +1115,9 @@ export function RoleSettings({
   onDryRun,
   runId,
   before,
+  found,
+  error,
+  onErrorClose,
 }: {
   draft: RoleDraft;
   providers: ProviderInfo[];
@@ -1135,6 +1141,11 @@ export function RoleSettings({
   runId?: string;
   /** The user's own setup, while another flow is on: "Custom" brings it back. */
   before?: Setup;
+  /** What the check before sending found, when the window is opened for that: it opens at the part the first error is about. */
+  found?: PreflightItem[];
+  /** Why a change was not taken over, or what is to be fixed here. */
+  error?: string;
+  onErrorClose?: () => void;
 }) {
   const t = useT();
   const [presets, setPresets] = usePresets();
@@ -1148,8 +1159,16 @@ export function RoleSettings({
   const prefs = draft.assignment?.auto ?? DEFAULT_AUTO;
   const setPrefs = (patch: Partial<AutoAssignPrefs>) => set({ assignment: { mode: 'auto', auto: { ...prefs, ...patch } } });
   const preview = useAssignPreview(readOnly ? null : draft, providers);
-  // What 「立即預檢」 found, for the sections it is about.
-  const [checks, setChecks] = useState<PreflightItem[]>();
+  // What the check before sending or 「立即預檢」 found, for the sections it is about.
+  const [checks, setChecks] = useState(found);
+  useEffect(() => {
+    const first = found?.find((c) => c.level === 'error');
+    if (!first) return;
+    const part = first.area === 'provider' || first.area === 'model' ? 'roles' : first.area !== 'path' ? 'check' : draft.extraDirs?.some((d) => first.message.includes(d)) ? 'extra' : 'folder';
+    const el = document.querySelector(`.wf-modal [data-part="${part}"]`);
+    el?.querySelector<HTMLElement>('input, select, button')?.focus({ preventScroll: true });
+    el?.scrollIntoView({ block: 'start' });
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   // The default for sub-agents, to mark what differs from it.
   const usual = defaultDraft(providers).subagents;
   const subProviders = providers.filter((p) => (auto ? p.installed && p.auth.state === 'logged_in' : sub.allowed.includes(p.spec.id)));
@@ -1162,10 +1181,11 @@ export function RoleSettings({
       className="wf-modal"
       size="md"
       onClose={onClose}
-      returnFocus={() => document.querySelector<HTMLElement>('.composer :is(.wf-summary, .wf-folder, .wf-btn)')}
+      returnFocus={() => [...document.querySelectorAll<HTMLElement>('.composer :is(.wf-summary, .wf-folder, .wf-btn)')].find((e) => e.getClientRects().length)}
       title={notice || readOnly ? t('這段對話的設定', 'Settings of this conversation') : t('工作流設定', 'Workflow settings')}
       foot={
         <>
+          {error && <ErrorNote onClose={() => onErrorClose?.()}>{error}</ErrorNote>}
           {onApplyNow && (
             <button className="btn" onClick={onApplyNow} title={t('正在工作、且設定被你改過的角色會停下，用新設定在同一輪重新派發', 'Working agents whose role you changed stop and are re-dispatched in the same round with the new settings')}>
               {t('立即重新派發', 'Re-dispatch now')}
@@ -1203,7 +1223,7 @@ export function RoleSettings({
         )}
 
         {auto && (
-          <section className="sect">
+          <section className="sect" data-part="roles">
             <h4 className="sect-title">{t('自動指派偏好', 'Auto assignment')}</h4>
             <RadioList
               label={t('自動指派偏好', 'Auto assignment')}
@@ -1312,7 +1332,7 @@ export function RoleSettings({
           onChange={(v) => set({ ...(v.permission ? { permission: v.permission } : {}), ...(v.isolation !== undefined ? { isolation: v.isolation ? 'worktree' : 'none' } : {}) })}
         />
 
-        <section className="sect">
+        <section className="sect" data-part="folder">
           <h4 className="sect-title" id={folderTitle}>
             {t('工作資料夾', 'Working folder')}
           </h4>
@@ -1498,6 +1518,7 @@ function ExtraDirs({ dirs, disabled, canPick, onChange, checks }: { dirs: string
   };
   return (
     <FoldSect
+      part="extra"
       title={t('額外資料夾', 'Extra folders')}
       value={dirs.length ? t(`${dirs.length} 個`, `${dirs.length} folder(s)`) : t('沒有', 'None')}
       changed={dirs.length > 0}

@@ -42,6 +42,13 @@ test('RunStore.summary 帶出等待的種類：問題、核准（工作流仍在
   assert.equal(RunStore.summary(run({})).cwd, 'C:\\p');
 });
 
+test('RunStore.summary 帶出還沒結束的背景程序有幾個；沒有就沒有這一欄（重新啟動時發現已經不在的也不算）', () => {
+  const run = (...processes) => RunStore.summary({ id: 'r', config: { title: 't', cwd: '/p' }, status: 'completed', createdAt: 1, updatedAt: 2, agents: {}, processes });
+  assert.equal(run({ pid: 1 }, { pid: 2, alive: true }, { pid: 3, alive: false }, { pid: 4, alive: false, endedAt: 5 }).processes, 2);
+  assert.ok(!('processes' in run({ pid: 4, alive: false, endedAt: 5 })));
+  assert.ok(!('processes' in run()));
+});
+
 const spec = (id) => ({ id, name: id, command: id, run: { args: [] }, output: 'text' });
 function setup(o = {}) {
   // `dir`: the same data folder again (Aivenue restarted).
@@ -3109,6 +3116,30 @@ test('自動指派：檢查完確定沒有任何供應商登入時，預檢與�
   assert.deepEqual(ready.waited, []);
 });
 
+test('執行中換成「標準」：工作流留下標記，之後開始的實作者會先寫自己的簡短計畫；換掉時標記也拿掉，只給一部分的階段設定不動其他欄位', async () => {
+  const { orch, cwd } = setup();
+  let prompt = '';
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, opts) => {
+        prompt = opts.prompt;
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const own = { ...config(cwd, { verify: undefined }) };
+  const run = orch.start({ ...own, plan: { ...own.plan, enabled: false }, implement: { ...own.implement, maxRounds: 4, humanGate: false } });
+  // Before the implementer starts.
+  orch.updateConfig(run.id, { implement: { maxRounds: 2 }, subagents: { enabled: false }, flow: 'standard', preset: '' });
+  assert.equal((await settle(orch, run.id)).status, 'completed');
+  assert.match(prompt, /There is no planning stage in this workflow\. Before you change any file, write a short plan of your own/);
+  assert.deepEqual([run.config.flow, run.config.preset, run.config.implement.maxRounds, run.config.implement.author], ['standard', '', 2, own.implement.author]);
+  orch.updateConfig(run.id, { permission: 'ask' });
+  assert.equal(run.config.flow, 'standard', 'another change leaves it');
+  orch.updateConfig(run.id, { flow: null, preset: null });
+  assert.ok(!('flow' in JSON.parse(JSON.stringify(run.config))) && !('preset' in JSON.parse(JSON.stringify(run.config))));
+});
+
 test('安全檢查只在開始前設定：執行中的設定更新即使帶了 securityReview 也不改變，審查者照開始時的設定', async () => {
   for (const startOn of [false, true]) {
     const { orch, cwd } = setup({ securityAudit: () => SKILL });
@@ -3619,6 +3650,32 @@ test('使用者原文跨對話（替身流程）：三段續接、兩次壓縮�
   const all = String(replies.shift());
   assert.ok(all.indexOf('EARLYRULE') < all.indexOf('ADDREQ') && all.indexOf('ADDREQ') < all.indexOf('REVOKE'));
   assert.match(all, /TAILRULE keep the CLI flag --legacy working\./);
+});
+
+test('編輯後重新送出的訊息，之後的訊息讀到的是改過的那一句；照原樣重新送出的，仍寫明是誰寫的', async () => {
+  const { orch, cwd } = setup();
+  const prompts = [];
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => {
+        prompts.push(a.prompt);
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const cfg = (goal, extra = {}) => config(cwd, { goal, userText: goal, verify: undefined, plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false }, ...extra });
+  const old = await settle(orch, orch.start(cfg('Use a RED table')).id);
+  // As the page does it: the edited text, with the settings the message was sent with.
+  const edited = await settle(orch, await orch.editAndResend(old.id, 'Use a BLUE table', old.config));
+  await settle(orch, orch.start(cfg('Now the footer', { continueFrom: edited.id })).id);
+  assert.match(prompts.at(-1), /THE USER'S EARLIER MESSAGES[\s\S]*Use a BLUE table/);
+  assert.doesNotMatch(prompts.at(-1), /a RED table/);
+  // Words Aivenue wrote for the user ("allow and continue"): sent again as they are, they still are; edited, the user's own.
+  const byAivenue = await settle(orch, orch.start(cfg('I now allow the push', { userTextNote: 'written by Aivenue' })).id);
+  const again = await settle(orch, await orch.editAndResend(byAivenue.id, 'I now allow the push', byAivenue.config));
+  assert.deepEqual([again.config.userText, again.config.userTextNote], ['I now allow the push', 'written by Aivenue']);
+  const changed = await settle(orch, await orch.editAndResend(again.id, 'Push to the fork', again.config));
+  assert.deepEqual([changed.config.userText, changed.config.userTextNote], ['Push to the fork', undefined]);
 });
 
 test('使用者原文超出預算：明確標示續接資訊不完整、列出省略的訊息與讀取方式；壓縮者不會被告知未放入的內容已逐字保留', async () => {
@@ -5524,6 +5581,46 @@ test('對外動作等你核准時 agent 不等了：呼叫立刻結束，不算�
   assert.equal(r.log.filter((l) => l.text.startsWith('你拒絕了')).length, 1);
 });
 
+test('「這次對話都允許」說的範圍就是它真正放行的：對外動作是那一種，指令是那個程式，串接的指令只有同一行，其他是那個工具；沒說到的照樣問', async () => {
+  const { orch, cwd } = setup();
+  const seen = [];
+  const outside = (kind, target = 'one') => ['confirm_external_action', { kind, target, details: 'd' }];
+  const bash = (command) => ['approval_prompt', { tool_name: 'Bash', input: { command } }];
+  // Each: allowed for good, then what that covers, then what it does not.
+  const steps = [
+    [outside('git push'), outside('push', 'two'), outside('comment')],
+    [outside('other'), outside('other', 'two'), outside('deploy')],
+    [outside('send email'), outside('send email', 'two'), outside('send money')],
+    [bash('npm test'), bash('npm run build'), bash('npx tsc')],
+    [bash('cd app && npm test'), bash('cd app && npm test'), bash('cd app && npm publish')],
+    [bash('/home/someone/with/a/long/path/to/a/script.sh --all'), bash('/home/someone/with/a/long/path/to/a/script.sh'), bash('/home/someone/else.sh')],
+    [['approval_prompt', { tool_name: 'Write', input: { file_path: 'a.txt' } }], ['approval_prompt', { tool_name: 'Write', input: { file_path: 'b.txt' } }], ['approval_prompt', { tool_name: 'WebFetch', input: { url: 'https://example.com' } }]],
+  ];
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret) => {
+        const run = [...o.runs.values()].at(-1);
+        for (const [first, covered, not] of steps) {
+          const a = o.callTool(secret, ...first);
+          const card = await until(() => run.approvals?.[0]);
+          o.approve(run.id, card.id, 'always');
+          await a;
+          const went = await orSoon(o.callTool(secret, ...covered), 1000);
+          const b = o.callTool(secret, ...not);
+          const asks = await until(() => run.approvals[0]);
+          o.approve(run.id, asks.id, 'deny');
+          await b;
+          seen.push([card.always, /approved|allow/.test(went)]);
+        }
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const r = await settle(orch, orch.start(withSubs(cwd, { permission: 'ask' })).id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual(seen, [['推送', true], ['其他對外動作', true], ['send email', true], ['npm', true], ['同一行指令', true], ['…th/a/long/path/to/a/script.sh', true], ['Write', true]]);
+});
+
 test('手動核准的指令、派出子 agent、向其他角色提問，agent 不等了：什麼都不做，也不算拒絕；之後的「允許」讓同一個要求直接通過一次，「拒絕」只收掉卡片', async () => {
   const { orch, cwd } = setup({ ids: roleIds });
   const got = {};
@@ -5833,7 +5930,7 @@ test('等你核准時 Aivenue 重新啟動：對外動作的卡片還在也按�
     });
     const run = orch.runs.get(id);
     const push = saved.approvals.find((a) => a.external)?.id;
-    assert.deepEqual(run.approvals.map((a) => [a.id, a.abandoned]), push ? [[push, true]] : [], then);
+    assert.deepEqual(run.approvals.map((a) => [a.id, a.abandoned, a.always]), push ? [[push, true, '推送']] : [], then);
     if (then === 'message' || then === 'edited') {
       const next = await settle(orch, then === 'message' ? orch.start(withSubs(first.cwd, { continueFrom: id })).id : await orch.editAndResend(id, 'another goal'));
       assert.equal(next.status, 'completed', next.error);

@@ -3,7 +3,7 @@ import { Ban } from 'lucide-react';
 import { Ico } from '../icons';
 import type { DeniedAction, ProviderInfo, WorkflowRun } from '../../../core/src/types';
 import { hub } from '../api';
-import { navigate } from '../App';
+import { goOn, pageNow } from '../App';
 import { useT } from '../i18n';
 import { providerName } from '../util';
 import { Fold } from './Kit';
@@ -54,11 +54,12 @@ export function DeniedActions({ run, providers }: { run: WorkflowRun; providers:
         ? t('你允許時 agent 已經沒有在等，之後也沒有再要求', 'No agent waited any more when you allowed it, and none asked again')
         : t('你拒絕了', 'You denied it');
   const go = (d: DeniedAction) => {
+    const from = pageNow();
     setBusy(d.id);
     setError(undefined);
     hub
       .call<string>('workflows.continueDenied', { id: run.id, deniedId: d.id })
-      .then((newId) => navigate(`run/${newId}`))
+      .then((newId) => goOn(from, newId))
       .catch((e) => setError((e as Error).message))
       .finally(() => setBusy(undefined));
   };

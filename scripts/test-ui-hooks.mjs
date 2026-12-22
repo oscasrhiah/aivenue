@@ -113,6 +113,20 @@ test('另一個視窗刪除對話：已開著這段對話的頁面清掉它並�
   assert.deepEqual(globalThis.hookStates[2], []);
 });
 
+test('開啟對話時分得出還在載入和找不到：載入中是 undefined，沒有這段對話是 null；連線斷掉再連上時重新讀，讀到了就有', async () => {
+  const runs = {};
+  const { api, sockets } = standInHub(runs);
+  api.useWorkflow('r9');
+  for (const f of globalThis.hookEffects.splice(0)) f();
+  assert.equal(globalThis.hookStates[0], undefined);
+  await tick();
+  assert.equal(globalThis.hookStates[0], null);
+  runs.r9 = { id: 'r9', config: { title: 'back' } };
+  sockets.at(-1).onopen();
+  await tick();
+  assert.equal(globalThis.hookStates[0]?.id, 'r9');
+});
+
 test('對話第一則的紀錄讀不出來：清單的標題用讀得到的那一則；整段都讀不出來才寫紀錄損壞', () => {
   const { api } = standInHub({});
   const w = (id, over) => ({ id, threadId: 'a', title: id, status: 'completed', createdAt: 1, updatedAt: 1, cwd: '', ...over });
@@ -128,6 +142,13 @@ test('刪除對話前要說的隔離副本：對話裡任何一則還沒處理�
   const w = (id, threadId, createdAt, o = {}) => ({ id, threadId, title: id, status: 'completed', createdAt, updatedAt: createdAt, cwd: 'C:/p', ...o });
   const threads = api.groupThreads([w('a1', 'a1', 1, { copyLeft: true }), w('a2', 'a1', 2), w('b1', 'b1', 3), w('c1', 'c1', 4, { copyLeft: true, replacedBy: 'c2' }), w('c2', 'c1', 5)]);
   assert.deepEqual(threads.map((x) => [x.ids.join(), x.copyLeft]), [['c1,c2', true], ['b1', false], ['a1,a2', true]]);
+});
+
+test('刪除對話前要說的背景程序：對話裡每一則還在執行的都加進來，包括編輯後被取代的那一則', () => {
+  const { api } = standInHub({});
+  const w = (id, threadId, createdAt, o = {}) => ({ id, threadId, title: id, status: 'completed', createdAt, updatedAt: createdAt, cwd: 'C:/p', ...o });
+  const threads = api.groupThreads([w('a1', 'a1', 1, { processes: 2 }), w('a2', 'a1', 2), w('b1', 'b1', 3), w('c1', 'c1', 4, { processes: 1, replacedBy: 'c2' }), w('c2', 'c1', 5, { processes: 1 })]);
+  assert.deepEqual(threads.map((x) => [x.ids.join(), x.processes]), [['c1,c2', 2], ['b1', 0], ['a1,a2', 2]]);
 });
 
 test('用量與額度整個頁面只要一次：開哪一段對話都不會再向背景服務要（也就不會再問供應商），之後照推送更新；自動指派的預覽只在額度變了才重算', async () => {
