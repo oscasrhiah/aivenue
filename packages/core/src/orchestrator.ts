@@ -107,7 +107,7 @@ import { CliPool } from './cliPool';
 import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneLine, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexCalls, codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
-import { applyWorktree, createWorktree, gitStamp, keepWorktree, lineEnds, noFilters, removeWorktree, safeGit } from './worktree';
+import { applyWorktree, createWorktree, fromKept, gitStamp, keepWorktree, lineEnds, noFilters, removeWorktree, safeGit } from './worktree';
 import { deleteNulFile, isNulFile } from './nulFiles';
 import * as P from './prompts';
 import { advisorPairing } from './advisorPairing';
@@ -754,6 +754,11 @@ export class Orchestrator {
     const running = order.filter((k) => run.stages[k]?.status === 'running');
     // Several "running" (a re-plan after an earlier implementation): the one whose newest round started last.
     let stage = running.sort((a, b) => this.lastStart(run, b) - this.lastStart(run, a))[0] ?? order.find((k) => run.stages[k]?.status === 'pending');
+    // Its work went with the isolated copy the user discarded: it is done again, whatever was found about it.
+    if (stage && stage !== 'plan' && run.worktree?.state === 'discarded' && run.stages.implement.rounds.length) {
+      if (!run.stages.implement.rounds.at(-1)!.review) run.stages.implement.rounds.pop();
+      return { stage: 'implement', entry: afterRestart({}) };
+    }
     if (!stage) return order.includes('verify') ? { stage: 'verify' } : undefined;
     if (stage === 'verify') {
       const st = run.stages.verify!;
@@ -809,6 +814,7 @@ export class Orchestrator {
     if (!run) throw new Error(L('找不到工作流', 'Workflow not found'));
     const stopped = this.stoppedStage(run);
     if ((run.status !== 'interrupted' && !stopped) || this.executions.has(id)) throw new Error(L('只有已中斷或已停止的工作流可以接續', 'Only an interrupted or stopped workflow can be resumed'));
+    this.assertCopyFree(id);
     if (stopped) {
       // Back to how an interruption leaves it: the stage it stopped in was running, the later ones still to come.
       for (const k of ['plan', 'implement', 'verify'] as const) {
@@ -3657,17 +3663,23 @@ export class Orchestrator {
     if (others) await others;
     // Git config as it was before any agent ran; describeChanges only runs git while it is unchanged.
     this.gitStamps.set(run.id, gitStamp(run.config.cwd));
-    if (run.config.isolation === 'worktree' && !run.worktree) {
+    // Resumed after its copy was discarded or kept: it goes on in a new one, not straight in the project.
+    const left = run.worktree?.state === 'discarded' || run.worktree?.state === 'kept' ? run.worktree : undefined;
+    const lost = left?.state === 'discarded';
+    if (run.config.isolation === 'worktree' && (!run.worktree || left)) {
       try {
-        const wt = await createWorktree(run.config.cwd, this.d.dataDir, run.id);
+        const wt = left?.state === 'kept' ? await fromKept(left, `${run.id}-${(run.resumes ?? 0) + 1}`) : await createWorktree(run.config.cwd, this.d.dataDir, run.id);
         run.worktree = { path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, filters: wt.filters, origCwd: run.config.cwd, cwd: wt.cwd, state: 'active' };
         run.config.cwd = wt.cwd;
+        // (A CLI finds its conversations by folder, and one of the discarded copy knows files that are gone.)
+        if (left) for (const st of Object.values(run.stages)) if (st) st.authorSessionId = st.reviewerSessionId = undefined;
         this.gitStamps.set(run.id, gitStamp(wt.cwd));
         this.log(run, L(`隔離模式：agent 在隔離副本中工作，分支 ${wt.branch}，完成後由你決定是否套用`, `Isolation: agents work in an isolated copy on branch ${wt.branch}; you decide whether to apply it afterwards`), 'info', true);
       } catch (e) {
         run.status = 'failed';
         run.error = (e as Error).message;
         run.endedAt = now();
+        for (const st of Object.values(run.stages)) if (st?.status === 'running') st.status = 'failed';
         this.aborts.delete(run.id);
         this.log(run, run.error, 'error', true);
         this.touch(run);
@@ -3675,11 +3687,16 @@ export class Orchestrator {
         return;
       }
     }
-    this.baselines.set(run.id, this.startFiles(run, !!(from ?? held)));
+    // (In a new copy: what is there now is the start its changes are compared with.)
+    const goesOn = !!(from ?? held) && !left;
+    if (lost) for (const st of run.steps) st.status = 'pending';
+    this.baselines.set(run.id, this.startFiles(run, goesOn));
     // Beside the rest of the start; done before an agent can change anything.
-    const recorded = run.config.dryRun && !(from ?? held) ? undefined : this.recordStart(run, !!(from ?? held));
+    const recorded = run.config.dryRun && !(from ?? held) ? undefined : this.recordStart(run, goesOn);
     try {
       if (held) from = await this.heldUntilReset(run, held);
+      const entry = from?.entry;
+      if (lost && entry) from = { ...from!, entry: { ...entry, prompt: (alone) => `${entry.prompt(alone)}\n\n${P.copyDiscarded()}` } };
       if (run.config.attachments?.length && !from) {
         const { attachments, warnings } = await this.d.attachments.prepare(run.config.attachments);
         run.config.attachments = attachments;

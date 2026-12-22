@@ -7705,6 +7705,63 @@ test('隔離副本停止後先套用、再接續：之後看差異和還原都�
   assert.deepEqual(['a.txt', 'b.txt', 'n.txt'].map((f) => fs.existsSync(path.join(cwd, f)) && fs.readFileSync(path.join(cwd, f), 'utf8')), ['a\n', 'b\n', false]);
 });
 
+test('隔離副本捨棄或保留之後接續：在新的副本裡做，不會直接動專案；捨棄後會告訴 agent 先前的改動不在了，保留的分支不會被動到；正在套用時不能接續', async () => {
+  for (const action of ['discard', 'keep']) {
+    const { orch, cwd } = setup();
+    const git = gitProject(cwd);
+    const where = [];
+    let wrote;
+    const ready = new Promise((res) => (wrote = res));
+    fakeAgents(orch, {
+      executor: [
+        async (_o, _s, a) => {
+          fs.writeFileSync(path.join(a.cwd, 'one.txt'), '1');
+          wrote();
+          return cutOff(a, 's1');
+        },
+        async (o, secret, a) => {
+          where.push({ cwd: a.cwd, one: fs.existsSync(path.join(a.cwd, 'one.txt')), told: /discarded the isolated copy/.test(a.prompt) });
+          fs.writeFileSync(path.join(a.cwd, 'two.txt'), '2');
+          await o.callTool(secret, 'submit_work', { summary: 'done' });
+        },
+      ],
+    });
+    const id = orch.start(config(cwd, { ...withoutPlan, isolation: 'worktree' })).id;
+    await ready;
+    orch.cancel(id);
+    const kept = { ...(await finished(orch, id)).worktree };
+    const handled = orch.worktreeAction(id, action);
+    assert.throws(() => orch.resumeInterrupted(id), /正在處理|being handled/);
+    await handled;
+    orch.resumeInterrupted(id);
+    const r = await finished(orch, id);
+    assert.equal(r.status, 'completed', r.error);
+    assert.equal(r.worktree.state, 'active');
+    assert.deepEqual([fs.existsSync(path.join(cwd, 'one.txt')), fs.existsSync(path.join(cwd, 'two.txt'))], [false, false], action);
+    assert.deepEqual(where, [{ cwd: r.worktree.cwd, one: action === 'keep', told: action === 'discard' }]);
+    // What 「看差異」 and 「套用」 bring: with a kept result all of it, with a discarded one only the new work.
+    assert.deepEqual((await orch.copyChanges(id)).map((f) => f.path).sort(), action === 'keep' ? ['one.txt', 'two.txt'] : ['two.txt']);
+    assert.deepEqual(r.outputs.map((f) => f.path), ['two.txt']);
+    await orch.worktreeAction(id, 'discard');
+    assert.equal(git('branch', '--list', kept.branch).trim() !== '', action === 'keep', 'the kept branch stays');
+  }
+  // No copy can be made any more: it says so, and works nowhere.
+  const { orch, cwd } = setup();
+  gitProject(cwd);
+  let ran = 0;
+  fakeAgents(orch, { executor: [async (_o, _s, a) => (ran++, cutOff(a, 's1'))] });
+  const id = orch.start(config(cwd, { ...withoutPlan, isolation: 'worktree' })).id;
+  await until(() => ran);
+  orch.cancel(id);
+  await finished(orch, id);
+  await orch.worktreeAction(id, 'discard');
+  fs.rmSync(path.join(cwd, '.git'), { recursive: true, force: true });
+  orch.resumeInterrupted(id);
+  const r = await finished(orch, id);
+  assert.deepEqual([r.status, ran], ['failed', 1]);
+  assert.match(r.error, /git/);
+});
+
 test('Aivenue 關閉時中斷的工作流也能還原，並說明不確定之後有沒有再改過；還原後接續，檔案清單照算；同一段時間在同一個資料夾工作的另一個對話會說出來', async () => {
   const first = setup();
   gitFolder(first.cwd, { 'a.txt': 'a\n' });

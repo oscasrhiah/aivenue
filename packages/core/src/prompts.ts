@@ -547,6 +547,11 @@ export function resumeAfterRestartPrompt(o: { submitted?: string; revise?: strin
     .join('\n\n');
 }
 
+/** Resumed after the user discarded the isolated copy. */
+export function copyDiscarded(): string {
+  return 'The user discarded the isolated copy. This is a new copy of the project, WITHOUT any change this workflow had made: do the work again here.';
+}
+
 /** After an agent's conversation was compacted: its understanding goes to every other agent too. */
 export function checkpointRequest(): string {
   return 'Your conversation was just compacted. Before you go on, call the Aivenue tool `post_note` {kind: "fact", text: "CHECKPOINT — …"} with one or two paragraphs: what you are working on, what is done and verified, what you learned (where things live, causes of failures, what did not work) and what comes next. Every other agent reads it, and it survives further compactions.';
