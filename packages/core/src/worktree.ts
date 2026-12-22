@@ -425,15 +425,17 @@ export const removeWorktree = (wt: Pick<Worktree, 'repo' | 'path' | 'branch'>) =
  * Takes the copies away that are stored under a workflow's id and that its record does not know: closed while one was
  * being made (`cwd`: the project), or the record is damaged or deleted. One that still is a copy goes with its branch;
  * of one dealt with before only the folder is left, and a branch that was kept stays (as that of `known`, the one on
- * record). The copy's own link says whose it is where `cwd` does not; an agent could have changed that, so all git does
- * there is to forget this one copy and its branch. False: a program has something in them open.
+ * record). `unused`: only those nobody worked in. The copy's own link says whose it is where `cwd` does not; an agent
+ * could have changed that, so all git does there is to forget this one copy and its branch. False: a program has
+ * something in them open.
  */
-export async function removeLeftCopies(dataDir: string, runId: string, o: { cwd?: string; known?: string } = {}): Promise<boolean> {
+export async function removeLeftCopies(dataDir: string, runId: string, o: { cwd?: string; known?: string; unused?: boolean } = {}): Promise<boolean> {
   const project = o.cwd && (await git(o.cwd, ['rev-parse', '--show-toplevel']).catch(() => undefined));
   let gone = true;
   for (const wtPath of copiesOf(dataDir, runId)) {
     const wt = { repo: project || linkedRepo(wtPath) || path.dirname(wtPath), path: wtPath, branch: branchOf(path.basename(wtPath)) };
-    if (!(await (isCopy(wtPath) && wtPath !== o.known ? removeWorktree(wt) : removeFolder(wt)))) gone = false;
+    const unused = isCopy(wtPath) && wtPath !== o.known;
+    if ((unused || !o.unused) && !(await (unused ? removeWorktree(wt) : removeFolder(wt)))) gone = false;
   }
   return gone;
 }

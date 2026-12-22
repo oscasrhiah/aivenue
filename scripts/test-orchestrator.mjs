@@ -6741,9 +6741,11 @@ test('存檔失敗也不會弄丟對話：run.json 不見了但備份還在，�
     nfs.renameSync = renameSync;
     await again.orch.delete([first.id]);
     assert.deepEqual([fs.existsSync(folder), again.orch.summaries()], [false, []]);
-    // What an earlier one could not remove any more is removed at the next start, and never listed.
+    // What an earlier one could not remove any more is removed after the next start, and never listed.
     fs.mkdirSync(path.join(folder, '..', `.deleted-${first.id}`, 'events'), { recursive: true });
-    assert.deepEqual(setup({ dir: first.dir }).orch.summaries(), []);
+    const later = setup({ dir: first.dir }).orch;
+    assert.deepEqual(later.summaries(), []);
+    await later.sweep();
     assert.deepEqual(fs.readdirSync(path.dirname(folder)), []);
   } finally {
     nfs.renameSync = renameSync;
@@ -9743,8 +9745,8 @@ test('保留後那個資料夾還有程式開著，接著接續、再刪除整�
 });
 
 test('保留的分支合併之後再接續：從專案現在的樣子做起，分支刪掉了也一樣，套用只帶進新的變更；副本被手動刪掉的，在新的副本重做並告訴 agent；新的副本建立不了就停在原處，可以再按一次接續', async () => {
-  for (const how of ['merged', 'merged, branch deleted', 'copy deleted by hand', 'no repository for a moment']) {
-    const { orch, cwd } = setup();
+  for (const how of ['merged', 'merged, branch deleted', 'copy deleted by hand', 'link deleted', 'no repository for a moment']) {
+    const { orch, cwd, dir } = setup();
     const git = gitProject(cwd);
     const seen = [];
     let wrote;
@@ -9768,6 +9770,7 @@ test('保留的分支合併之後再接續：從專案現在的樣子做起，�
       git('merge', '-q', '--no-edit', branch);
       if (how.endsWith('deleted')) git('branch', '-d', branch);
     } else if (how === 'copy deleted by hand') fs.rmSync(first, { recursive: true, force: true });
+    else if (how === 'link deleted') fs.rmSync(path.join(first, '.git'), { force: true });
     else {
       await orch.worktreeAction(id, 'keep');
       fs.renameSync(path.join(cwd, '.git'), path.join(cwd, 'away'));
@@ -9779,12 +9782,23 @@ test('保留的分支合併之後再接續：從專案現在的樣子做起，�
     orch.resumeInterrupted(id);
     const r = await finished(orch, id);
     assert.equal(r.status, 'completed', `${how}: ${r.error}`);
-    assert.deepEqual(seen, [[`${id}-2`, how !== 'copy deleted by hand', how === 'copy deleted by hand']], how);
-    if (how === 'copy deleted by hand') assert.ok(r.log.some((l) => /隔離副本已經不完整/.test(l.text)));
+    const anew = how === 'copy deleted by hand' || how === 'link deleted';
+    assert.deepEqual(seen, [[`${id}-2`, !anew, anew]], how);
+    if (anew) assert.ok(r.log.some((l) => /隔離副本已經不完整/.test(l.text) && l.text.includes(first) === (how === 'link deleted')));
     assert.match(await orch.worktreeAction(id, 'apply'), /已套用到你的專案/);
     // (Git merged with this computer's line ends.)
-    assert.equal(fs.readFileSync(path.join(cwd, 'one.txt'), 'utf8').replace(/\r/g, ''), how === 'copy deleted by hand' ? '2\n' : '1\n2\n', how);
-    assert.deepEqual(copiesIn(git), [], how);
+    assert.equal(fs.readFileSync(path.join(cwd, 'one.txt'), 'utf8').replace(/\r/g, ''), anew ? '2\n' : '1\n2\n', how);
+    if (how !== 'link deleted') {
+      assert.deepEqual(copiesIn(git), anew ? [id] : [], how);
+      continue;
+    }
+    // What an agent had made in a copy whose link is gone is still there to be fetched, until the chat is deleted.
+    orch.suspendAll();
+    const { orch: later } = setup({ dir });
+    await later.sweep();
+    assert.equal(fs.readFileSync(path.join(first, 'one.txt'), 'utf8'), '1\n');
+    await later.delete(id);
+    assert.deepEqual([fs.existsSync(first), copiesIn(git)], [false, []]);
   }
 });
 

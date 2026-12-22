@@ -833,10 +833,11 @@ export class Orchestrator {
     if ((run.status !== 'interrupted' && !stopped) || this.executions.has(id)) throw new Error(L('只有已中斷或已停止的工作流可以接續', 'Only an interrupted or stopped workflow can be resumed'));
     this.assertCopyFree(id);
     if (run.worktree?.state === 'active' && !isCopy(run.worktree.path)) {
-      // Deleted in part, or by hand: what is done in it could never be applied or kept.
+      // Deleted in part, or without its link: what is done in it could never be applied or kept. What it holds stays where it is.
+      const at = run.worktree.path;
       run.config.cwd = run.worktree.origCwd;
       run.worktree = { ...run.worktree, state: 'discarded' };
-      this.log(run, L('隔離副本已經不完整（例如刪除到一半），所以改在新的隔離副本裡重做', 'The isolated copy is not whole any more (deleted halfway, for example), so the work is done again in a new one'), 'warn', true);
+      this.log(run, L(`隔離副本已經不完整（例如刪除到一半），所以改在新的隔離副本裡重做${fs.existsSync(at) ? `。原本的資料夾留到你刪除這段對話為止：${at}` : ''}`, `The isolated copy is not whole any more (deleted halfway, for example), so the work is done again in a new one${fs.existsSync(at) ? `. The old folder stays until you delete this chat: ${at}` : ''}`), 'warn', true);
     }
     if (stopped) {
       // Back to how an interruption leaves it: the stage it stopped in was running, the later ones still to come.
@@ -2252,7 +2253,8 @@ export class Orchestrator {
   /** What is left of deleted conversations and of isolated copies dealt with: Aivenue was closed meanwhile, or a program had something of it open. */
   private async sweep(): Promise<void> {
     for (const id of this.d.store.putAwayBefore()) this.d.store.clear(id, await removeLeftCopies(this.d.dataDir, id));
-    for (const { id, worktree: wt } of [...this.runs.values()]) if (wt && wt.state !== 'active' && !this.executions.has(id) && fs.existsSync(wt.path)) await (wt.state === 'kept' ? removeFolder(wt) : removeWorktree(wt));
+    // (`at`: the user dealt with it. Without, it was found not to be whole, and may hold work.)
+    for (const { id, worktree: wt } of [...this.runs.values()]) if (wt?.at && !this.executions.has(id) && fs.existsSync(wt.path)) await (wt.state === 'kept' ? removeFolder(wt) : removeWorktree(wt));
   }
 
   /**
@@ -3840,9 +3842,8 @@ export class Orchestrator {
     if (run.config.isolation === 'worktree' && (!run.worktree || left)) {
       try {
         const again = !!(from ?? held);
-        if (lost) await removeWorktree(left!);
-        // Closed while one was being made: nobody worked in it, and it is made anew.
-        if (left || (again && copyUnfinished(run))) await removeLeftCopies(this.d.dataDir, run.id, { cwd: run.config.cwd, known: left?.path });
+        // Closed while one was being made: it is made anew.
+        if (left || (again && copyUnfinished(run))) await removeLeftCopies(this.d.dataDir, run.id, { cwd: run.config.cwd, known: left?.path, unused: true });
         const name = again ? await nextCopy(run.config.cwd, this.d.dataDir, run.id, left ? 2 : 1) : run.id;
         // (A kept result that was merged is in the project by now.)
         const wt = left?.state === 'kept' && (await keptApart(left)) ? await fromKept(left, name) : await createWorktree(run.config.cwd, this.d.dataDir, name);
