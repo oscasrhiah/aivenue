@@ -4280,9 +4280,9 @@ export class Orchestrator {
         if (basis) verification.fingerprint = basis;
         break;
       }
-      // The settings give the check to another one now, or to nobody.
+      // The settings give the check to another one now, or to nobody. (One the user stopped waits for their answer first.)
       const changed = () => this.askedOf(run, r.info) !== r.info.asked;
-      if (this.redispatch.delete(r.info.id) || changed()) return anew();
+      if (this.redispatch.delete(r.info.id) || !run.config.verify?.enabled || (changed() && !this.stoppedByUser.has(r.info.id))) return anew();
       tried.add(r.info.provider);
       const fallback = this.stoppedByUser.has(r.info.id) ? undefined : this.failoverTarget(run, 'review', new Set([...tried, run.config.implement.author.provider])) ?? this.failoverTarget(run, 'review', tried);
       if (fallback) {

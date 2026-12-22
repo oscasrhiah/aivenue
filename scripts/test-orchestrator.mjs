@@ -3183,6 +3183,36 @@ test('驗收者：在用量上限的問題換成別家，之後每次驗收都�
     assert.deepEqual([checks, r.stages.verify.rounds.length], [[['fake', undefined], [verifier.provider, verifier.model]], 1]);
   }
 
+  // One the user stopped waits for their answer, also when the settings give the check to another account meanwhile.
+  {
+    const { orch, cwd } = setup();
+    const checks = [];
+    fakeAgents(orch, { verifier: [async (_o, _s, a) => (checks.push(a.spec.id), stoppedTurn(a)), async (o, secret, a) => (checks.push(a.spec.id), void (await o.callTool(secret, 'submit_verification', verdict('met', true))))] });
+    const id = orch.start(config(cwd, { ...noPlan, implement: impl, verify: { enabled: true, by: 'independent', verifier: { provider: 'fake' } } })).id;
+    const r = orch.runs.get(id);
+    await until(() => checks.length);
+    orch.stopAgent(id, Object.values(r.agents).at(-1).id);
+    orch.updateConfig(id, { verify: { ...r.config.verify, verifier: { provider: 'fake2' } } });
+    await waitPending(orch, id);
+    assert.deepEqual(checks, ['fake']);
+    orch.decide(id, r.pending.id, 'retry');
+    assert.equal((await settle(orch, id)).status, 'completed', r.pending?.message);
+    assert.deepEqual(checks, ['fake', 'fake2']);
+  }
+
+  // Started again during the wait: the card can hand the check to another account, too, and that one keeps it.
+  for (const why of ['cli', 'cap']) {
+    const s = reopen(await checkWaits(why, 'planner'), { ids: ['fake', 'fake2', 'fake3'] });
+    s.orch.d.usage.cachedSummary = () => [{ providerId: 'fake', official: { updatedAt: Date.now(), windows: s.windows('fake') } }];
+    const checks = [];
+    fakeAgents(s.orch, { verifier: [async (o, secret, a) => (checks.push(a.spec.id), void (await o.callTool(secret, 'submit_verification', verdict('met', true))))] });
+    s.orch.autoResume();
+    await until(() => s.r.pending?.auto);
+    s.orch.decide(s.id, s.r.pending.id, 'switch:fake3');
+    assert.equal((await settle(s.orch, s.id)).status, 'completed', s.r.error);
+    assert.deepEqual([checks, s.r.config.verify.verifier, s.r.config.plan.author], [['fake3'], { provider: 'fake3' }, { provider: 'fake' }], why);
+  }
+
   // Automatic hand-over: every account is out of quota. The one that went in for the planner waits, though the settings
   // still name the planner; another planner in the settings ends that.
   for (const change of [false, true]) {
