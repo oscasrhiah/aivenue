@@ -312,6 +312,8 @@ function EarlierMessage({ run, before, providers, onImage }: { run: WorkflowRun;
       <Outputs run={run} onImage={onImage} />
       <DeniedActions run={run} providers={providers} />
       <OutsideChanges run={run} />
+      {/* (Its isolated copy may still wait to be applied, kept or discarded; then what became of it.) */}
+      <WorktreeCard run={run} />
     </div>
   );
 }
@@ -412,11 +414,20 @@ export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
   const [error, setError] = useState<string>();
   const providers = useProviders();
   const usage = useUsage();
-  const choose = (optionId: string, value = text) =>
+  // Decided: its card goes a moment later, and a second press until then would only be refused.
+  const [sending, setSending] = useState(false);
+  const choose = (optionId: string, value = text) => {
+    if (sending) return;
+    setSending(true);
+    setError(undefined);
     hub.call('workflows.decide', { id: run.id, decisionId: d.id, optionId, text: value }).then(
       () => answered(threadOf(run), d.id),
-      (e) => setError(e.message),
+      (e) => {
+        setError(e.message);
+        setSending(false);
+      },
     );
+  };
   // An option that takes a number (e.g. a new usage cap): its box opens beside the button, and takes the focus then
   // (not when the page is opened again with the number begun).
   const entering = begun?.picked;
@@ -439,11 +450,12 @@ export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
       <div className="row gap wrap">
         {d.options.map((o, i) =>
           o.id.startsWith('switch:') ? (
-            i === at && <SwitchChoices key="switch" options={switches} providers={providers} usage={usage} onChoose={choose} first={at === 0 && !d.auto} />
+            i === at && <SwitchChoices key="switch" options={switches} providers={providers} usage={usage} onChoose={choose} disabled={sending} first={at === 0 && !d.auto} />
           ) : o.input ? (
             <span key={o.id} className={cx('choice-input', entering === o.id && 'open')}>
               <button
                 className={cx('btn', i === 0 && !d.auto && 'primary', entering === o.id && 'active')}
+                disabled={sending}
                 onClick={() => {
                   setOpened(true);
                   keep({ picked: entering === o.id ? undefined : o.id, num: String(o.input!.value ?? '') });
@@ -458,20 +470,19 @@ export function Decision({ run, d }: { run: WorkflowRun; d: HumanDecision }) {
                     e.preventDefault();
                     const n = Number(num);
                     if (!(n >= o.input!.min && n <= o.input!.max)) return setError(t(`請輸入 ${o.input!.min} 到 ${o.input!.max}`, `Enter ${o.input!.min} to ${o.input!.max}`));
-                    setError(undefined);
                     choose(o.id, [num, text.trim()].filter(Boolean).join('\n'));
                   }}
                 >
                   <input type="number" className="choice-num" autoFocus={opened} min={o.input.min} max={o.input.max} value={num} onChange={(e) => keep({ num: e.target.value })} aria-label={o.label} />
                   {o.input.suffix && <span className="muted">{o.input.suffix}</span>}
-                  <button type="submit" className="btn primary">
+                  <button type="submit" className="btn primary" disabled={sending}>
                     {t('確定', 'OK')}
                   </button>
                 </form>
               )}
             </span>
           ) : (
-            <button key={o.id} className={cx('btn', i === 0 && !d.auto && 'primary', o.id === 'abort' && 'danger')} onClick={() => choose(o.id)}>
+            <button key={o.id} className={cx('btn', i === 0 && !d.auto && 'primary', o.id === 'abort' && 'danger')} disabled={sending} onClick={() => choose(o.id)}>
               {o.label}
             </button>
           ),
@@ -865,6 +876,13 @@ export function Composer({
   );
 }
 
+/** The cursor stands after what is written, in view, when the edit box opens. */
+const toEnd = (el: HTMLTextAreaElement | null) => {
+  if (!el) return;
+  el.setSelectionRange(el.value.length, el.value.length);
+  el.scrollTop = el.scrollHeight;
+};
+
 /**
  * The user's message, editable: saving stops this workflow if it still runs and re-sends the edited text
  * (same settings) as a new one; this one stays in history, linked to the new version. What is written in the edit box, and
@@ -942,6 +960,7 @@ function UserMessage({ run, text, active, config }: { run: WorkflowRun; text: st
   return (
     <div className="user-edit-box">
       <textarea
+        ref={toEnd}
         value={value}
         autoFocus={opened}
         rows={Math.min(12, Math.max(3, value.split('\n').length + 1))}
@@ -1244,6 +1263,8 @@ export function Chat({ id }: { id?: string }) {
         .map((s) => s.id)
     : [];
   const earlierKey = earlierIds.join(',');
+  // Opened by its link (or the way back): the messages after it are not on this page.
+  const newer = run ? summaries.filter((s) => (s.threadId ?? s.id) === threadKey && s.createdAt > run.createdAt && !s.replacedBy).sort((a, b) => b.createdAt - a.createdAt) : [];
   const [{ key: loadedKey, runs: earlier }, setEarlier] = useState<{ key: string; runs: WorkflowRun[] }>({ key: '', runs: [] });
   useEffect(() => {
     let live = true;
@@ -1262,6 +1283,7 @@ export function Chat({ id }: { id?: string }) {
   // whether the workflow is there: until an existing conversation is loaded it is not the new-chat page.
   const draftKey = id ? threadKey || id : NEW_CHAT;
   const sending = useUnsent(draftKey, (u) => !!u.sending);
+  const held = useUnsent(draftKey, (u) => u.held);
   const [lightbox, setLightbox] = useState<string>();
   const [agentMap, setAgentMap] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
@@ -1375,14 +1397,18 @@ export function Chat({ id }: { id?: string }) {
   const ownNew = useRef<Setup | undefined>(undefined);
   const ownKept = useUnsent(draftKey, (u) => u.own);
   const before = (run ? ownKept : ownNew.current) ?? settings.flowBefore;
-  const updateDraft = (d: RoleDraft, own?: RoleDraft) => {
+  /** Whether it was saved. */
+  const updateDraft = (d: RoleDraft, own?: RoleDraft): Promise<boolean> => {
     setError(undefined);
     setDraft(d);
     if (own) ownNew.current = forNewConversations(setupOf(own));
-    keepUnsent(NEW_CHAT, () => ({ settings: onceOnly(d) }));
+    keepUnsent(NEW_CHAT, () => ({ settings: onceOnly(d), picked: d }));
     // What is for one conversation only (whole-computer access, the security check, an independent review) is not kept
     // for new ones.
-    saveSettings({ draft: forNewConversations(d, settings.draft ?? ownNew.current), ...(own ? { flowBefore: ownNew.current } : {}) }).catch((e) => setError((e as Error).message));
+    return saveSettings({ draft: forNewConversations(d, settings.draft ?? ownNew.current), ...(own ? { flowBefore: ownNew.current } : {}) }).then(
+      () => true,
+      (e) => (setError((e as Error).message), false),
+    );
   };
 
   const active = !!run && (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human');
@@ -1408,12 +1434,12 @@ export function Chat({ id }: { id?: string }) {
   // Who automatic assignment would pick for the next message: a new one, or the follow-up of one that is over.
   const preview = useAssignPreview(active ? null : shown, providers);
   const changeSettings = (d: RoleDraft, own?: RoleDraft) => {
-    if (!run || !shown) return updateDraft(d, own);
+    if (!run || !shown) return void updateDraft(d, own);
     setError(undefined);
     const later = forNextMessage(d, run.config, active);
     // (Whole-computer access for the next message shows here only: it is not kept.)
     setNext(!active && d.permission === 'full' ? { ...later, permission: 'full' } : later);
-    keepUnsent(draftKey, () => ({ settings: later, ...(own ? { own: setupOf(own) } : {}) }));
+    keepUnsent(draftKey, () => ({ settings: later, picked: d, ...(own ? { own: setupOf(own) } : {}) }));
     const patch = active ? runChange(shown, d, run.config) : {};
     if (!Object.keys(patch).length) return;
     const change = { settings: Object.fromEntries(Object.keys(patch).map((k) => [k, d[k as keyof RoleDraft]])) };
@@ -1451,9 +1477,11 @@ export function Chat({ id }: { id?: string }) {
       .catch((e) => setError((e as Error).message));
   };
   // Found before sending, an error or a warning to ask about (another chat's workflow in the same folder): the user
-  // decides to send anyway or not yet. Leaving the page with the question open is "not yet".
+  // decides to send anyway or not yet. Leaving the page with the question open is "not yet"; so is changing the text, a
+  // file or a setting: "send anyway" would send what was checked, not what the page shows.
   const [pre, setPre] = useState<{ items: PreflightItem[]; decide: (go: boolean) => void }>();
-  useEffect(() => () => pre?.decide(false), [pre]);
+  const asked = useUnsent(draftKey, (u) => (pre ? u : undefined));
+  useEffect(() => () => pre?.decide(false), [pre, asked]);
   const here = useRef(true);
   useEffect(() => {
     here.current = true;
@@ -1522,15 +1550,20 @@ export function Chat({ id }: { id?: string }) {
       }, 50);
       return false;
     }
-    keepUnsent(draftKey, () => ({ sending: true }));
+    keepUnsent(draftKey, () => ({ sending: true, held: undefined }));
+    const was = unsentOf(draftKey);
+    // Not sent, and the user did not say so: what was written is kept, with the reason beside it.
+    const hold = (why: 'left' | 'changed', found: PreflightItem[]) => (keepUnsent(draftKey, () => ({ held: { why, found } })), false);
     try {
       const checks = await hub.call<PreflightItem[]>('workflows.preflight', { config }).catch(() => [] as PreflightItem[]);
-      if (checks.some((c) => c.level === 'error' || c.ask)) {
-        // The page was left while it was checked: nobody to ask, so it is not sent (what was written is kept).
-        if (!here.current) return false;
-        const go = await new Promise<boolean>((resolve) => setPre({ items: checks, decide: resolve }));
+      const found = checks.filter((c) => c.level === 'error' || c.ask);
+      // (With nothing to ask, what was written on meanwhile is the next message; the settings are this one's.)
+      if (found.length ? unsentOf(draftKey) !== was : unsentOf(draftKey).picked !== was.picked) return hold('changed', found);
+      if (found.length) {
+        // The page was left while it was checked: nobody to ask.
+        const go = here.current && (await new Promise<boolean>((resolve) => setPre({ items: checks, decide: resolve })));
         setPre(undefined);
-        if (!go) return false;
+        if (!go) return here.current ? false : hold('left', found);
       }
       const newId = await hub.call<string>('workflows.start', { config });
       keepUnsent(draftKey, () => ({ settings: undefined }));
@@ -1633,6 +1666,14 @@ export function Chat({ id }: { id?: string }) {
       )}
       {/* (While the settings window is open it stands there, not behind it.) */}
       {error && !rolesOpen && <ErrorNote onClose={() => setError(undefined)}>{error}</ErrorNote>}
+      {held && (
+        <ErrorNote onClose={() => keepUnsent(draftKey, () => ({ held: undefined }))}>
+          {held.why === 'left'
+            ? t('這則訊息還沒有送出：預檢發現以下問題，而你離開了這個頁面。', 'This message was not sent: the check found the problems below, and you had left this page.')
+            : t('這則訊息還沒有送出：預檢完成前，內容或設定改過了。要送出現在的內容，請再送一次。', 'This message was not sent: its text or settings changed before the check ended. Send it again to send it as it is now.')}
+          <PreflightList items={held.found} />
+        </ErrorNote>
+      )}
       {pre && (
         <div className={cx('note', pre.items.some((c) => c.level === 'error') ? 'err' : 'warn')} role="alert">
           <div>{t('送出前的預檢發現問題：', 'The check before sending found problems:')}</div>
@@ -1966,6 +2007,11 @@ export function Chat({ id }: { id?: string }) {
                     </div>
                   </div>
                 )}
+              {newer.length > 0 && !run.replacedBy && (
+                <div className="note small newer-msgs">
+                  {t(`這段對話後面還有 ${newer.length} 則訊息。`, newer.length > 1 ? `${newer.length} newer messages follow in this chat.` : 'A newer message follows in this chat.')} <a href={`#/run/${newer[0].id}`}>{t('前往最新的訊息', 'Go to the newest one')}</a>
+                </div>
+              )}
               {run.status === 'interrupted' && (
                 <div className="note warn">
                   {run.interruptedFrom === 'paused'
@@ -2044,14 +2090,16 @@ export function Chat({ id }: { id?: string }) {
             setRolesOpen(false);
             setError(undefined);
           }}
-          onReuse={() => {
+          onReuse={async () => {
+            const from = pageNow();
+            setRolesOpen(false);
             if (run) {
               const d = forNewConversations({ ...shown, cwd: run.worktree?.origCwd ?? run.config.cwd });
-              // The user's own setup for new conversations is kept when this one brings another flow.
-              updateDraft(d, draft && flowInUse(draft) === 'custom' && flowInUse(d) !== 'custom' ? draft : undefined);
+              // The user's own setup for new conversations is kept when this one brings another flow. Saved first: the
+              // new page starts with the settings there are when it opens.
+              if (!(await updateDraft(d, draft && flowInUse(draft) === 'custom' && flowInUse(d) !== 'custom' ? draft : undefined))) return;
             }
-            setRolesOpen(false);
-            navigate('new');
+            if (pageNow() === from) navigate('new');
           }}
         />
       )}

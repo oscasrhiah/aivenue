@@ -353,6 +353,7 @@ export function ProviderSelect({ value, providers, onChange, disabled }: { value
   return (
     <div className="role-pick">
       <select disabled={disabled} value={value?.provider ?? ''} onChange={(e) => onChange(e.target.value ? { provider: e.target.value } : null)}>
+        {!value && <option value="">{t('未選擇', 'Not set')}</option>}
         {/* (Not in the list any more: shown as such, or the browser would show the first one as chosen.) */}
         {value && !info && providers.length > 0 && <option value={value.provider}>{t(`${value.provider} · 已移除`, `${value.provider} · removed`)}</option>}
         {providers.map((p) => (

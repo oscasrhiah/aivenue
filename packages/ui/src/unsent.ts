@@ -5,7 +5,7 @@
  */
 import { useSyncExternalStore } from 'react';
 import type { Setup } from '../../core/src/flowMode';
-import type { Attachment, WorkflowConfig } from '../../core/src/types';
+import type { Attachment, PreflightItem, WorkflowConfig } from '../../core/src/types';
 
 /** A file in the message box. `preview`: a picture's address in this page, let go when the file leaves the box. */
 export type Pending = { key: string; name: string; size: number; status: 'uploading' | 'ready' | 'error'; att?: Attachment; preview?: string; error?: string };
@@ -21,6 +21,10 @@ export interface Unsent {
   answer?: { id: string; picked?: string; text?: string; num?: string };
   /** Settings chosen for this message that nothing else keeps (draftInit.ts): they come back with its text. */
   settings?: Partial<WorkflowConfig>;
+  /** The settings picked last: another object with each change, so a message being checked is not sent with those before it. */
+  picked?: object;
+  /** Why the last one was not sent, with what the check found: the page was left, or something changed before the check ended. */
+  held?: { why: 'left' | 'changed'; found: PreflightItem[] };
   /** The user's own setup before another flow was picked in this conversation. Stays when the message is sent. */
   own?: Setup;
   /** What the edit box of a message already sent holds, while it is open: kept under that message's own id. */

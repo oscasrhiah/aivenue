@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, GripVertical } from 'lucide-react';
 import type { ProviderUsage } from '../../../core/src/types';
-import { hub, useHostInfo, useProviders, useUsage } from '../api';
+import { hub, readUsage, useHostInfo, useProviders, useUsage } from '../api';
 import { ACCENTS, saveSettings, useAppSettings, useT } from '../i18n';
 import { cx, fmtTokens, modelLabel, providerColor, providerName } from '../util';
 import { Ico } from '../icons';
@@ -392,15 +392,14 @@ function UsageCard({ u, name, drag, caps }: { u: ProviderUsage; name: string; dr
 
 function UsagePane() {
   const t = useT();
-  const pushed = useUsage();
+  const usage = useUsage();
   const providers = useProviders();
-  const [fresh, setFresh] = useState<ProviderUsage[] | null>(null);
   const [loading, setLoading] = useState(false);
   // Opening the page (and every minute while it stays open) re-reads everything, including live quotas.
   const refresh = (all = false) => {
     setLoading(true);
     // The button re-checks everything (sign-in and model lists too); the timer only the usage.
-    Promise.all([hub.call<ProviderUsage[]>('usage.get', { refresh: true }).then(setFresh), all ? hub.call('providers.refresh', {}) : undefined])
+    Promise.all([readUsage(), all ? hub.call('providers.refresh', {}) : undefined])
       .catch(() => undefined)
       .finally(() => setLoading(false));
   };
@@ -409,8 +408,6 @@ function UsagePane() {
     const timer = setInterval(() => refresh(), 60000);
     return () => clearInterval(timer);
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
-  // Pushed updates (a run just finished) are newer than our last fetch.
-  const usage = fresh && (pushed[0]?.checkedAt ?? 0) <= (fresh[0]?.checkedAt ?? 0) ? fresh : pushed;
   const checkedAt = usage[0]?.checkedAt;
   // The cards follow the providers' order, and dragging them changes it (in Settings → Providers too).
   const ids = providers.map((p) => p.spec.id);

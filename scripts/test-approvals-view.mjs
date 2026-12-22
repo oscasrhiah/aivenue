@@ -76,9 +76,9 @@ test('agent 已經沒有在等的核准卡：寫明允許之後會怎樣，agent
   assert.doesNotMatch(html(inBatch), /推送：origin main/);
 });
 
-test('核准卡的「這次對話都允許」寫出涵蓋什麼；舊紀錄沒有這項的，照舊寫工具名稱', () => {
-  assert.match(html(run([], [card({ always: '推送' })])), /這次對話都允許「推送」/);
-  assert.match(html(run([], [card({})])), /這次對話都允許「對外動作」/);
+test('核准卡的「這則訊息都允許」寫出涵蓋什麼；舊紀錄沒有這項的，照舊寫工具名稱', () => {
+  assert.match(html(run([], [card({ always: '推送' })])), /這則訊息都允許「推送」/);
+  assert.match(html(run([], [card({})])), /這則訊息都允許「對外動作」/);
 });
 
 test('等額度重置的 agent：卡片寫等到幾點，不寫失敗、已暫停或啟動中，也不寫「改用其他供應商」；子 agent 那一列不轉圈；進度寫等到幾點，不算卡在你這裡；工作流暫停時照樣寫已暫停', () => {

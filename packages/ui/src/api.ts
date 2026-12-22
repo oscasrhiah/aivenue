@@ -234,6 +234,8 @@ const setUsage = (v: ProviderUsage[] | null) => {
   quotas = JSON.stringify(usage.map((u) => [u.providerId, u.limitHit?.at, u.official?.windows.map((w) => Math.round(w.usedPercent))]));
   usageListeners.forEach((l) => l());
 };
+/** Reads the usage and the quotas anew, for the whole page: the usage page and the lines beside the message box say the same. */
+export const readUsage = () => hub.call<ProviderUsage[]>('usage.get', { refresh: true }).then(setUsage);
 const askUsage = () => (asking ??= hub.call<ProviderUsage[]>('usage.get', { last: true }).then(setUsage, () => undefined).finally(() => (asking = undefined)));
 const watchUsage = (fn: () => void) => {
   usageListeners.add(fn);

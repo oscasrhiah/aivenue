@@ -52,7 +52,7 @@ export type SwitchOption = { id: string; label: string };
  * The "use … instead" options of a decision, one button per tool with what is left of its 5-hour, weekly… quotas.
  * A tool with several signed-in accounts gets one button that opens the menu of its accounts, each with its quotas.
  */
-export function SwitchChoices({ options, providers, usage, onChoose, first }: { options: SwitchOption[]; providers: ProviderInfo[]; usage: ProviderUsage[]; onChoose: (id: string) => void; first?: boolean }) {
+export function SwitchChoices({ options, providers, usage, onChoose, disabled, first }: { options: SwitchOption[]; providers: ProviderInfo[]; usage: ProviderUsage[]; onChoose: (id: string) => void; disabled?: boolean; first?: boolean }) {
   const groups = new Map<string, SwitchOption[]>();
   for (const o of options) {
     const tool = toolOf(o.id.slice(7));
@@ -61,13 +61,13 @@ export function SwitchChoices({ options, providers, usage, onChoose, first }: { 
   return (
     <>
       {[...groups.entries()].map(([tool, list], i) => (
-        <SwitchGroup key={tool} tool={tool} list={list} providers={providers} usage={usage} onChoose={onChoose} primary={first && i === 0} />
+        <SwitchGroup key={tool} tool={tool} list={list} providers={providers} usage={usage} onChoose={onChoose} disabled={disabled} primary={first && i === 0} />
       ))}
     </>
   );
 }
 
-function SwitchGroup({ tool, list, providers, usage, onChoose, primary }: { tool: string; list: SwitchOption[]; providers: ProviderInfo[]; usage: ProviderUsage[]; onChoose: (id: string) => void; primary?: boolean }) {
+function SwitchGroup({ tool, list, providers, usage, onChoose, disabled, primary }: { tool: string; list: SwitchOption[]; providers: ProviderInfo[]; usage: ProviderUsage[]; onChoose: (id: string) => void; disabled?: boolean; primary?: boolean }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLSpanElement>(null);
@@ -85,7 +85,7 @@ function SwitchGroup({ tool, list, providers, usage, onChoose, primary }: { tool
   const name = providerName(providers, tool);
   if (list.length === 1) {
     return (
-      <button className={cx('btn', primary && 'primary')} onClick={() => onChoose(list[0].id)}>
+      <button className={cx('btn', primary && 'primary')} disabled={disabled} onClick={() => onChoose(list[0].id)}>
         {t(`改用 ${name}`, `Use ${name} instead`)}
         <span className="switch-left"> — {quotaText(t, usageOf(list[0]))}</span>
       </button>
@@ -103,6 +103,7 @@ function SwitchGroup({ tool, list, providers, usage, onChoose, primary }: { tool
       <button
         ref={btn}
         className={cx('btn', primary && 'primary')}
+        disabled={disabled}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
