@@ -1770,6 +1770,10 @@ export interface PreflightItem {
   level: 'ok' | 'warn' | 'error';
   area: 'provider' | 'model' | 'path' | 'tool' | 'resource' | 'recovery';
   message: string;
+  /** A warning the page asks about before sending, as it does for an error (other warnings are only shown). */
+  ask?: boolean;
+  /** The workflow it is about: a link to its conversation. */
+  workflowId?: string;
 }
 
 export interface WorkflowSummary {

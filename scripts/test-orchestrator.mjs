@@ -2414,6 +2414,113 @@ test('預檢：等不到登入檢查結果、或無法判斷登入狀態時只�
   assert.deepEqual(waited, ['fake']);
 });
 
+// ---------- 送出前：同一個資料夾已經有別的對話在工作 ----------
+
+/** Stand-in agents that work until `go` is called: a workflow stays at work meanwhile. */
+function holding(orch) {
+  let go;
+  const held = new Promise((r) => (go = r));
+  const work = async (o, secret, opts) => {
+    await Promise.race([held, new Promise((r) => opts.signal.addEventListener('abort', r))]);
+    if (!opts.signal.aborted) await o.callTool(secret, 'submit_work', { summary: 'done' });
+  };
+  fakeAgents(orch, { executor: [work] });
+  return go;
+}
+const buildOnly = { verify: undefined, plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } };
+/** Waits until `what` holds. */
+const comes = async (what, ms = 5000) => {
+  for (const end = Date.now() + ms; !what(); ) {
+    if (Date.now() > end) throw new Error('it did not come');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+};
+
+test('預檢：同一個資料夾有另一段對話的工作流在執行、暫停或等你時，送出前要問：說出是哪段對話、會互相影響什麼；一般提醒不會問；照樣送出後，自己的預檢紀錄留著這一條', async () => {
+  const { orch, cwd } = setup();
+  const go = holding(orch);
+  const asked = async (over = {}) => (await orch.preflight(config(cwd, { ...buildOnly, ...over }))).filter((i) => i.ask);
+  assert.deepEqual(await asked(), [], 'nobody else at work');
+  const a = orch.start(config(cwd, { ...buildOnly, title: '改表格輸出' }));
+  await comes(() => a.preflight && Object.values(a.agents).some((x) => x.status === 'running'));
+  assert.ok(!a.preflight.some((i) => i.ask), 'a workflow does not warn about itself');
+  const [item, ...rest] = await asked();
+  assert.equal(rest.length, 0);
+  assert.deepEqual([item.level, item.area, item.workflowId], ['warn', 'path', a.id]);
+  assert.match(item.message, /改表格輸出[\s\S]*執行中[\s\S]*檔案清單/);
+  // An ordinary warning is only shown, as before.
+  const plain = await orch.preflight(config(cwd, { ...buildOnly, verify: { enabled: true, by: 'planner' } }));
+  assert.ok(plain.some((i) => i.level === 'warn' && !i.ask), JSON.stringify(plain));
+  // The conversation's own next message, or an edit of that message, is not another conversation.
+  assert.deepEqual(await asked({ continueFrom: a.id }), []);
+  assert.deepEqual(await asked({ replaces: a.id }), []);
+  // Sent anyway: the workflow's own record keeps it, and it is said in the conversation.
+  const b = orch.start(config(cwd, { ...buildOnly, title: 'second' }));
+  await comes(() => b.preflight);
+  assert.deepEqual(b.preflight.filter((i) => i.ask).map((i) => i.workflowId), [a.id]);
+  assert.ok(b.log.some((l) => l.chat && l.level === 'warn' && l.text.includes('改表格輸出')), JSON.stringify(b.log));
+  orch.cancel(b.id);
+  await settle(orch, b.id);
+  // Paused, or waiting for the user: still in the middle of its work.
+  orch.pause(a.id);
+  assert.match((await asked())[0]?.message ?? '', /已暫停/);
+  a.status = 'waiting_human';
+  assert.match((await asked())[0]?.message ?? '', /等你處理/);
+  a.status = 'paused';
+  orch.resume(a.id);
+  go();
+  assert.equal((await settle(orch, a.id)).status, 'completed');
+  assert.deepEqual(await asked(), [], 'over: nothing to ask');
+});
+
+test('預檢：在隔離副本中工作、只審查、只寫計畫或唯讀的工作流不會動到同一批檔案，兩邊都不問', async () => {
+  const { orch, cwd } = setup();
+  const go = holding(orch);
+  const asked = async (over = {}) => (await orch.preflight(config(cwd, { ...buildOnly, ...over }))).filter((i) => i.ask).length;
+  const a = orch.start(config(cwd, { ...buildOnly, title: 'first' }));
+  await comes(() => Object.values(a.agents).some((x) => x.status === 'running'));
+  assert.equal(await asked(), 1);
+  const planOnly = { plan: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false }, implement: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } };
+  for (const [what, over] of Object.entries({ isolated: { isolation: 'worktree' }, 'review only': { review: {} }, 'plan only': planOnly, 'read only': { permission: 'plan' } })) {
+    assert.equal(await asked(over), 0, `the new one: ${what}`);
+    // The other way round (isolation counts from the start, before the copy is made).
+    const mine = a.config;
+    a.config = { ...a.config, ...over };
+    assert.equal(await asked(), 0, `the one at work: ${what}`);
+    a.config = mine;
+  }
+  assert.equal(await asked(), 1);
+  go();
+  await settle(orch, a.id);
+});
+
+test('預檢：資料夾照檔案系統認得的方式比對：寫法不同（結尾斜線、連結，Windows 的大小寫）是同一個；資料夾不在時不出錯', async () => {
+  const { orch, cwd, dir } = setup();
+  const go = holding(orch);
+  const a = orch.start(config(cwd, { ...buildOnly, title: 'first' }));
+  await comes(() => Object.values(a.agents).some((x) => x.status === 'running'));
+  const asked = async (folder) => (await orch.preflight(config(folder, buildOnly))).filter((i) => i.ask).length;
+  const link = path.join(dir, 'link');
+  fs.symlinkSync(cwd, link, 'junction');
+  assert.equal(await asked(cwd + path.sep), 1);
+  assert.equal(await asked(path.join(cwd, 'src', '..')), 1);
+  assert.equal(await asked(link), 1, 'a link to the folder');
+  if (process.platform === 'win32') assert.equal(await asked(cwd.toUpperCase().replace(/\\/g, '/')), 1);
+  // Another folder: one beside it, one inside it; on Linux also one whose name differs only in case.
+  for (const name of ['proj2', path.join('proj', 'inner'), ...(process.platform === 'linux' ? ['PROJ'] : [])]) {
+    fs.mkdirSync(path.join(dir, name), { recursive: true });
+    assert.equal(await asked(path.join(dir, name)), 0, name);
+  }
+  const gone = await orch.preflight(config(path.join(dir, 'gone'), buildOnly));
+  assert.ok(gone.some((i) => i.level === 'error' && i.area === 'path') && !gone.some((i) => i.ask));
+  // No folder chosen: an error, never this process's own folder.
+  a.config.cwd = process.cwd();
+  assert.equal(await asked(''), 0);
+  a.config.cwd = cwd;
+  go();
+  await settle(orch, a.id);
+});
+
 /** A registry whose providers' sign-in checks are still running ("checking") until settledAuth settles each to `to`. */
 function checkingRegistry(to = 'logged_in') {
   const states = { fake: { state: 'checking' }, fake2: { state: 'checking' } };

@@ -566,14 +566,15 @@ function LimitsSection({ value, onChange, disabled }: { value: LimitsConfig; onC
 }
 
 /** Check before sending: providers, models, folders, tools, GPUs and recovery. A dry run does the same without running agents. */
-function PreflightSection({ draft, onDryRun }: { draft: RoleDraft; onDryRun?: () => void }) {
+function PreflightSection({ draft, onDryRun, runId }: { draft: RoleDraft; onDryRun?: () => void; runId?: string }) {
   const t = useT();
   const [items, setItems] = useState<PreflightItem[]>();
   const [busy, setBusy] = useState(false);
   const run = () => {
     setBusy(true);
     hub
-      .call<PreflightItem[]>('workflows.preflight', { config: { ...draft, goal: 'preflight' } })
+      // (A conversation's own workflow at work is not another one in its folder.)
+      .call<PreflightItem[]>('workflows.preflight', { config: { ...draft, goal: 'preflight', continueFrom: runId } })
       .then(setItems)
       .catch((e) => setItems([{ level: 'error', area: 'recovery', message: (e as Error).message }]))
       .finally(() => setBusy(false));
@@ -1089,6 +1090,7 @@ export function RoleSettings({
   lockSecurity,
   onApplyNow,
   onDryRun,
+  runId,
 }: {
   draft: RoleDraft;
   providers: ProviderInfo[];
@@ -1107,6 +1109,8 @@ export function RoleSettings({
   onApplyNow?: () => void;
   /** Start a dry run with these settings. */
   onDryRun?: () => void;
+  /** The conversation's latest workflow, whose settings these are (none: a new conversation's). */
+  runId?: string;
 }) {
   const t = useT();
   const [presets, setPresets] = useState<WorkflowPreset[]>([]);
@@ -1436,7 +1440,7 @@ export function RoleSettings({
 
         <AdvisorSection disabled={readOnly} providers={providers} value={draft.advisor ?? { mode: 'off' }} onChange={(advisor) => set({ advisor })} mains={claudeMains(t, draft, providers, preview.result)} />
 
-        {!readOnly && <PreflightSection draft={draft} onDryRun={onDryRun} />}
+        {!readOnly && <PreflightSection draft={draft} onDryRun={onDryRun} runId={runId} />}
 
         {!readOnly && (
           <section className="sect">

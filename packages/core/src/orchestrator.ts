@@ -77,7 +77,7 @@ import { exportRunPdf } from './runReport';
 import { skillsReminder } from './capabilities';
 import { addObserved, addTurn, costBreakdown, promptTurn, roleParts, trackWaiting } from './promptStats';
 import { memoryContentDigest, MemoryStore, type MemoryCandidate, type MemoryPatch } from './memoryStore';
-import { findProject, listProjects, relinkProject, resolveProject } from './memoryProject';
+import { findProject, listProjects, normalizePath, relinkProject, resolveProject } from './memoryProject';
 import { fingerprint, recordEvent, stateDetail, WHOLE_CHECKOUT } from './memoryVerify';
 import { holdOsLock, isOsLockHeld, lockName } from './osLock';
 import { fromNote, fromRuling, fromUserMessage, fromVerification, goalVersionOf, injectionFor, pickMemories } from './memoryWorkflow';
@@ -1777,10 +1777,25 @@ export class Orchestrator {
   }
 
   /**
-   * Checks before a run starts (and the whole of a dry run): folders, providers signed in, models and efforts that
-   * exist, tools, GPUs and disk, and that Aivenue can save the run to recover it.
+   * The workflows of other conversations at work in the folder this one would change, compared as the file system does.
+   * Only those that change files there: not one in an isolated copy, one that only reviews or plans, or a dry run.
+   * `run`: the workflow itself, once it started; before that its conversation is known by the message it goes on from.
    */
-  async preflight(config: WorkflowConfig): Promise<PreflightItem[]> {
+  private othersInFolder(config: WorkflowConfig, run?: WorkflowRun): WorkflowRun[] {
+    const changes = (c: WorkflowConfig) => !!c.cwd && c.implement.enabled && !c.review && c.isolation !== 'worktree' && c.permission !== 'plan';
+    if (!changes(config)) return [];
+    const thread = (r: WorkflowRun) => r.config.threadId ?? r.id;
+    const from = run ?? this.runs.get(config.continueFrom ?? config.replaces ?? '');
+    const folder = normalizePath(config.cwd);
+    return [...this.runs.values()].filter((r) => ['running', 'paused', 'waiting_human'].includes(r.status) && !(from && thread(r) === thread(from)) && !r.config.dryRun && changes(r.config) && normalizePath(r.config.cwd) === folder);
+  }
+
+  /**
+   * Checks before a run starts (and the whole of a dry run): folders, providers signed in, models and efforts that
+   * exist, tools, GPUs and disk, and that Aivenue can save the run to recover it. `run`: the workflow they are for,
+   * once it started.
+   */
+  async preflight(config: WorkflowConfig, run?: WorkflowRun): Promise<PreflightItem[]> {
     const out: PreflightItem[] = [];
     const add = (level: PreflightItem['level'], area: PreflightItem['area'], message: string) => out.push({ level, area, message });
     // Auto mode picks among the providers that are ready: right after Aivenue starts their sign-in checks still run,
@@ -1803,6 +1818,12 @@ export class Orchestrator {
     else if (!writable(config.cwd)) add('error', 'path', L(`工作資料夾不能寫入：${config.cwd}`, `Working folder is not writable: ${config.cwd}`));
     else add('ok', 'path', L(`工作資料夾可讀寫：${config.cwd}`, `Working folder is readable and writable: ${config.cwd}`));
     for (const d of config.extraDirs ?? []) if (!fs.existsSync(d)) add('error', 'path', L(`找不到額外資料夾：${d}`, `Extra folder not found: ${d}`));
+    for (const r of this.othersInFolder(config, run)) {
+      // Named as in the chat list: after the first message of its conversation.
+      const title = [...this.runs.values()].filter((x) => (x.config.threadId ?? x.id) === (r.config.threadId ?? r.id)).sort((a, b) => a.createdAt - b.createdAt)[0].config.title;
+      const state = r.status === 'running' ? L('執行中', 'running') : r.status === 'paused' ? L('已暫停', 'paused') : L('等你處理', 'waiting for you');
+      out.push({ level: 'warn', area: 'path', ask: true, workflowId: r.id, message: L(`另一段對話「${title}」的工作流也在這個資料夾，${state}。兩邊會改到同一批檔案，各自的檔案清單也會列出對方的改動`, `The workflow of another chat, "${title}", is in this folder too (${state}). Both would change the same files, and each one's file list would show the other's changes`) });
+    }
     // providers, models, efforts
     const roles: [string, RoleConfig | null | undefined][] = [];
     if (config.review) roles.push([L('獨立審查', 'Independent reviewer'), config.implement.reviewer ?? config.implement.author]);
@@ -2653,7 +2674,7 @@ export class Orchestrator {
         if (prev) this.carrySessions(prev, run);
         this.touch(run);
       }
-      run.preflight = await this.preflight(run.config);
+      run.preflight = await this.preflight(run.config, run);
       for (const p of run.preflight.filter((x) => x.level !== 'ok')) this.log(run, `${L('預檢', 'Preflight')}：${p.message}`, p.level === 'error' ? 'error' : 'warn', true);
       if (run.config.dryRun && !from) {
         this.dryRun(run);

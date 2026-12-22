@@ -1331,8 +1331,17 @@ export function Chat({ id }: { id?: string }) {
       .then(() => setRolesOpen(false))
       .catch((e) => setError((e as Error).message));
   };
-  // Errors found before sending: the user decides to send anyway or fix them first.
+  // Found before sending, an error or a warning to ask about (another chat's workflow in the same folder): the user
+  // decides to send anyway or not yet. Leaving the page with the question open is "not yet".
   const [pre, setPre] = useState<{ items: PreflightItem[]; decide: (go: boolean) => void }>();
+  useEffect(() => () => pre?.decide(false), [pre]);
+  const here = useRef(true);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
   const dryRun = async () => {
     if (!draft?.cwd) return;
     setRolesOpen(false);
@@ -1396,7 +1405,9 @@ export function Chat({ id }: { id?: string }) {
     setSending(true);
     try {
       const checks = await hub.call<PreflightItem[]>('workflows.preflight', { config }).catch(() => [] as PreflightItem[]);
-      if (checks.some((c) => c.level === 'error')) {
+      if (checks.some((c) => c.level === 'error' || c.ask)) {
+        // The page was left while it was checked: nobody to ask, so it is not sent.
+        if (!here.current) return false;
         const go = await new Promise<boolean>((resolve) => setPre({ items: checks, decide: resolve }));
         setPre(undefined);
         if (!go) return false;
@@ -1492,12 +1503,12 @@ export function Chat({ id }: { id?: string }) {
       )}
       {error && <div className="note err">{error}</div>}
       {pre && (
-        <div className="note err">
+        <div className={cx('note', pre.items.some((c) => c.level === 'error') ? 'err' : 'warn')} role="alert">
           <div>{t('送出前的預檢發現問題：', 'The check before sending found problems:')}</div>
           <PreflightList items={pre.items} />
           <div className="row gap">
             <button className="btn small" onClick={() => pre.decide(false)}>
-              {t('先不送，我去處理', 'Not yet, I will fix it')}
+              {pre.items.some((c) => c.level === 'error') ? t('先不送，我去處理', 'Not yet, I will fix it') : t('先不送', 'Not yet')}
             </button>
             <button className="btn small danger" onClick={() => pre.decide(true)}>
               {t('仍然送出', 'Send anyway')}
@@ -1817,6 +1828,7 @@ export function Chat({ id }: { id?: string }) {
           lockSecurity={active}
           onApplyNow={active ? applyNow : undefined}
           onDryRun={!run ? dryRun : undefined}
+          runId={run?.id}
           notice={
             active
               ? t(
