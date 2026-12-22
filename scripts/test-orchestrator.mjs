@@ -3152,6 +3152,78 @@ test('用量上限的問題還開著時，在設定裡把角色換給別的帳�
   }
 });
 
+test('等重置的時候選「標準」（不寫計畫）：不用再等，接著實作，計畫者、審查計畫的和裁定計畫爭議的都不再開始', async () => {
+  const only = (stage) => ({ provider: 'fake', ...stage });
+  const issue = { id: 'R1', severity: 'major', title: 'name the files' };
+  const plan = (reviewer) => ({ enabled: true, author: reviewer ? { provider: 'fake2' } : only(), reviewer, maxRounds: 5, humanGate: false });
+  for (const why of ['cli', 'cap']) {
+    for (const [who, over, script] of [
+      ['planner', { plan: plan(null) }, {}],
+      ['plan_reviewer', { plan: plan(only()) }, {}],
+      // (fake is the only one left beside the author's and the reviewer's account.)
+      ['adjudicator', { plan: plan({ provider: 'fake3' }) }, { plan_reviewer: [{ tool: 'submit_review', args: { verdict: 'revise', summary: 'no', issues: [issue] } }], planner: [defaults.planner, { ...defaults.planner, args: { ...defaults.planner.args, responses: [{ issue_id: 'R1', action: 'rebutted', note: 'they are named' }] } }] }],
+    ]) {
+      const { windows } = quota(why === 'cap' ? 85 : 100);
+      const { orch, cwd } = setup({ windows, ids: ['fake', 'fake2', 'fake3'], caps: why === 'cap' ? { fake: { '300:': 80 } } : {} });
+      const calls = fakeAgents(orch, { ...script, ...(why === 'cli' ? { [who]: [{ error: LIMIT }] } : {}) });
+      const id = orch.start(config(cwd, { verify: undefined, implement: { enabled: true, author: { provider: 'fake2' }, reviewer: null, maxRounds: 1, humanGate: false }, ...over })).id;
+      const r = await waitPending(orch, id);
+      orch.decide(id, r.pending.id, 'wait');
+      await until(() => r.pending?.auto);
+      const before = calls.length;
+      orch.updateConfig(id, { plan: { enabled: false } });
+      assert.equal((await settle(orch, id)).status, 'completed', `${why}, ${who}: ${r.pending?.message ?? r.error}`);
+      assert.deepEqual(calls.slice(before), ['executor'], `${why}, ${who}`);
+    }
+  }
+});
+
+test('等的是某一個模型自己的額度（例如 Opus 每週）時，把角色換成同一個帳號的別的模型：不用再等；整個帳號的額度用完，或到了你設的上限，換模型還是要等', async () => {
+  const day = 24 * HOUR;
+  const opus = { minutes: 10080, label: '每週額度（Opus）', usedPercent: 100, resetsAt: Date.now() + 4 * day };
+  const five = (usedPercent) => ({ minutes: 300, usedPercent, resetsAt: Date.now() + 2 * HOUR });
+  for (const [windows, o, goesOn] of [
+    [[five(10), opus], {}, true],
+    // (Started with the provider's own model, changed on its page.)
+    [[five(10), opus], { byDefault: true }, true],
+    [[five(10), { ...opus, label: undefined }], {}, false],
+    [[five(100), opus], {}, false],
+    [[five(10), opus], { caps: { fake: { '10080:每週額度（Opus）': 80 } } }, false],
+  ]) {
+    let std = 'opus';
+    const x = setup({ windows: (id) => (id === 'fake' ? windows : [five(1)]), ...o, ...(o.byDefault ? { registry: { defaults: () => ({ model: std }) } } : {}) });
+    const ran = [];
+    fakeAgents(x.orch, {
+      executor: [
+        async (orch, secret, a) => {
+          ran.push(a.model);
+          // (Its CLI says which model it runs.)
+          a.onEvent({ seq: 1, ts: Date.now(), kind: 'session', text: `claude-${a.model}-5` });
+          if (a.model === 'opus') return ended('', { exitCode: 1, error: LIMIT });
+          await orch.callTool(secret, 'submit_work', { summary: 'done' });
+        },
+      ],
+    });
+    const author = (model) => ({ implement: { enabled: true, author: { provider: 'fake', ...(o.byDefault ? {} : { model }) }, reviewer: null, maxRounds: 1, humanGate: false } });
+    const id = x.orch.start(config(x.cwd, { ...noPlan, ...author('opus') })).id;
+    const r = await waitPending(x.orch, id);
+    x.orch.decide(id, r.pending.id, 'wait');
+    await until(() => r.pending?.auto);
+    clockAt(x.orch, Date.now());
+    assert.ok(r.pending?.auto, 'nothing changed');
+    std = 'sonnet';
+    x.orch.updateConfig(id, { ...author('sonnet'), permission: 'edit' });
+    if (goesOn) {
+      assert.equal((await settle(x.orch, id)).status, 'completed', r.pending?.message);
+      assert.deepEqual(ran, ['opus', 'sonnet']);
+      continue;
+    }
+    await new Promise((res) => setTimeout(res, 50));
+    assert.ok(r.pending?.auto);
+    x.orch.cancel(id);
+  }
+});
+
 
 /** Aivenue starts again on the same data: closed properly, or (`crash`) only what was last saved is there. `put`: what the saved run says instead. */
 function reopen(s, o = {}, { crash = false, put } = {}) {

@@ -1849,34 +1849,52 @@ export class Orchestrator {
     this.touch(run);
   }
 
-  /** When the account that stopped this agent has quota again, read anew: once every window that is used up has reset. Undefined: none is, or the time is not known. */
-  private async quotaBack(info: AgentRunInfo): Promise<number | undefined> {
+  /** The quota windows of the account that stopped this agent, read anew. None: it has none, or they cannot be read. */
+  private async windowsNow(info: AgentRunInfo) {
     const spec = this.d.registry.get(info.provider);
-    if (!spec?.quota || this.d.registry.authMode?.(info.provider) === 'api') return undefined;
+    if (!spec?.quota || this.d.registry.authMode?.(info.provider) === 'api') return [];
     const [u] = await this.d.usage.summary([spec], { refresh: true }).catch(() => []);
-    return lastReset(usedUp(u?.official?.windows ?? [], info.model));
+    return u?.official?.windows ?? [];
+  }
+
+  /** The model this agent's role would start with now, once the settings gave it another one on the same account; else the one it ran. */
+  private modelNow(run: WorkflowRun, info: AgentRunInfo): string | undefined {
+    const role = this.roleOf(run, info);
+    return role?.provider === info.provider && this.askedOf(run, info) !== info.asked ? this.startWith(role).model : info.model;
   }
 
   /**
    * What next after a role's turn without a result, with the caller's options. When its account is out of quota and the time
-   * of the reset is known, one more: to wait for that. Then the quota is read again before the next try, and when it is
-   * still not back the question comes again. `at`: the user chose to wait before Aivenue restarted.
+   * of the reset is known (once every window that stops this model has reset), one more: to wait for that. Then the quota is
+   * read again before the next try, and when it is still not back the question comes again. `at`: the user chose to wait
+   * before Aivenue restarted.
    */
   private async askNext(run: WorkflowRun, info: AgentRunInfo, stage: HumanDecision['stage'], message: string, options: HumanDecision['options'], at?: number): Promise<Chosen> {
     const said: (string | undefined)[] = [];
-    let back = !at && info.failure?.kind === 'quota' ? await this.quotaBack(info) : undefined;
+    let windows = !at && info.failure?.kind === 'quota' ? await this.windowsNow(info) : [];
+    // Another model of the same account now, which none of its windows holds up any more: a weekly limit of one model only.
+    const free = () => {
+      const model = this.modelNow(run, info);
+      const spec = this.d.registry.get(info.provider);
+      const read = windows.length || !spec ? windows : (this.d.usage.cachedSummary([spec])[0]?.official?.windows ?? []);
+      return model !== info.model && read.length > 0 && !usedUp(read, model, now() - RESET_LATE_MS).length;
+    };
     for (;;) {
       let dec!: Chosen;
       if (!at) {
+        const back = lastReset(usedUp(windows, this.modelNow(run, info)));
         dec = await this.ask(run, stage, message, back ? withWait(options, back) : options);
         said.push(dec.text);
         at = dec.optionId === 'wait' ? back : undefined;
       }
       if (at) {
         const moved = () => this.roleElsewhere(run, info) !== undefined;
-        dec = await this.untilReset(run, info, at, options, moved);
+        dec = await this.untilReset(run, info, at, options, () => moved() || free());
         at = undefined;
-        if (dec.auto && !moved() && (back = await this.quotaBack(info))) continue;
+        if (dec.auto && !moved()) {
+          windows = await this.windowsNow(info);
+          if (lastReset(usedUp(windows, this.modelNow(run, info)))) continue;
+        }
       }
       return { ...dec, text: said.filter(Boolean).join('\n') || undefined };
     }
@@ -4281,7 +4299,8 @@ export class Orchestrator {
         provider = dec.optionId.slice(7);
         continue;
       }
-      if (dec.optionId === 'retry') continue;
+      // (Planning switched off meanwhile: there is nothing to rule on any more.)
+      if (dec.optionId === 'retry' && (key !== 'plan' || cfg.enabled)) continue;
       if (dec.optionId === 'dismiss') rulings = disputed.map((i) => ({ issue_id: i.id, ruling: 'dismiss' as const, reason: L('你決定駁回', 'Dismissed by you') }));
       break;
     }
@@ -4585,6 +4604,8 @@ export class Orchestrator {
         }
       }
       round.handoff = buildHandoff(run, key, round);
+      // (Switched off while the dispute was ruled on.)
+      if (off()) break;
 
       if (review!.verdict === 'approve') {
         this.log(run, L(`${stageName}審查通過 ✅`, `${stageName} approved ✅`), 'info', true);
