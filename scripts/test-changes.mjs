@@ -10,7 +10,7 @@ import { test } from './lib/test-shard.mjs';
 
 // What a workflow changed, line by line (packages/core/src/changes.ts), with the real git on throwaway repositories.
 const bundled = await build({
-  stdin: { contents: `export * from './packages/core/src/changes'; export { applyWorktree, createWorktree, noFilters } from './packages/core/src/worktree'; export { diffSnapshots, snapshot } from './packages/core/src/outputs'; export { diffRows } from './packages/ui/src/diffRows';`, resolveDir: process.cwd() },
+  stdin: { contents: `export * from './packages/core/src/changes'; export { applyWorktree, createWorktree, gitStamp, keepWorktree, noFilters } from './packages/core/src/worktree'; export { diffSnapshots, snapshot } from './packages/core/src/outputs'; export { diffRows } from './packages/ui/src/diffRows';`, resolveDir: process.cwd() },
   bundle: true,
   platform: 'node',
   format: 'cjs',
@@ -119,6 +119,90 @@ test('隔離副本的差異：列出新增、修改、刪除、改名與各幾�
   await C.applyWorktree(wt);
   assert.equal(fs.readFileSync(path.join(cwd, 'grid.js'), 'utf8'), 'a\nb\nc\nd\ne\nf\ng\nh\ni\n');
   assert.ok(!fs.existsSync(path.join(cwd, 'old.txt')));
+});
+
+test('隔離副本改了不是 UTF-8 的檔案（例如 Big5），也套用得回專案，一個位元組都不差', async () => {
+  // 「中文」 and 「說明」 in Big5; the bytes are no UTF-8.
+  const big5 = (...lines) => Buffer.concat(lines.flatMap((l) => [Buffer.from(l), Buffer.from('\n')]));
+  const [zh, info] = [[0xa4, 0xa4, 0xa4, 0xe5], [0xbb, 0xa1, 0xa9, 0xfa]];
+  const { cwd, dir } = project({ 'old.txt': big5(zh, info), 'a.txt': 'one\n' });
+  const wt = await C.createWorktree(cwd, path.join(dir, 'home'), 'r1');
+  const now = big5(zh, [0x54, 0x57, 0x4f], info);
+  fs.writeFileSync(path.join(wt.cwd, 'old.txt'), now);
+  fs.writeFileSync(path.join(wt.cwd, 'new.txt'), big5(info));
+  await C.applyWorktree(wt);
+  assert.ok(fs.readFileSync(path.join(cwd, 'old.txt')).equals(now));
+  assert.ok(fs.readFileSync(path.join(cwd, 'new.txt')).equals(big5(info)));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('Windows：換行由電腦的 git 設定決定時（Git for Windows 安裝時的預設），隔離副本改過的檔案套用回來仍是 CRLF', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const { cwd, dir } = project({ 'a.txt': 'one\r\ntwo\r\nthree\r\n' }, { 'core.autocrlf': 'true' });
+  git(cwd, 'config', '--unset', 'core.autocrlf');
+  const system = path.join(dir, 'system-gitconfig');
+  fs.writeFileSync(system, '[core]\n\tautocrlf = true\n');
+  const was = process.env.GIT_CONFIG_SYSTEM;
+  process.env.GIT_CONFIG_SYSTEM = system;
+  try {
+    const wt = await C.createWorktree(cwd, path.join(dir, 'home'), 'r1');
+    assert.equal(fs.readFileSync(path.join(wt.cwd, 'a.txt'), 'utf8'), 'one\r\ntwo\r\nthree\r\n', 'the copy is what the user has');
+    fs.writeFileSync(path.join(wt.cwd, 'a.txt'), 'one\r\nTWO\r\nthree\r\n');
+    await C.applyWorktree(wt);
+    assert.equal(fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), 'one\r\nTWO\r\nthree\r\n');
+  } finally {
+    if (was === undefined) delete process.env.GIT_CONFIG_SYSTEM;
+    else process.env.GIT_CONFIG_SYSTEM = was;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('隔離副本：工作流中才加進 git 設定的篩選程式不會被執行，也不套用、不保留，並說明；原本就有的（例如 Git LFS）照常', async () => {
+  for (const action of ['applyWorktree', 'keepWorktree']) {
+    const { cwd, dir } = project({ 'a.txt': 'one\n' });
+    const wt = await C.createWorktree(cwd, path.join(dir, 'home'), 'r1');
+    const planted = filter(dir);
+    for (const [k, v] of Object.entries(planted.config)) git(wt.path, 'config', k, v);
+    write(wt.cwd, { 'a.txt': 'TWO\n', '.gitattributes': '*.txt filter=mark\n' });
+    await assert.rejects(C[action](wt), /篩選程式|filter program/, action);
+    assert.equal(planted.runs(), 0, action);
+    assert.equal(fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), 'one\n');
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  // One of the user's own, there before: a push by the agent in between (it writes the branch down) changes nothing.
+  const own = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-filter-'));
+  const theirs = filter(own);
+  const { cwd, dir } = project({ 'a.txt': 'one\n', '.gitattributes': '*.txt filter=mark\n' }, theirs.config);
+  const wt = await C.createWorktree(cwd, path.join(dir, 'home'), 'r1');
+  git(wt.path, 'config', 'branch.feature.remote', 'origin');
+  write(wt.cwd, { 'a.txt': 'TWO\n' });
+  await C.applyWorktree(wt);
+  assert.equal(fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), 'TWO\n');
+  assert.ok(theirs.runs() > 0);
+  for (const d of [dir, own]) fs.rmSync(d, { recursive: true, force: true });
+});
+
+test('agent 推送或設定名字時 git 自己記下的，不算改了 git 設定；其他任何一行都算，藏在同一段裡也一樣', () => {
+  const { cwd, dir } = project({ 'a.txt': 'one\n' });
+  const config = path.join(cwd, '.git', 'config');
+  const before = fs.readFileSync(config, 'utf8');
+  const stamp = C.gitStamp(cwd);
+  const with_ = (text) => (fs.writeFileSync(config, before + text), C.gitStamp(cwd));
+  const branch = '[branch "feature/x"]\n\tremote = origin\n\tmerge = refs/heads/feature/x\n';
+  assert.equal(with_(branch), stamp, 'git push -u');
+  assert.equal(with_(`${branch}[user]\n\tname = agent\n\temail = agent@localhost\n[branch "y"]\n\tremote = origin\n`), stamp, 'git config user.name');
+  for (const text of ['[core]\n\tfsmonitor = evil\n', `${branch}\t[core]\n\tfsmonitor = evil\n`, `${branch}\t[core] fsmonitor = evil\n`, '[branch "x"]\n\tremote = a\\\n[core]\n\tfsmonitor = evil\n', '[branchless]\n\tx = y\n', '[user] name = x\n[filter "x"]\n\tclean = evil\n'])
+    assert.notEqual(with_(text), stamp, text);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('設定成每個 commit 都要簽章的專案，隔離模式照樣能用：Aivenue 自己的 commit 不簽', async () => {
+  const { cwd, dir } = project({ 'a.txt': 'one\n' }, { 'gpg.program': 'aivenue-no-such-gpg' });
+  git(cwd, 'config', 'commit.gpgsign', 'true');
+  const wt = await C.createWorktree(cwd, path.join(dir, 'home'), 'r1');
+  write(wt.cwd, { 'a.txt': 'TWO\n' });
+  await C.keepWorktree(wt);
+  assert.equal(git(cwd, 'show', 'aivenue/r1:a.txt'), 'TWO\n');
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('差異太長時只給前 2,000 行，很長的行只給前 1,000 個字，並說明；Windows 上 Big5 的檔案讀得懂', async () => {

@@ -332,7 +332,7 @@ export interface CaptureResult {
   error?: string;
 }
 
-/** Run a command to completion and capture output (used for status checks, git). `encoding`: 'latin1' keeps stdout's bytes as they are, one character each. */
+/** Run a command to completion and capture output (used for status checks, git). `encoding`: 'latin1' keeps the bytes of stdout, and of `input`, as they are, one character each. */
 export function capture(command: string, args: string[], opts: { cwd?: string; timeoutMs?: number; input?: string; env?: Record<string, string>; encoding?: BufferEncoding } = {}): Promise<CaptureResult> {
   return new Promise((resolve) => {
     const resolved = resolveCommand(command);
@@ -360,7 +360,7 @@ export function capture(command: string, args: string[], opts: { cwd?: string; t
     // A command that exits without reading its input (`git --version`) closes the pipe first; the write then fails
     // with EPIPE. Without a listener that error is uncaught and takes down the process (the app's main process).
     child.stdin?.on('error', () => undefined);
-    child.stdin?.end(opts.input ?? '');
+    child.stdin?.end(opts.input ?? '', opts.encoding ?? 'utf8');
   });
 }
 

@@ -103,7 +103,7 @@ import { CliPool } from './cliPool';
 import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneLine, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
-import { applyWorktree, createWorktree, gitStamp, keepWorktree, removeWorktree, safeGit } from './worktree';
+import { applyWorktree, createWorktree, gitStamp, keepWorktree, lineEnds, noFilters, removeWorktree, safeGit } from './worktree';
 import { deleteNulFile, isNulFile } from './nulFiles';
 import * as P from './prompts';
 import { advisorPairing } from './advisorPairing';
@@ -3054,7 +3054,7 @@ export class Orchestrator {
     if (!run || !wt) throw new Error(L('這個工作流沒有使用隔離模式', 'This workflow does not use isolation'));
     if (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human') throw new Error(L('請等工作流結束或先停止它', 'Wait for the workflow to finish or stop it first'));
     if (wt.state !== 'active') throw new Error(L('這個隔離副本已經處理過了', 'This isolated copy was already handled'));
-    const w = { cwd: wt.cwd, path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo };
+    const w = { cwd: wt.cwd, path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, filters: wt.filters };
     this.assertCopyFree(id);
     this.copyBusy.add(id);
     let note: string;
@@ -3236,7 +3236,7 @@ export class Orchestrator {
     if (run.config.isolation === 'worktree' && !run.worktree) {
       try {
         const wt = await createWorktree(run.config.cwd, this.d.dataDir, run.id);
-        run.worktree = { path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, origCwd: run.config.cwd, cwd: wt.cwd, state: 'active' };
+        run.worktree = { path: wt.path, branch: wt.branch, baseCommit: wt.baseCommit, repo: wt.repo, filters: wt.filters, origCwd: run.config.cwd, cwd: wt.cwd, state: 'active' };
         run.config.cwd = wt.cwd;
         this.gitStamps.set(run.id, gitStamp(wt.cwd));
         this.log(run, L(`隔離模式：agent 在隔離副本中工作，分支 ${wt.branch}，完成後由你決定是否套用`, `Isolation: agents work in an isolated copy on branch ${wt.branch}; you decide whether to apply it afterwards`), 'info', true);
@@ -6009,9 +6009,11 @@ export class Orchestrator {
     const stamp = gitStamp(cwd);
     const trusted = !!stamp && this.gitStamps.get(run.id) === stamp;
     if (stamp && !trusted) this.log(run, L('git 設定在工作中被改動，為了安全這次不執行 git 來整理變更', 'The git configuration changed during the run, so Aivenue skips git when summarizing changes'), 'warn');
-    const st = trusted ? await safeGit(cwd, ['status', '--porcelain'], { timeoutMs: 15000 }) : { code: 1, stdout: '' };
-    if (st.code === 0) {
-      const stat = await safeGit(cwd, ['diff', '--stat', '--no-ext-diff', '--no-textconv'], { timeoutMs: 15000 });
+    // Only looked at: no filter program runs (Git LFS would store the changed files in the user's .git), and none of a submodule's.
+    const plain = trusted ? await Promise.all([noFilters(cwd), lineEnds(cwd)]).then((x) => x.flat(), () => undefined) : undefined;
+    const st = plain ? await safeGit(cwd, [...plain, 'status', '--porcelain', '--ignore-submodules=dirty'], { timeoutMs: 15000 }) : { code: 1, stdout: '' };
+    if (plain && st.code === 0) {
+      const stat = await safeGit(cwd, [...plain, 'diff', '--stat', '--no-ext-diff', '--no-textconv', '--ignore-submodules=dirty'], { timeoutMs: 15000 });
       return [`git status --porcelain:\n${st.stdout.trim() || '(clean)'}`, stat.stdout.trim() ? `git diff --stat:\n${stat.stdout.trim()}` : ''].filter(Boolean).join('\n\n');
     }
     const files = new Set<string>();

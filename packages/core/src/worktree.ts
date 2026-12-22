@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -34,9 +34,31 @@ export async function noFilters(cwd: string): Promise<string[]> {
   return [...names].flatMap((n) => ['clean=', 'smudge=', 'process=', 'required=false'].flatMap((v) => ['-c', `${n}.${v}`]));
 }
 
+/** Every filter program the configuration names, as one number. */
+async function filtersOf(cwd: string): Promise<string> {
+  const r = await safeGit(cwd, ['config', '-z', '--get-regexp', '^filter\\.']);
+  if (r.code !== 0 && r.code !== 1) throw new Error(r.error ?? (r.stderr.trim() || L('git 沒有完成', 'git did not finish')));
+  return createHash('sha256').update(r.stdout).digest('hex');
+}
+
+/**
+ * How this computer wants line ends, as switches: Git for Windows says so in the system's own settings, which safeGit
+ * leaves out. Without them an isolated copy has other line ends than the project, and brings them back with it.
+ */
+export async function lineEnds(cwd: string): Promise<string[]> {
+  const r = await capture('git', ['config', '--get-regexp', '^core\\.(autocrlf|eol)$'], { cwd, env: { GIT_TERMINAL_PROMPT: '0' } });
+  // (The last one of a name counts.)
+  const found = new Map(r.stdout.split('\n').flatMap((l): [string, string][] => (/^core\.(autocrlf|eol) \w+$/.test(l.trim()) ? [l.trim().split(' ') as [string, string]] : [])));
+  return [...found].flatMap(([k, v]) => ['-c', `${k}=${v}`]);
+}
+
+/** Sections in which git itself writes down where a branch is pushed, and who commits; it runs nothing for them. */
+const NAMES = /^\[(?:branch|user)(?: "[^"\\\n]*")?\]\r?\n(?:(?![ \t]*\[)[^\n]*[^\\\n]\r?\n|[ \t]*\r?\n)*/gm;
+
 /**
  * Fingerprint of the git configuration that applies in `cwd` ('' when it is not in a repository):
- * the `.git` link file if any, plus the repository and worktree config files.
+ * the `.git` link file if any, plus the repository and worktree config files. What an agent's `git push -u` or
+ * `git config user.name` adds is not in it.
  */
 export function gitStamp(cwd: string): string {
   const read = (p: string) => {
@@ -46,6 +68,7 @@ export function gitStamp(cwd: string): string {
       return '';
     }
   };
+  const config = (p: string) => read(p).replace(NAMES, '');
   for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
     const dotGit = path.join(dir, '.git');
     let st: fs.Stats | undefined;
@@ -54,22 +77,22 @@ export function gitStamp(cwd: string): string {
     } catch {
       // keep looking upwards
     }
-    if (st?.isDirectory()) return ['dir', dotGit, read(path.join(dotGit, 'config')), read(path.join(dotGit, 'config.worktree'))].join('\0');
+    if (st?.isDirectory()) return ['dir', dotGit, config(path.join(dotGit, 'config')), config(path.join(dotGit, 'config.worktree'))].join('\0');
     if (st?.isFile()) {
       const link = read(dotGit);
       const gitdir = path.resolve(dir, /gitdir:\s*(.+)/.exec(link)?.[1]?.trim() ?? '');
       const common = path.resolve(gitdir, read(path.join(gitdir, 'commondir')).trim() || '.');
-      return ['file', link, read(path.join(common, 'config')), read(path.join(gitdir, 'config.worktree'))].join('\0');
+      return ['file', link, config(path.join(common, 'config')), config(path.join(gitdir, 'config.worktree'))].join('\0');
     }
     if (st) return 'other';
     if (path.dirname(dir) === dir) return '';
   }
 }
 
-async function git(cwd: string, args: string[], input?: string) {
-  const r = await safeGit(cwd, args, { input });
+async function git(cwd: string, args: string[], o: { input?: string; encoding?: BufferEncoding } = {}) {
+  const r = await safeGit(cwd, args, o);
   if (r.error) throw new Error(r.error);
-  if (r.code !== 0) throw new Error(`git ${args[0]}: ${(r.stderr || r.stdout).trim().split('\n').slice(-3).join(' / ')}`);
+  if (r.code !== 0) throw new Error(`git ${args.find((a, i) => a !== '-c' && args[i - 1] !== '-c')}: ${(r.stderr || r.stdout).trim().split('\n').slice(-3).join(' / ')}`);
   return r.stdout.trim();
 }
 
@@ -80,7 +103,12 @@ export interface Worktree {
   branch: string;
   baseCommit: string;
   repo: string;
+  /** The filter programs git was set up with when the copy was made (filtersOf); none: made by an earlier version. */
+  filters?: string;
 }
+
+/** A commit of Aivenue's own: as itself, without the project's hooks and without a signature. */
+const commit = (cwd: string, message: string) => git(cwd, ['-c', 'user.name=Aivenue', '-c', 'user.email=aivenue@localhost', '-c', 'commit.gpgSign=false', 'commit', '--no-verify', '--allow-empty', '-q', '-m', message]);
 
 /**
  * Create an isolated git worktree for a run. It starts from the current working state:
@@ -105,7 +133,8 @@ export async function createWorktree(cwd: string, dataDir: string, runId: string
   // A folder or branch already there under this name holds an earlier result: not this call's to clean up.
   const taken = fs.existsSync(wtPath) || !!(await git(repo, ['branch', '--list', branch]));
   try {
-    await git(repo, ['worktree', 'add', '-b', branch, wtPath, base]);
+    const eol = await lineEnds(repo);
+    await git(repo, [...eol, 'worktree', 'add', '-b', branch, wtPath, base]);
     // Untracked (but not ignored) files are part of the user's working state too.
     const untracked = (await git(repo, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean);
     for (const rel of untracked) {
@@ -120,11 +149,11 @@ export async function createWorktree(cwd: string, dataDir: string, runId: string
       }
     }
     // Commit the starting point so the final diff contains only the agents' changes.
-    await git(wtPath, ['add', '-A']);
-    await git(wtPath, ['-c', 'user.name=Aivenue', '-c', 'user.email=aivenue@localhost', 'commit', '--no-verify', '--allow-empty', '-q', '-m', 'Aivenue: starting point']);
+    await git(wtPath, [...eol, 'add', '-A']);
+    await commit(wtPath, 'Aivenue: starting point');
     const baseCommit = await git(wtPath, ['rev-parse', 'HEAD']);
     const rel = path.relative(repo, path.resolve(cwd));
-    return { cwd: path.join(wtPath, rel), path: wtPath, branch, baseCommit, repo };
+    return { cwd: path.join(wtPath, rel), path: wtPath, branch, baseCommit, repo, filters: await filtersOf(wtPath) };
   } catch (e) {
     if (!taken) await removeWorktree({ repo, path: wtPath, branch }).catch(() => undefined);
     throw e;
@@ -150,23 +179,36 @@ export function assertIntact(wt: Pick<Worktree, 'path' | 'repo'>): void {
   }
 }
 
-/** The agents' changes as a binary-safe patch against the starting point. */
-async function patchOf(wt: Pick<Worktree, 'path' | 'baseCommit' | 'repo'>): Promise<string> {
+/**
+ * Git may store the copy's files now: the filter programs it runs for that are the user's own. One an agent added or
+ * changed would run outside that agent's sandbox. Returns the switches for the line ends.
+ */
+async function readyToStore(wt: Pick<Worktree, 'path' | 'repo' | 'filters'>): Promise<string[]> {
   assertIntact(wt);
+  if (wt.filters !== undefined && (await filtersOf(wt.path)) !== wt.filters)
+    throw new Error(L('git 設定裡的篩選程式在工作流進行中被改動，套用或保留會執行它，為了安全沒有繼續。請檢查專案的 .git/config，再到這個資料夾自己取用變更：', "A filter program in the git configuration was changed during the workflow. Applying or keeping would run it, so Aivenue stopped, for safety. Check the project's .git/config, then take the changes from this folder yourself: ") + wt.path);
   await deleteNulFiles(wt.path);
-  await git(wt.path, ['add', '-A']);
-  return (await safeGit(wt.path, ['diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', wt.baseCommit])).stdout;
+  return lineEnds(wt.repo);
+}
+
+/** The agents' changes as a patch against the starting point: its bytes, one character each (a file need not be UTF-8). */
+async function patchOf(wt: Worktree, eol: string[]): Promise<string> {
+  await git(wt.path, [...eol, 'add', '-A']);
+  const r = await safeGit(wt.path, [...eol, 'diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', wt.baseCommit], { encoding: 'latin1' });
+  if (r.error || r.code !== 0) throw new Error(r.error ?? `git diff: ${r.stderr.trim()}`);
+  return r.stdout;
 }
 
 /** Apply the agents' changes to the user's working tree as uncommitted changes. */
 export async function applyWorktree(wt: Worktree): Promise<string> {
-  const patch = await patchOf(wt);
-  if (!patch.trim()) return L('沒有需要套用的變更', 'Nothing to apply');
+  const eol = await readyToStore(wt);
+  const input = await patchOf(wt, eol);
+  if (!input.trim()) return L('沒有需要套用的變更', 'Nothing to apply');
   try {
-    await git(wt.repo, ['apply', '--whitespace=nowarn', '-'], patch);
+    await git(wt.repo, [...eol, 'apply', '--whitespace=nowarn', '-'], { input, encoding: 'latin1' });
   } catch {
     // The user's files moved on meanwhile: let git merge hunk by hunk.
-    await git(wt.repo, ['apply', '--3way', '--whitespace=nowarn', '-'], patch);
+    await git(wt.repo, [...eol, 'apply', '--3way', '--whitespace=nowarn', '-'], { input, encoding: 'latin1' });
   }
   // The changes are in the user's project now; a copy that can't be removed yet must not make this look failed.
   await removeWorktree(wt).catch(() => undefined);
@@ -175,10 +217,8 @@ export async function applyWorktree(wt: Worktree): Promise<string> {
 
 /** Keep the result on its branch (committed) and remove the worktree folder. */
 export async function keepWorktree(wt: Worktree): Promise<string> {
-  assertIntact(wt);
-  await deleteNulFiles(wt.path);
-  await git(wt.path, ['add', '-A']);
-  await git(wt.path, ['-c', 'user.name=Aivenue', '-c', 'user.email=aivenue@localhost', 'commit', '--no-verify', '--allow-empty', '-q', '-m', 'Aivenue: result']);
+  await git(wt.path, [...(await readyToStore(wt)), 'add', '-A']);
+  await commit(wt.path, 'Aivenue: result');
   // The result is on its branch now; a folder that can't be removed yet must not make this look failed.
   await removeFolder(wt).catch(() => undefined);
   return L(`已保留在分支 ${wt.branch}，可以用 git merge 或 cherry-pick 取用`, `Kept on branch ${wt.branch}; merge or cherry-pick it with git`);

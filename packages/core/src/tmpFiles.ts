@@ -12,7 +12,7 @@ import type { RunHost } from './types';
 function drop(files: string[]) {
   for (const f of files) {
     try {
-      fs.rmSync(f, { recursive: true, force: true });
+      fs.rmSync(f, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     } catch {
       // left
     }

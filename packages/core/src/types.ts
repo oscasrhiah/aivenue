@@ -1736,7 +1736,7 @@ export interface WorkflowRun {
   /** Actions waiting for the user's approval, also those no agent waits for any more (`abandoned`). */
   approvals?: ApprovalRequest[];
   /** Worktree isolation: where the agents work and what happened to the result. */
-  worktree?: { path: string; branch: string; baseCommit: string; repo: string; origCwd: string; cwd: string; state: 'active' | 'applied' | 'discarded' | 'kept'; note?: string };
+  worktree?: { path: string; branch: string; baseCommit: string; repo: string; filters?: string; origCwd: string; cwd: string; state: 'active' | 'applied' | 'discarded' | 'kept'; note?: string };
   /** `chat` entries are shown as divider lines in the conversation. */
   log: { ts: number; text: string; level: 'info' | 'warn' | 'error'; chat?: boolean }[];
   /**

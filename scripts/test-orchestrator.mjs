@@ -6715,6 +6715,39 @@ const writesOne = async (o, secret, a) => {
   await o.callTool(secret, 'submit_work', { summary: 'done' });
 };
 
+test('交給審查者的變更清單：agent 推送過也照樣用 git 讀；只讀不跑 git 的篩選程式（例如 Git LFS），不會在你的 .git 裡多寫東西', async () => {
+  const { orch, cwd } = setup();
+  const git = gitProject(cwd);
+  const mark = path.join(cwd, '..', 'filter-ran');
+  const script = path.join(cwd, '..', 'filter.cjs');
+  fs.writeFileSync(script, `require('fs').appendFileSync(${JSON.stringify(mark)}, 'x'); process.stdin.pipe(process.stdout);`);
+  git('config', 'filter.mark.clean', `"${process.execPath.replace(/\\/g, '/')}" "${script.replace(/\\/g, '/')}"`);
+  fs.writeFileSync(path.join(cwd, '.gitattributes'), '*.big filter=mark\n');
+  fs.writeFileSync(path.join(cwd, 'model.big'), 'v1');
+  git('add', '-A');
+  git('commit', '-q', '-m', 'second');
+  assert.ok(fs.existsSync(mark), 'git runs it when it stores the file');
+  fs.rmSync(mark);
+  let asked = '';
+  fakeAgents(orch, {
+    executor: [async (o, secret) => {
+      fs.writeFileSync(path.join(cwd, 'model.big'), 'version 2');
+      // As `git push -u` leaves it.
+      git('config', 'branch.main.remote', 'origin');
+      git('config', 'branch.main.merge', 'refs/heads/main');
+      await o.callTool(secret, 'submit_work', { summary: 'done' });
+    }],
+    code_reviewer: [async (o, secret, a) => {
+      asked = a.prompt;
+      await o.callTool(secret, 'submit_review', defaults.code_reviewer.args);
+    }],
+  });
+  const run = await finished(orch, orch.start(config(cwd, withoutPlan)).id);
+  assert.equal(run.status, 'completed', run.error);
+  assert.match(asked, /git status --porcelain:\n ?M model\.big/);
+  assert.equal(fs.existsSync(mark), false);
+});
+
 test('刪除對話：還沒處理的隔離副本，連同副本資料夾、git 裡的登記和分支一起移除；清單先標出這種對話；已保留的分支不動', async () => {
   const { orch, cwd } = setup();
   const git = gitProject(cwd);
