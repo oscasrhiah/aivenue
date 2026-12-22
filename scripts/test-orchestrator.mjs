@@ -602,6 +602,57 @@ test('停止一個 agent，它還在結束時又按一次：只停一次，紀�
   await finished(orch, id);
 });
 
+test('等你核准時不算沒有進展：不會再問「要怎麼處理」，也不會跟上層說子 agent 卡住；電腦睡眠的時間不算進時間上限與等待時間，醒來也不會馬上問', async () => {
+  const { orch, cwd } = setup();
+  let subId;
+  let ask;
+  let told;
+  fakeAgents(orch, {
+    subagent: [async (o, secret) => void (await o.callTool(secret, 'confirm_external_action', PUSH))],
+    executor: [
+      async (o, secret, a) => {
+        subId = JSON.parse(await o.callTool(secret, 'spawn_subagent', { provider: 'fake2', task: 'push it' })).subagent_id;
+        ask = async () => (told = await o.callTool(secret, 'list_agents', {}));
+        return cutOff(a, 's1');
+      },
+    ],
+  });
+  const id = orch.start(config(cwd, { ...noPlan, subagents: { enabled: true, allowed: ['fake2'], maxDepth: 1, maxConcurrent: 3 }, limits: { enabled: true, maxMinutes: 60, noProgressMinutes: 5 } })).id;
+  const r = orch.runs.get(id);
+  const card = await until(() => ask && r.approvals?.[0]);
+  const quiet = (min) => {
+    r.lastProgressAt = Date.now() - min * 60_000;
+    r.agents[subId].lastEventAt = Date.now() - min * 60_000;
+    orch.watch(r);
+  };
+  quiet(12);
+  await ask();
+  assert.equal(r.pending, undefined);
+  assert.doesNotMatch(told, /no activity for/);
+  // Asleep for eight hours while the card waits: neither work nor waiting for the user.
+  const clock = Date.now;
+  try {
+    Date.now = () => clock() + 8 * 3600_000;
+    orch.watch(r);
+    assert.deepEqual([r.status, r.pending, orch.incompleteWhy.get(id)], ['running', undefined, undefined]);
+    orch.approve(id, card.id, 'allow');
+    await until(() => !r.approvals?.length);
+    // ...and for eight more while it works.
+    Date.now = () => clock() + 16 * 3600_000;
+    orch.watch(r);
+    assert.deepEqual([r.status, r.pending, orch.incompleteWhy.get(id)], ['running', undefined, undefined]);
+    orch.touch(r);
+    assert.ok(Math.abs(r.timing.idleMs - 16 * 3600_000) < 60_000 && r.timing.waitingMs < 60_000, JSON.stringify(r.timing));
+    // Without a card and awake it still asks.
+    quiet(6);
+    assert.match((await waitPending(orch, id)).pending.message, /5 分鐘沒有進展|No progress for 5 minutes/);
+  } finally {
+    Date.now = clock;
+    orch.cancel(id);
+  }
+  await finished(orch, id);
+});
+
 test('使用者停止、重跑 sub agent：上層 agent 收到通知並改收新的結果', async () => {
   const { orch, cwd } = setup();
   const seen = [];

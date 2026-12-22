@@ -6834,6 +6834,20 @@ export class Orchestrator {
   private watch(run: WorkflowRun) {
     if (!['running', 'waiting_human', 'paused'].includes(run.status)) return;
     void this.adoptGpuJobs(run).catch(() => undefined);
+    // The computer slept since the last look (there is one every 15 s): nobody worked, and nobody was silent.
+    const gap = now() - (this.watchedAt.get(run.id) ?? now());
+    this.watchedAt.set(run.id, now());
+    let changed = gap > 60000;
+    if (changed) {
+      const t = (run.timing ??= { waitingMs: 0 });
+      // (A wait for a quota reset does not count anyway.)
+      if (t.idleSince === undefined) t.idleMs = (t.idleMs ?? 0) + gap;
+      if (t.waitingSince !== undefined) t.waitingSince += gap;
+      for (const a of Object.values(run.agents)) if (a.status === 'running') a.lastEventAt = now();
+    }
+    // Nor is waiting for the user's approval a standstill.
+    const asks = (run.approvals ?? []).filter((x) => !x.abandoned);
+    if (changed || asks.length) run.lastProgressAt = now();
     const lim = run.config.limits;
     // Time and cost: the run stops as incomplete (a cycle limit is checked between cycles).
     const hit = run.status !== 'paused' ? limitHit(lim ? { ...lim, maxCycles: undefined } : undefined, { startedAt: startedAt(run), now: now(), costUsd: this.runCost(run), cycles: 0 }) : undefined;
@@ -6859,13 +6873,10 @@ export class Orchestrator {
           .catch(() => undefined);
       }
     }
-    // The computer slept since the last look (there is one every 15 s): its agents were not silent, they slept too.
-    let changed = now() - (this.watchedAt.get(run.id) ?? now()) > 60000;
-    this.watchedAt.set(run.id, now());
-    if (changed) for (const a of Object.values(run.agents)) if (a.status === 'running') a.lastEventAt = now();
     for (const a of Object.values(run.agents)) {
+      if (asks.some((x) => x.agentId === a.id)) a.lastEventAt = now();
       if (a.status !== 'running' || a.waiting || now() - (a.lastEventAt ?? a.startedAt ?? now()) < STALL_MS) continue;
-      if (!a.stalledAt && !run.approvals?.some((x) => x.agentId === a.id && !x.abandoned)) {
+      if (!a.stalledAt) {
         a.stalledAt = now();
         changed = true;
       }
