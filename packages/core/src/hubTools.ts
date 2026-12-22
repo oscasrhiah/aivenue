@@ -300,7 +300,7 @@ export const TOOL_DEFS: Record<string, ToolDef> = {
   wait_for: {
     name: 'wait_for',
     description:
-      'Wait until a condition holds, checking it every interval_sec (e.g. a training run finished, a file exists, a server answers, a GPU is free). Waits up to ~50 s per call and returns status "waiting" with a wait_id: call again with that wait_id to keep waiting (the timeout and history are kept, also across an Aivenue restart). With gpus, Aivenue also locks that many free GPUs as soon as the condition holds (re-checked under the lock) and returns their indices.',
+      'Wait until a condition holds, checking it every interval_sec (e.g. a training run finished, a file exists, a server answers, a GPU is free). When it takes long, returns status "waiting" with a wait_id: call again with that wait_id to keep waiting (the timeout and history are kept, also across an Aivenue restart). With gpus, Aivenue also locks that many free GPUs as soon as the condition holds (re-checked under the lock) and returns their indices.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -457,7 +457,7 @@ export const TOOL_DEFS: Record<string, ToolDef> = {
   wait_subagent: {
     name: 'wait_subagent',
     description:
-      'Wait (up to ~50s) for a sub-agent and return its status and result. Call again while status is "running". The result is the sub-agent\'s own account; checks_seen lists the checks Aivenue saw it run and how they ended. A result longer than one page is marked result_truncated, with the call for the next page.',
+      'Wait for a sub-agent and return its status and result. Call again while status is "running". The result is the sub-agent\'s own account; checks_seen lists the checks Aivenue saw it run and how they ended. A result longer than one page is marked result_truncated, with the call for the next page.',
     inputSchema: {
       type: 'object',
       properties: { subagent_id: { type: 'string' }, timeout_sec: { type: 'number' }, page: { type: 'number', description: 'Page of a long result: 1 (default) is the start, 2 the next 20000 characters, and so on.' } },
@@ -504,7 +504,7 @@ export const TOOL_DEFS: Record<string, ToolDef> = {
   send_message: {
     name: 'send_message',
     description:
-      'Message another agent while it works: ask it, tell it something or hand it work. Only the agent that started you, sub-agents you started and sub-agents working beside you (list_agents marks them); the implementer can also ask the planner and the reviewers. It reads the message with its next Aivenue tool call. kind "question" waits up to ~50 s for the answer; one that comes later arrives with any of your tool results.',
+      'Message another agent while it works: ask it, tell it something or hand it work. Only the agent that started you, sub-agents you started and sub-agents working beside you (list_agents marks them); the implementer can also ask the planner and the reviewers. It reads the message with its next Aivenue tool call. kind "question" waits a while for the answer; one that comes later arrives with any of your tool results.',
     inputSchema: {
       type: 'object',
       properties: {

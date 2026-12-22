@@ -1412,6 +1412,18 @@ test('只回答別的 agent 問題的那一輪不能改檔案：唯讀旗標和�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('CLI 讓一次工具呼叫跑多久：供應商定義裡寫的，和啟動它時設的一樣（Claude Code、Codex、Qwen Code 各 10 分鐘），其他家沒有設就不寫；給 agent 的說明不寫死等待秒數', () => {
+  const of = (id) => W.BUILTIN_PROVIDERS.find((p) => p.id === id);
+  const started = {
+    claude: Number(of('claude').run.env.MCP_TOOL_TIMEOUT) / 1000,
+    codex: Number(of('codex').mcpFlags.flat().join(' ').match(/tool_timeout_sec=(\d+)/)[1]),
+    qwen: of('qwen').mcpServerExtra.timeout / 1000,
+  };
+  assert.deepEqual(started, { claude: 600, codex: 600, qwen: 600 });
+  assert.deepEqual(Object.fromEntries(W.BUILTIN_PROVIDERS.filter((p) => p.toolTimeoutSec).map((p) => [p.id, p.toolTimeoutSec])), started);
+  for (const t of Object.values(W.TOOL_DEFS)) assert.doesNotMatch(t.description, /~ ?50/, t.name);
+});
+
 test('解碼：capture（git 等指令）與 wait_for 的檢查指令，輸出跨 chunk 也不會斷字', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-decode-'));
   const script = chunkedWriter(dir, 'writer.js', [`${KNOWN}\n`]);

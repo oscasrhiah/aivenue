@@ -115,7 +115,7 @@ export interface ProviderSpec {
   mcpServerExtra?: Record<string, unknown>;
   /**
    * Seconds the CLI lets one MCP tool call run, as the settings above start it (0 or missing: not known; many give up
-   * after 60).
+   * after 60). A waiting tool may then hold a call longer, so the agent does not have to call again every 50 s.
    */
   toolTimeoutSec?: number;
   /**

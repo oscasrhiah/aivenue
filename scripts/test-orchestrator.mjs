@@ -5136,6 +5136,48 @@ test('CLI 放棄等待卻沒有通知：寫明時限的，時限到之前就結�
   });
 });
 
+test('等待的工具一次等多久照 CLI 的時限：10 分鐘的等 4 分鐘，沒寫的照舊 50 到 55 秒；agent 不等了就立刻結束，通知留給下一個結果', async () => {
+  const at = (toolTimeoutSec) => setup({ registry: { get: (id) => ({ ...spec(id), toolTimeoutSec }) } });
+  const ms = (t, margin) => at(t).orch.waitMs({ provider: 'fake' }, margin) / 1000;
+  assert.deepEqual([ms(600), ms(600, 5), ms(undefined), ms(undefined, 5), ms(90), ms('x'), ms(-1), ms(3)], [240, 240, 50, 55, 80, 50, 50, 1]);
+
+  const got = {};
+  const { orch, cwd } = at(12);
+  const never = `"${process.execPath}" -e "process.exit(1)"`;
+  const timed = async (p) => {
+    const t = Date.now();
+    const said = await orSoon(p, 8000);
+    return { said, ms: Date.now() - t };
+  };
+  fakeAgents(orch, {
+    subagent: [async (o, secret, a) => cutOff(a, 'sub')],
+    executor: [
+      async (o, secret) => {
+        const { subagent_id } = JSON.parse(await o.callTool(secret, 'spawn_subagent', { provider: 'fake2', task: 'Wait' }));
+        got.sub = await timed(o.callTool(secret, 'wait_subagent', { subagent_id }));
+        got.wait = await timed(o.callTool(secret, 'wait_for', { check: never, interval_sec: 60 }));
+        // Waiting does not count as "no progress", as calling again every 50 s did not.
+        got.quiet = Date.now() - [...o.runs.values()][0].lastProgressAt;
+        // The CLI gives up on a wait: it ends, and what was to come with its result comes with the next one.
+        o.notify(Object.values([...o.runs.values()][0].agents).find((x) => x.role === 'executor').id, 'KEPT');
+        const cli = new AbortController();
+        setTimeout(() => cli.abort(), 200);
+        got.cut = await timed(o.callTool(secret, 'wait_subagent', { subagent_id }, cli.signal));
+        got.next = await o.callTool(secret, 'list_agents', {});
+        await o.callTool(secret, 'stop_subagent', { subagent_id });
+        await o.callTool(secret, 'submit_work', { summary: 'done' }).catch(() => undefined);
+      },
+    ],
+  });
+  await settle(orch, orch.start(withSubs(cwd)).id);
+  for (const k of ['sub', 'wait']) assert.ok(got[k].ms >= 1500 && got[k].ms < 6000, `${k}: ${got[k].ms} ms`);
+  assert.equal(JSON.parse(got.sub.said).status, 'running');
+  assert.equal(JSON.parse(got.wait.said).status, 'waiting');
+  assert.ok(got.quiet < 1000, `${got.quiet} ms without progress`);
+  assert.ok(got.cut.ms < 1500 && !got.cut.said.includes('KEPT'), `${got.cut.ms} ms: ${got.cut.said}`);
+  assert.match(got.next, /KEPT/);
+});
+
 test('過了一分鐘才有的結果：CLI 讓工具跑 10 分鐘的，照樣帶上給 agent 的通知；沒寫時限的，留給下一個結果', async () => {
   for (const [toolTimeoutSec, carried] of [[600, true], [undefined, false]]) {
     const { orch, cwd } = setup({ registry: { get: (id) => ({ ...spec(id), toolTimeoutSec }) } });

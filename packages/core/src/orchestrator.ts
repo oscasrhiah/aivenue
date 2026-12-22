@@ -2181,6 +2181,11 @@ export class Orchestrator {
     return sec > 0 ? sec : undefined;
   }
 
+  /** How long a waiting tool holds one call of this agent: `margin` seconds less than its CLI allows (60 s when not known), at most 4 minutes. */
+  private waitMs(info: Pick<AgentRunInfo, 'provider'>, margin = 10): number {
+    return Math.max(1, Math.min(240, (this.toolTimeout(info) ?? 60) - margin)) * 1000;
+  }
+
   /** `caller`: aborted when nobody waits for the result any more (its connection to the hub closed). */
   async callTool(secret: string, name: string, args: Record<string, unknown>, caller?: AbortSignal): Promise<string> {
     const s = this.sessions.get(secret);
@@ -4378,7 +4383,11 @@ export class Orchestrator {
     const until = now() + ms;
     let over = false;
     const watch = async () => {
-      while (!over && now() < until && !o.ready?.() && !this.mail.get(info.id)?.length && !call.gone.aborted && !this.stoppedByUser.has(info.id)) await sleep(Math.min(250, until - now()));
+      while (!over && now() < until && !o.ready?.() && !this.mail.get(info.id)?.length && !call.gone.aborted && !this.stoppedByUser.has(info.id)) {
+        // (Not "no progress": the user is not asked about a wait, however long one call of it lasts.)
+        run.lastProgressAt = now();
+        await sleep(Math.min(250, until - now()));
+      }
     };
     await Promise.race([watch(), ...(o.done ? [o.done] : [])]);
     over = true;
@@ -4527,8 +4536,8 @@ export class Orchestrator {
   }
 
   /**
-   * Wait for the answer to a question, up to ~50 s from the start of the call (some CLIs give up on one after 60 s); the
-   * answer itself comes as mail, with this result (callTool).
+   * Wait for the answer to a question, as long as the agent's CLI lets the call run (waitMs, from its start); the answer
+   * itself comes as mail, with this result (callTool).
    */
   private async waitAnswer(run: WorkflowRun, info: AgentRunInfo, q: AgentMessage, call: ToolCall): Promise<string> {
     const target = run.agents[q.to];
@@ -4537,7 +4546,7 @@ export class Orchestrator {
       info.waiting = target.title ? L(`等「${target.title}」回覆`, `Waiting for "${target.title}" to answer`) : L(`等 ${this.label(target)} 回覆`, `Waiting for ${this.label(target)} to answer`);
       this.touch(run);
       try {
-        await this.waitOrMail(run, info, Math.max(0, 50000 - (now() - call.since)), call, { ready: () => !!answer() || !!target.endedAt });
+        await this.waitOrMail(run, info, Math.max(0, this.waitMs(info) - (now() - call.since)), call, { ready: () => !!answer() || !!target.endedAt });
       } finally {
         info.waiting = undefined;
         this.touch(run);
@@ -4592,7 +4601,7 @@ export class Orchestrator {
     const child = run.agents[id];
     // Also used to collect advice that took longer than ask_advisor waits.
     if (!child || (child.role !== 'subagent' && child.role !== 'advisor')) throw new Error(`Unknown subagent_id ${id}`);
-    const timeout = Math.min(Math.max(Number(args.timeout_sec) || 50, 1), 55) * 1000;
+    const timeout = Math.min(Math.max(Number(args.timeout_sec) * 1000 || this.waitMs(info), 1000), this.waitMs(info, 5));
     if (child.status === 'running' || child.status === 'queued') await this.waitOrMail(run, info, timeout, call, { done: this.agentDone.get(id) });
     const finished = child.status !== 'running' && child.status !== 'queued';
     return JSON.stringify({
@@ -5549,7 +5558,7 @@ export class Orchestrator {
       });
     this.agentDone.set(child.id, done);
     // Most advice arrives within a tool call's time limit; otherwise hand back an id to wait on.
-    await this.waitOrMail(run, asker, 55000, call, { done });
+    await this.waitOrMail(run, asker, this.waitMs(asker, 5), call, { done });
     if (child.status === 'running' || child.status === 'queued') {
       return JSON.stringify({ advisor_id: child.id, status: 'running', hint: `The advisor is still thinking. Call wait_subagent {"subagent_id": "${child.id}"} to get the advice.` });
     }
@@ -5648,7 +5657,7 @@ export class Orchestrator {
     this.touch(run);
   }
 
-  /** wait_for: check a condition every interval until it holds (then lock GPUs if asked), up to ~50 s per call. */
+  /** wait_for: check a condition every interval until it holds (then lock GPUs if asked), up to waitMs per call. */
   private async waitFor(run: WorkflowRun, info: AgentRunInfo, args: Record<string, unknown>, call: ToolCall): Promise<string> {
     const wid = typeof args.wait_id === 'string' ? args.wait_id.trim() : '';
     const asked = wid ? run.messages?.find((m) => m.id === wid && m.from === info.id) : undefined;
@@ -5666,7 +5675,7 @@ export class Orchestrator {
     w.agentId = info.id;
     let gpus: number[] | undefined;
     let broken = false;
-    const until = now() + 50000;
+    const until = now() + this.waitMs(info);
     info.waiting = L(`等待條件：${w.check.slice(0, 80)}${w.gpus ? `（之後鎖定 ${w.gpus} 張 GPU）` : ''}`, `Waiting for: ${w.check.slice(0, 80)}${w.gpus ? ` (then lock ${w.gpus} GPU)` : ''}`);
     this.touch(run);
     try {
