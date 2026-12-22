@@ -1135,9 +1135,17 @@ export class Orchestrator {
     return { lastSeq, exitCode: null, finalText: '', error: L('已停止', 'Stopped'), resumed: false };
   }
 
+  /** Words its CLI had not read when the turn ended: told again, before what the user said since. */
+  private tellAgain(run: WorkflowRun, info: AgentRunInfo, words: string) {
+    const since = this.takeSaid(run, info);
+    this.tellNext(run, words, info);
+    this.tellNext(run, since, info);
+  }
+
   /**
    * invoke(), surviving pauses: an agent stopped by a pause waits for resume and then continues its own
-   * session (or starts the same turn again when the CLI cannot resume).
+   * session (or starts the same turn again when the CLI cannot resume). What a turn was to say and its CLI had not read,
+   * because it was cut off before the model answered, is said again.
    */
   private async invokePausable(run: WorkflowRun, info: AgentRunInfo, prompt: string, mode: 'write' | 'readonly', resume?: string, seqStart?: number, o: { fresh?: string; goesOn?: boolean } = {}): Promise<RunAgentResult> {
     await this.waitIfPaused(run, info);
@@ -1150,11 +1158,15 @@ export class Orchestrator {
     // A prompt that only continues a conversation says too little once that one is gone (moved to another provider).
     const start = () => (resume ? prompt : (o.fresh ?? prompt)) + (first ? this.userSays(run, info, first) : '');
     let res = await this.invoke(run, info, start(), mode, resume, seqStart, o.goesOn);
+    const unread = () => !!res.error && !res.answered;
     // (Failed before it read that: the next try gets it.)
-    if (first && !info.parentId && res.error && !res.answered) {
-      this.tellNext(run, first);
+    if (first && unread()) {
+      this.tellAgain(run, info, first);
       first = undefined;
     }
+    // Its CLI has read the prompt, in the conversation that goes on; and it still has to read that the plan was updated.
+    let begun = false;
+    let planNews = false;
     while (this.pausedAgents.delete(info.id) && !this.aborted(run)) {
       info.status = 'paused';
       this.touch(run);
@@ -1175,13 +1187,16 @@ export class Orchestrator {
       if (again) resume = undefined;
       // (One that answers a question goes on with that: the agent that asked gets the user's message.)
       const note = info.answersAs ? undefined : [said, paused].filter(Boolean).join('\n') || undefined;
+      // A conversation its CLI had not begun is begun anew. (`answered` is only said of a turn whose CLI was started.)
+      if (res.answered === false && !res.resumed) info.sessionId = res.sessionId = undefined;
       const session = moved || again ? undefined : (res.sessionId ?? info.sessionId);
+      begun = !!session && (begun || !unread());
       const spec = this.d.registry.get(info.provider);
       const canResume = !!(session && spec?.run.resume && spec.capabilities?.resume !== false);
       // It replied that the message changes the plan: the planner updates it, then this agent goes on with that.
       const amend = this.amendFor.get(info.id);
       this.amendFor.delete(info.id);
-      const updated = amend ? await this.amendPlan(run, amend) : false;
+      const updated: boolean = amend ? await this.amendPlan(run, amend) : planNews;
       if (updated) this.tellNext(run, note);
       const extra = updated ? `\n\n${P.planUpdatedPrompt(run.plan)}` : note ? this.userSays(run, info, note) : '';
       const since = now();
@@ -1190,9 +1205,12 @@ export class Orchestrator {
           ? await this.invoke(run, info, P.userAnswerPrompt(question.question, answer) + extra, mode, session, res.lastSeq, true)
           : await this.invoke(run, info, `${start()}\n\n${P.userAnswerPrompt(question.question, answer)}${extra}`, mode, resume, res.lastSeq)
         : canResume
-        ? await this.invoke(run, info, (updated ? '' : P.resumeAfterPause()) + extra, mode, session, res.lastSeq, true)
+        ? await this.invoke(run, info, (updated ? '' : begun ? P.resumeAfterPause() : prompt) + extra, mode, session, res.lastSeq, begun || o.goesOn)
         : await this.invoke(run, info, start() + extra, mode, resume, res.lastSeq);
       if (note && !updated) this.autoReply(run, info, since);
+      planNews = updated && unread();
+      const words = [question && answer !== undefined && `Their answer to your question "${question.question}": ${answer}`, !updated && note].filter(Boolean).join('\n');
+      if (words && unread()) this.tellAgain(run, info, words);
     }
     return res;
   }
@@ -1536,9 +1554,12 @@ export class Orchestrator {
   private questions = new Map<string, { question: string; options: string[] }>();
   /** One question at a time per workflow (sub-agents may ask while another waits). */
   private askLocks = new Map<string, Promise<unknown>>();
+  /** Agents that go on only once the user has answered: a question of their own or about their account, or one of the sub-agent they wait for. */
+  private asking = new Set<string>();
 
   /** Runs `fn` once no other question of this workflow is waiting for the user; not for an agent stopped by then. */
   private async oneAsk<T>(run: WorkflowRun, info: AgentRunInfo, fn: () => Promise<T>): Promise<T | undefined> {
+    this.asking.add(info.id);
     const before = this.askLocks.get(run.id) ?? Promise.resolve();
     let done!: () => void;
     const mine = new Promise<void>((r) => (done = r));
@@ -1547,6 +1568,7 @@ export class Orchestrator {
     try {
       return this.stoppedByUser.has(info.id) ? undefined : await fn();
     } finally {
+      this.asking.delete(info.id);
       done();
     }
   }
@@ -1924,12 +1946,17 @@ export class Orchestrator {
   }
 
   /**
-   * An agent whose turn waitSubagent ended, because its sub-agent's account has no quota until later: it goes on once that
-   * sub-agent does (or is stopped), and earlier for a message.
+   * An agent whose turn waitSubagent ended, because its sub-agent waits for the user, or its account has no quota until
+   * later: it goes on once that sub-agent does (or is stopped), and earlier for a message.
    */
   private async untilChildGoesOn(run: WorkflowRun, info: AgentRunInfo) {
     const child = run.agents[this.heldForChild.get(info.id) ?? ''];
     this.heldForChild.delete(info.id);
+    if (child && this.asking.has(child.id)) {
+      this.asking.add(info.id);
+      while (this.asking.has(child.id) && !this.aborted(run) && !this.stoppedByUser.has(info.id) && !this.hasNews(info) && !this.toldMore(run, info)) await sleep(500);
+      this.asking.delete(info.id);
+    }
     if (!child?.resetsAt) return;
     const account = this.waitedFor.get(child.id) ?? child.provider;
     const saved = () => run.resets?.[account];
@@ -2616,6 +2643,8 @@ export class Orchestrator {
   /** Every stop in progress is over, every isolated copy applied or kept to the end, and a workflow that had just ended has kept what it changed, in five seconds at most (Aivenue is closing). */
   async stopsDone(): Promise<void> {
     await Promise.allSettled([...this.stops.values(), ...this.copyWork]);
+    // (First the CLIs: such a workflow waits for those of its sub-agents.)
+    await allEnded();
     const ending = [...this.executions].filter(([id]) => !this.runs.get(id)?.stoppedAt).map(([, done]) => done);
     await within<unknown>(5000, Promise.allSettled(ending), () => undefined);
     await allEnded();
@@ -3219,6 +3248,8 @@ export class Orchestrator {
         const notify = args.notify_when_done === true || undefined;
         list.push({ pid, purpose: String(args.purpose ?? '').slice(0, 200), cleanup, agentId: info.id, startedAt: now(), alive: pidAlive(pid), checkedAt: now(), log: str('log'), watchFile: str('watch_file'), expectedBytes: expected, notify });
         run.processes = list;
+        // (Aivenue had found it too, and asked for this.)
+        this.notices.set(info.id, (this.notices.get(info.id) ?? []).filter((n) => !n.includes(`track_process {pid: ${pid},`)));
         void this.markStart(run, list[list.length - 1]);
         const launchNote = await this.matchLaunch(run, info, pid, str('launch'));
         this.touch(run);
@@ -3311,7 +3342,7 @@ export class Orchestrator {
         if (typeof args.handoff === 'string' && args.handoff.trim()) {
           child.handoff = args.handoff.trim().slice(0, 300);
           this.touch(run);
-          return `${id} keeps running after your turn; hand-off noted.`;
+          return `${id} keeps running after your turn, until the workflow ends at the latest; hand-off noted.`;
         }
         if (child.status === 'running' || child.status === 'queued' || child.status === 'paused') {
           this.agentAborts.get(id)?.abort();
@@ -4084,7 +4115,9 @@ export class Orchestrator {
       const procs = (run.processes ?? []).filter((p) => p.alive).length;
       // The batches as the screen shows them (batches.ts): blocked when the latest attempt of one failed.
       const blocked = batchCounts(runBatches(Object.values(run.agents), (a) => a.title ?? a.task ?? '')).blocked;
-      const rest = [procs ? L(`背景程序 ${procs} 個仍在執行`, `${procs} background process(es) still running`) : '', blocked ? L(`${blocked} 個子 agent 批次最後一次嘗試失敗`, `${blocked} sub-agent batch(es) failed on their last attempt`) : ''].filter(Boolean).join(L('；', '; '));
+      // (Stopped below, see endAgents.)
+      const cut = Object.values(run.agents).filter((a) => a.handoff && ['running', 'queued', 'paused'].includes(a.status)).length;
+      const rest = [procs ? L(`背景程序 ${procs} 個仍在執行`, `${procs} background process(es) still running`) : '', cut ? L(`${cut} 個交接出去的子 agent 還沒做完，已停止`, `${cut} handed-off sub-agent(s) had not finished and were stopped`) : '', blocked ? L(`${blocked} 個子 agent 批次最後一次嘗試失敗`, `${blocked} sub-agent batch(es) failed on their last attempt`) : ''].filter(Boolean).join(L('；', '; '));
       this.log(run, `${run.config.verify?.enabled ? L('本輪工作流完成 ✅ 目標驗收通過', 'This round of the workflow is complete ✅ goal verified') : L('本輪工作流完成 ✅', 'This round of the workflow is complete ✅')}${rest ? L(`（${rest}）`, ` (${rest})`) : ''}`, 'info', true);
     } catch (e) {
       const why = e instanceof Incomplete ? e.message : this.incompleteWhy.get(run.id);
@@ -4103,18 +4136,12 @@ export class Orchestrator {
         true,
       );
       for (const st of Object.values(run.stages)) if (st && (st.status === 'running' || st.status === 'pending')) st.status = cancelled || why ? 'cancelled' : 'failed';
-      for (const a of Object.values(run.agents)) {
-        if (a.status === 'running' || a.status === 'queued' || a.status === 'paused') {
-          this.agentAborts.get(a.id)?.abort();
-          a.status = 'cancelled';
-          a.endedAt ??= now();
-        }
-      }
     } finally {
       // Saved together with its state: Aivenue may be closed before the rest here is done, and it would then never have
       // ended, or go on waiting for the user's answer.
       run.pending = undefined;
       run.endedAt = now();
+      await this.endAgents(run);
       await this.memoryEnd(run);
       this.endRunResources(run);
       // The idle countdown of the CLIs it kept starts now.
@@ -4125,8 +4152,6 @@ export class Orchestrator {
       this.graphifyEnd(run);
       this.baselines.delete(run.id);
       this.closeApprovals(run);
-      // (A sub-agent handed off may still wait for a quota reset: it ends with the workflow.)
-      for (const w of [...this.waits.values()]) if (w.run === run) this.stopWaiting(w.info);
       run.resets = undefined;
       run.pending = undefined;
       run.stopAsked = undefined;
@@ -5213,7 +5238,6 @@ export class Orchestrator {
       }
       // What the user said to it that stands in this prompt, or in the conversation it goes on with (unless its CLI compacted that).
       const heard = [...(this.telling.get(info.id) ?? []).filter((x) => prompt.includes(x)), ...((resume && !this.recapDue.has(resume) && this.toldIn.get(resume)) || [])];
-      this.telling.delete(info.id);
       const caps = this.d.capabilities;
       // Skills are announced once per conversation; a resumed session already has them.
       const skills = resume || lean ? '' : caps.skillsBlock(info.role, run.config.cwd);
@@ -5372,6 +5396,8 @@ export class Orchestrator {
       // The conversation holds what this turn sent once the model answered, also when the turn was stopped (the user
       // stepping in) or failed later: its next turn gets only what is new, not the shared context again.
       const delivered = !res.error || !!res.answered;
+      // (A prompt that was not read may be said again, with these words in it.)
+      if (delivered) this.telling.delete(info.id);
       if (told && !delivered) run.untold = [told, run.untold].filter(Boolean).join('\n');
       if (res.sessionId && delivered && heard.length) this.toldIn.set(res.sessionId, heard);
       if (res.sessionId && !newOnly && delivered) this.sharedSeen.set(`${run.id}|${res.sessionId}`, sharedAt);
@@ -6023,7 +6049,7 @@ export class Orchestrator {
     const text = res.finalText.trim();
     if (res.error) {
       // (Not read: it comes with its next turn.)
-      if (!res.answered) this.tellNext(run, said, info);
+      if (said && !res.answered) this.tellAgain(run, info, said);
       for (const m of open()) m.readAt = undefined;
       this.mail.set(info.id, [...open(), ...(this.mail.get(info.id) ?? [])]);
     } else if (text) for (const q of open()) if (q.kind === 'question') this.post(run, { from: info.id, to: q.from, kind: 'note', replyTo: q.id, text: text.slice(0, MESSAGE_CHARS) });
@@ -6040,21 +6066,21 @@ export class Orchestrator {
     // (Paused: it asked the user something, or the user decides about its quota. It goes on after that.)
     const ended = () => !['running', 'queued', 'paused'].includes(child.status);
     if (!ended() || child.resetsAt) await this.waitOrMail(run, info, timeout, call, { done: this.agentDone.get(id) });
-    // It waits for a quota reset: this agent's turn ends too, instead of asking again every few minutes until then.
-    const noQuota = child.resetsAt && `It waits for a quota reset at ${new Date(child.resetsAt).toISOString()}.`;
-    if (noQuota && !this.hasNews(info) && !call.gone.aborted && this.resumes(info.provider)) {
+    // It waits for a quota reset, or for the user, who may be away all night: this agent's turn ends too, instead of asking again every few minutes until then.
+    const held = child.resetsAt ? `It waits for a quota reset at ${new Date(child.resetsAt).toISOString()}.` : this.asking.has(id) ? 'It waits for the user.' : undefined;
+    if (held && !this.hasNews(info) && !call.gone.aborted && this.resumes(info.provider)) {
       this.heldForChild.set(info.id, id);
       this.pausedAgents.add(info.id);
       const turn = this.agentAborts.get(info.id);
       setTimeout(() => turn?.abort(), 400);
-      return JSON.stringify({ subagent_id: id, status: 'waiting', hint: `${noQuota} Stop here and end your turn now: Aivenue continues you when it goes on.` });
+      return JSON.stringify({ subagent_id: id, status: 'waiting', hint: `${held} Stop here and end your turn now: Aivenue continues you when it goes on.` });
     }
-    const finished = ended() && !noQuota;
+    const finished = ended() && !held;
     return JSON.stringify({
       subagent_id: id,
       provider: child.provider,
       status: child.status,
-      ...(finished ? { ...this.subagentResult(run, child, Number(args.page) || 1), error: child.error } : { activity: child.activity, hint: noQuota ? `${noQuota} Call wait_subagent again later.` : child.status === 'paused' ? 'It waits for the user; call wait_subagent again.' : 'Still running; call wait_subagent again.' }),
+      ...(finished ? { ...this.subagentResult(run, child, Number(args.page) || 1), error: child.error } : { activity: child.activity, hint: held ? `${held} Call wait_subagent again later.` : 'Still running; call wait_subagent again.' }),
       ...(child.status === 'failed' ? { failure: child.failure?.kind, next: 'Decide: retry it (spawn_subagent again), adjust the task, or replace it with another provider (list_providers).' } : {}),
       files_changed: child.stats.filesChanged,
       // Every edit of these failed: they may or may not have changed.
@@ -7025,6 +7051,23 @@ export class Orchestrator {
         this.stopWaiting(a);
       }
     }
+  }
+
+  /**
+   * The workflow is over: whoever still works or waits for it (a sub-agent that was handed off) is stopped, and has ended
+   * before the files it changed are listed. But what organizes the notes of a completed one may finish: it changes no file,
+   * and the next message reads its result.
+   */
+  private async endAgents(run: WorkflowRun) {
+    const left = Object.values(run.agents).filter((a) => ['running', 'queued', 'paused'].includes(a.status) && (a.role !== 'compactor' || run.status !== 'completed'));
+    for (const a of left) {
+      this.agentAborts.get(a.id)?.abort();
+      this.stopWaiting(a);
+      a.status = 'cancelled';
+      a.endedAt ??= now();
+    }
+    // (A CLI that does not end is given up on after seven seconds: agentRunner.ts.)
+    await within<unknown>(10_000, Promise.all(left.map((a) => this.agentDone.get(a.id))), () => undefined);
   }
 
   // ---------- helpers ----------
