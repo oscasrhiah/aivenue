@@ -102,9 +102,9 @@ function unregistered(ran, names) {
 /** The test processes running now. */
 const running = new Set();
 let stopping = false;
-// Ctrl+C, a closed terminal, a cancelled CI job: end the tests first (each with what it started), then leave, which
-// removes their folder. Asked twice, it leaves at once.
-for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+// Ctrl+C or a cancelled CI job: end the tests first (each with what it started), then leave, which removes their folder.
+// Asked twice, it leaves at once.
+for (const signal of ['SIGINT', 'SIGTERM']) {
   process.on(signal, async () => {
     const code = 128 + os.constants.signals[signal];
     if (stopping) process.exit(code);

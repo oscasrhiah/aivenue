@@ -1,5 +1,6 @@
 # The type check and the whole test suite on Windows. Nothing is built, tagged or published here. Started by hand
-# (Actions → Windows checks → Run workflow, on any branch or tag), or called by release.yml for the commit it releases.
+# (Actions → Windows checks → Run workflow, on any branch or tag; GitHub shows the button once this file is on the
+# default branch), or called by release.yml for the commit it releases.
 name: Windows checks
 
 on:
