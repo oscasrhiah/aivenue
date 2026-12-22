@@ -633,6 +633,13 @@ test('停止時 CLI 還在準備啟動（正在讀它的 --help）：之後也�
   assert.equal(fs.existsSync(path.join(s.dir, 'started')), false);
 });
 
+test('CLI 的 --help 有一次什麼都沒印（例如電腦太慢）：下次再問一次，不會到重新啟動之前都少了那些參數', async () => {
+  const s = standIn("if (process.argv.includes('--help')) { if (require('fs').existsSync(__dirname + '/asked')) console.log('--new'); else note('asked', 1); } else note('args', process.argv.slice(2).join(' '));");
+  s.spec.run.fresh = [[...s.spec.run.fresh[0], '?--new']];
+  const args = async () => (await s.run(), /--new/.test(fs.readFileSync(path.join(s.dir, 'args'), 'utf8')));
+  assert.deepEqual([await args(), await args()], [false, true]);
+});
+
 test('wait_for 正在跑的檢查：agent 不再等時立刻結束，超過時限也一樣，連同它開出來的程式都不留下；時限到之前印出來的內容仍回報', async () => {
   const dir = programDir();
   const rm = new W.ResourceManager(dir);

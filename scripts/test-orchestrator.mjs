@@ -1862,8 +1862,71 @@ test('重新規劃的計畫剛通過就重新啟動：實作者知道這是改�
   let top;
   fakeAgents(second.orch, { executor: [async (o, secret, a) => ((top = topOf(a.prompt)), await o.callTool(secret, 'submit_work', { summary: 'done' }), undefined)] });
   second.orch.autoResume();
+  const again = await waitPending(second.orch, id);
+  second.orch.decide(id, again.pending.id, 'continue');
   assert.equal((await settle(second.orch, id)).status, 'completed');
-  assert.match(top, /already implemented this[\s\S]*The PLAN WAS REVISED[\s\S]*AIVENUE WAS RESTARTED/);
+  assert.match(top, /already implemented this[\s\S]*The PLAN WAS REVISED/);
+});
+
+test('「審查通過後先問我」還在等你時關閉 Aivenue：重新啟動後同一題還在，不會當成你同意；退回時寫的意見照樣交給作者；沒有審查者、停止後接續也一樣', async () => {
+  const r0 = { provider: 'fake' };
+  const cases = [
+    { over: { verify: undefined, plan: { enabled: true, author: r0, reviewer: { provider: 'fake2' }, maxRounds: 3, humanGate: true }, implement: { enabled: true, author: r0, reviewer: null, maxRounds: 3, humanGate: false } }, who: 'planner' },
+    { over: { ...noPlan, implement: { enabled: true, author: r0, reviewer: { provider: 'fake2' }, maxRounds: 1, humanGate: true } }, who: 'executor' },
+    { over: { ...noPlan, implement: { enabled: true, author: r0, reviewer: null, maxRounds: 3, humanGate: true } }, who: 'executor' },
+  ];
+  for (const { over, who } of cases) {
+    const first = setup();
+    fakeAgents(first.orch, {});
+    const id = first.orch.start(config(first.cwd, over)).id;
+    const asked = (await waitPending(first.orch, id)).pending.message;
+    first.orch.d.store.saveNow(first.orch.runs.get(id));
+    const { orch } = setup({ dir: first.dir });
+    const tops = [];
+    const calls = fakeAgents(orch, { [who]: [async (o, secret, a) => (tops.push(topOf(a.prompt)), await o.callTool(secret, defaults[who].tool, defaults[who].args), undefined)] });
+    assert.deepEqual(orch.autoResume(), [id]);
+    assert.equal((await waitPending(orch, id)).pending.message, asked);
+    assert.deepEqual(calls, [], 'nobody works before the answer');
+    // Stopped at the question, and gone on with: it comes again.
+    orch.cancel(id);
+    await finished(orch, id);
+    orch.resumeInterrupted(id);
+    const p = await waitPending(orch, id);
+    assert.deepEqual([p.pending.message, calls], [asked, []]);
+    orch.decide(id, p.pending.id, 'revise', 'use tabs, not spaces');
+    await until(() => tops.length);
+    const q = await until(() => orch.runs.get(id).pending && orch.runs.get(id));
+    assert.match(tops[0], /The user requested changes[\s\S]*use tabs, not spaces/);
+    assert.equal(q.pending.message, asked);
+    orch.decide(id, q.pending.id, 'continue');
+    const r = await finished(orch, id);
+    assert.equal(r.status, 'completed', r.error);
+    assert.equal(r.stages[who === 'planner' ? 'plan' : 'implement'].rounds.length, 2);
+  }
+});
+
+test('每 10 輪問一次的那題，你寫的話作者一定收得到：驗收剛退回來的那一輪也是；選「暫停」時寫的、按「繼續」時寫的，由接下來工作的 agent 收到', async () => {
+  const { orch, cwd } = setup();
+  let n = 0;
+  const tops = [];
+  fakeAgents(orch, {
+    executor: [async (o, secret, a) => (tops.push(a.prompt), await o.callTool(secret, 'submit_work', { summary: 'done' }), undefined)],
+    code_reviewer: [async (o, secret) => (++n, await o.callTool(secret, 'submit_review', n < 10 ? { verdict: 'revise', summary: 'fix it', issues: [{ id: `R${n}`, severity: 'major', title: `problem ${n}` }] } : defaults.code_reviewer.args), undefined)],
+    verifier: verify(verdict('defect', false, [{ id: 'V1', severity: 'major', title: 'crash on empty input' }]), verdict('met', true)),
+  });
+  const r0 = { provider: 'fake' };
+  const id = orch.start(config(cwd, { memory: { mode: 'off' }, plan: noPlan.plan, implement: { enabled: true, author: r0, reviewer: { provider: 'fake2' }, maxRounds: 0, humanGate: false } })).id;
+  const p = await until(() => orch.runs.get(id).pending && orch.runs.get(id));
+  assert.match(p.pending.message, /10 輪|10 rounds/);
+  orch.decide(id, p.pending.id, 'pause', 'written with the pause');
+  await until(() => orch.runs.get(id).status === 'paused');
+  orch.resume(id, 'written with going on');
+  const q = await until(() => orch.runs.get(id).pending && orch.runs.get(id));
+  orch.decide(id, q.pending.id, 'more', 'use tabs, not spaces');
+  assert.equal((await finished(orch, id)).status, 'completed');
+  assert.equal(tops.length, 11);
+  assert.match(topOf(tops[10]), /V1 \[major\] crash on empty input[\s\S]*use tabs, not spaces/);
+  assert.deepEqual(['written with the pause', 'written with going on'].map((s) => tops[10].includes(s)), [true, true]);
 });
 
 test('暫停的工作流在重新啟動後不會自動接續，按「繼續」才接著做', async () => {

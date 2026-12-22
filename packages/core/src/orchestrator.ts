@@ -232,6 +232,8 @@ interface Entry {
   resumed?: boolean;
   /** After a restart: what had brought the work back to its author (Round.sentBack). None: the task itself is still to be done. */
   sentBack?: string;
+  /** Its result waits for the user's yes (「審查通過後先問我」): that question comes first. */
+  atGate?: boolean;
 }
 /** In a new conversation what brought the work back comes before the restart; `revise`: what one that goes on is told besides. */
 const afterRestart = (o: { sentBack?: string; revise?: string; submitted?: string }): Entry => ({
@@ -769,8 +771,10 @@ export class Orchestrator {
     const last = st.rounds[st.rounds.length - 1];
     // Not started yet: it starts as it normally would.
     if (!last) return { stage };
+    const { humanGate, reviewer } = run.config[stage];
+    if (humanGate && (last.review ? last.review.verdict === 'approve' : !reviewer && last.submission)) return { stage, entry: { ...afterRestart({}), atGate: true } };
     if (last.review?.verdict === 'approve') {
-      // It was approved (perhaps waiting at a gate): go on with the next stage.
+      // It was approved: go on with the next stage.
       st.status = 'approved';
       const next = order[order.indexOf(stage) + 1];
       if (!next) return undefined;
@@ -4143,6 +4147,23 @@ export class Orchestrator {
     let pendingReview: Review | undefined;
     let userFeedback: string | undefined;
     let prevIssueKey: string | undefined;
+    /** Asks the user before the stage passes; true: sent back with what they wrote. */
+    const sentBackAtGate = async () => {
+      const g = await this.gate(run, key, !stage.rounds.at(-1)?.review ? L(`${stageName}已完成（未設定審查者）。請確認結果。`, `${stageName} finished (no reviewer). Please check the result.`) : isPlan ? L('計畫審查通過，要開始實作嗎？', 'The plan was approved. Start implementing?') : L('程式碼審查通過，確認完成嗎？', 'The code review passed. Mark as done?'));
+      if (!g.revise) return false;
+      userFeedback = g.revise;
+      pendingReview = undefined;
+      if (stage.roundLimit) stage.roundLimit = Math.max(stage.roundLimit, stage.rounds.length + 1);
+      return true;
+    };
+    if (entry?.atGate) {
+      entry = undefined;
+      if (!(await sentBackAtGate())) {
+        stage.status = 'approved';
+        this.touch(run);
+        return {};
+      }
+    }
 
     for (;;) {
       this.checkCancelled(run);
@@ -4186,9 +4207,11 @@ export class Orchestrator {
         const resume = !!(this.keepsSessions(run) && stage.authorSessionId && authorSpec?.run.resume && authorSpec.capabilities?.resume !== false);
         // What brings the work back to its author: a verification, a new plan or a restart, else the review or the user.
         const from = entry && n === firstN ? entry : undefined;
-        const back = from ? from.prompt : n === 1 && !pendingReview ? undefined : (alone?: boolean) => (isPlan ? P.planRevisePrompt(run.config, pendingReview, userFeedback, alone) : P.fixPrompt(pendingReview, userFeedback, alone));
+        // (Written at the question that comes every 10 rounds, which may come just then.)
+        const said = from && userFeedback ? `USER FEEDBACK:\n${userFeedback}` : '';
+        const back = from ? (alone?: boolean) => [from.prompt(alone), said].filter(Boolean).join('\n\n') : n === 1 && !pendingReview ? undefined : (alone?: boolean) => (isPlan ? P.planRevisePrompt(run.config, pendingReview, userFeedback, alone) : P.fixPrompt(pendingReview, userFeedback, alone));
         if (!back) return { resume, prompt: (isPlan ? P.planDraftPrompt(run.config, subText, userFeedback) : P.implementPrompt(run.config, run.plan, subText, userFeedback)) + note };
-        round.sentBack = from?.resumed ? from.sentBack : back(false);
+        round.sentBack = from?.resumed ? [from.sentBack, said].filter(Boolean).join('\n\n') || undefined : back(false);
         if (resume) return { resume, prompt: back() + note };
         // A new conversation reads that first, and after it the task it belongs to.
         const again = { now: back(false) + note, done: !from?.resumed || !!from.sentBack };
@@ -4272,15 +4295,7 @@ export class Orchestrator {
       // ----- reviewer -----
       if (!cfg.reviewer) {
         round.handoff = buildHandoff(run, key, round);
-        if (cfg.humanGate) {
-          const g = await this.gate(run, key, L(`${stageName}已完成（未設定審查者）。請確認結果。`, `${stageName} finished (no reviewer). Please check the result.`));
-          if (g.revise) {
-            userFeedback = g.revise;
-            pendingReview = undefined;
-            if (stage.roundLimit) stage.roundLimit = Math.max(stage.roundLimit, stage.rounds.length + 1);
-            continue;
-          }
-        }
+        if (cfg.humanGate && (await sentBackAtGate())) continue;
         break;
       }
 
@@ -4374,15 +4389,7 @@ export class Orchestrator {
 
       if (review!.verdict === 'approve') {
         this.log(run, L(`${stageName}審查通過 ✅`, `${stageName} approved ✅`), 'info', true);
-        if (cfg.humanGate) {
-          const g = await this.gate(run, key, isPlan ? L('計畫審查通過，要開始實作嗎？', 'The plan was approved. Start implementing?') : L('程式碼審查通過，確認完成嗎？', 'The code review passed. Mark as done?'));
-          if (g.revise) {
-            userFeedback = g.revise;
-            pendingReview = undefined;
-            if (stage.roundLimit) stage.roundLimit = Math.max(stage.roundLimit, stage.rounds.length + 1);
-            continue;
-          }
-        }
+        if (cfg.humanGate && (await sentBackAtGate())) continue;
         break;
       }
 
@@ -6566,10 +6573,12 @@ export class Orchestrator {
     for (;;) {
       const dec = await this.askOnce(run, stage, message, all, allowText, question);
       if (dec.optionId !== 'pause') return dec;
+      const retry = options.some((o) => o.id === 'retry');
+      // (Asked again, the question has nobody to give these words to: the next agent gets them, as resume() sees to for its own.)
+      if (!retry && dec.text) run.untold = [run.untold, dec.text].filter(Boolean).join('\n');
       this.pause(run.id);
-      const note = await this.waitIfPaused(run);
-      const text = [dec.text, note].filter(Boolean).join('\n') || undefined;
-      if (options.some((o) => o.id === 'retry')) return { optionId: 'retry', text };
+      const note = await this.waitIfPaused(run, retry);
+      if (retry) return { optionId: 'retry', text: [dec.text, note].filter(Boolean).join('\n') || undefined };
     }
   }
 
