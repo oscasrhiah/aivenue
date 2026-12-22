@@ -761,7 +761,7 @@ export const lastAction = (t: Tr, run: WorkflowRun, a: AgentRunInfo): string => 
 
 /** What a working agent does now, in a line: what it waits for (your OK first), else its latest action. */
 export const doingNow = (t: Tr, run: WorkflowRun, a: AgentRunInfo): string =>
-  a.resetsAt && run.status !== 'paused' ? resetWord(t, a.resetsAt) : a.status === 'paused' && run.pending?.question ? waitWord(t, 'question') : run.status === 'paused' || a.status === 'paused' ? t('已暫停', 'paused') : asksApproval(run, a) ? waitWord(t, 'approval') : (lastAction(t, run, a) || t('正在處理', 'working')).slice(0, 160);
+  a.resetsAt && run.status !== 'paused' ? resetWord(t, a.resetsAt) : a.status === 'paused' && run.pending?.question ? waitWord(t, 'question') : run.status === 'paused' || a.status === 'paused' ? t('已暫停', 'paused') : a.status === 'queued' ? t('排隊中', 'queued') : asksApproval(run, a) ? waitWord(t, 'approval') : (lastAction(t, run, a) || t('正在處理', 'working')).slice(0, 160);
 
 export const procAlive = (p: TrackedProcess) => p.alive !== false && !p.endedAt;
 

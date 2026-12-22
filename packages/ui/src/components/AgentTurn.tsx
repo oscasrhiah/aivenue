@@ -5,6 +5,7 @@ import type { AgentRunInfo, FailureKind, Handoff, IssueResponse, ObservedCheck, 
 import { fileUrl, hub, useAgentEvents } from '../api';
 import { useT } from '../i18n';
 import { agentRole, cx, duration, firstLine, fullTime, saidOwner, modelLabel, providerName, resetWord, similar, subTitle, turnEnd, waitWord, workedFrom } from '../util';
+import { agentState } from './AgentMap';
 import { sayFailed } from './Ask';
 import { Clamp } from './Clamp';
 import { SwitchProvider } from './RunTools';
@@ -1110,9 +1111,9 @@ function BatchRow({ run, b, providers, open, onToggle, parentLive }: { run: Work
   const t = useT();
   const a = b.latest;
   const who = `${providerName(providers, a.provider)}${a.model ? ` · ${modelLabel(a.model)}` : ''}`;
-  // (One that waits for a quota reset does not turn: it goes on by itself then.)
-  const works = b.state === 'running' && !a.resetsAt;
-  const icon = b.state === 'running' && !works ? TimerReset : { blocked: CircleX, running: LoaderCircle, stopped: CircleStop, done: CircleCheck }[b.state];
+  // (Only one at work turns: not one that is queued, paused, or waits for you or for a quota reset.)
+  const now = b.state === 'running' ? agentState(t, run, a) : undefined;
+  const icon = now?.icon ?? { blocked: CircleX, running: LoaderCircle, stopped: CircleStop, done: CircleCheck }[b.state];
   // Only the latest attempt's trouble is a blocker; earlier failures are in the attempts behind the row.
   const why =
     b.state === 'blocked'
@@ -1128,7 +1129,7 @@ function BatchRow({ run, b, providers, open, onToggle, parentLive }: { run: Work
     <div className={cx('batch', b.state)} data-batch={b.attempts.map((x) => x.id).join(' ')}>
       <div className="batch-row">
         <button className="batch-main" onClick={onToggle} aria-expanded={open}>
-          <Ico i={icon} size={14} className={cx('batch-icon', !a.resetsAt && b.state, works && 'spin')} />
+          <Ico i={icon} size={14} className={cx('batch-icon', now?.works !== false && b.state, now?.works && 'spin')} />
           <span className="batch-title">{b.title}</span>
           <span className="batch-who muted">{who}</span>
           {b.attempts.length > 1 && <span className="batch-who muted">{t(`第 ${b.attempts.length} 次嘗試`, `attempt ${b.attempts.length}`)}</span>}

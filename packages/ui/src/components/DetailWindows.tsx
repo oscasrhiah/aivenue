@@ -3,7 +3,7 @@ import { CircleCheck, CircleX, LoaderCircle, Lock, Square } from 'lucide-react';
 import { Ico } from '../icons';
 import { ask } from './Ask';
 import { Dialog, StateWord } from './Kit';
-import { Status } from './AgentMap';
+import { agentState, Status } from './AgentMap';
 import type { AgentRunInfo, GpuDetail, ProcessDetail, ProviderInfo, WorkflowRun } from '../../../core/src/types';
 import { hub, useAgentEvents } from '../api';
 import { useT } from '../i18n';
@@ -100,7 +100,7 @@ export function AgentWindow({ run, agentId, providers, onClose, onGo }: { run: W
   if (!a) return null;
   // As on its card and in the agent map.
   const canStop = isLive(a) && a.role !== 'compactor' && ['running', 'paused', 'waiting_human'].includes(run.status);
-  const doing = lastAction(t, run, a);
+  const doing = agentState(t, run, a).works && lastAction(t, run, a);
   const stop = () => {
     setStopping(true);
     setFailed(undefined);
@@ -135,7 +135,7 @@ export function AgentWindow({ run, agentId, providers, onClose, onGo }: { run: W
         </div>
       )}
       <Row label={t('狀態', 'Status')}>
-        <Status t={t} agent={a} /> · <span className="num">{elapsed(workedFrom(a), a.endedAt)}</span>
+        <Status t={t} run={run} agent={a} /> · <span className="num">{elapsed(workedFrom(a), a.endedAt)}</span>
       </Row>
       <Row label={t('模型', 'Model')}>
         {a.model ? modelLabel(a.model) : t('預設模型', 'default model')}

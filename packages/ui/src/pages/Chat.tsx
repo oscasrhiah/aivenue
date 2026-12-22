@@ -8,7 +8,7 @@ import { quotaLeft, quotaText, quotaUsers } from '../quota';
 import { profileForInputs, readability, type Reason } from '../../../core/src/readability';
 import { decideProblemText, decideProblems } from '../../../core/src/reviewDecide';
 import { goOn, navigate, pageNow, useWide } from '../App';
-import { AgentMap } from '../components/AgentMap';
+import { AgentMap, agentState } from '../components/AgentMap';
 import { WorkDetailWindow, WorkPanel, type WorkDetail } from '../components/WorkPanel';
 import { GraphWindow, useGraphViews } from '../components/GraphWindow';
 import { DamagedRecord } from '../components/Damaged';
@@ -2136,7 +2136,7 @@ function AgentMapButton({ run, onOpen, thread }: { run: WorkflowRun; onOpen: () 
   // Also for background processes: once ended they are listed there, next to the round that started them.
   const procs = run.processes ?? [];
   if (!thread && !run.config.subagents?.enabled && helpers.length === 0 && !procs.length) return null;
-  const running = helpers.filter((a) => a.status === 'running' || a.status === 'queued').length;
+  const running = helpers.filter((a) => agentState(t, run, a).works).length;
   const alive = procs.filter((p) => p.alive !== false && !p.endedAt).length;
   const title = [
     t('查看所有 agent 與子 agent：誰、用什麼模型、正在做什麼', 'See every agent and sub-agent: who, which model, what it is doing'),

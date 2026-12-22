@@ -1,12 +1,12 @@
 import { useRef, useState, type ReactNode } from 'react';
-import { CircleCheck, CircleX, FileMinus, FilePen, FilePlus, Folder, Hourglass, LoaderCircle, TimerReset, X, type LucideIcon } from 'lucide-react';
+import { CircleCheck, CircleX, FileMinus, FilePen, FilePlus, Folder, Hourglass, LoaderCircle, X, type LucideIcon } from 'lucide-react';
 import { Ico } from '../icons';
 import type { AgentRunInfo, ProviderInfo, TrackedProcess, WorkflowRun } from '../../../core/src/types';
 import { fileUrl, hub } from '../api';
 import { useT } from '../i18n';
 import { doingNow, isLive, procAlive, type WorkFile, type workItems } from '../timeline';
-import { agentRole, agentStatus, cx, elapsed, folderName, modelLabel, providerName, resetWord, subTitle, turnEnd, workedFrom } from '../util';
-import { cameBack, STATUS_ICON } from './AgentMap';
+import { agentRole, cx, elapsed, folderName, modelLabel, providerName, subTitle, turnEnd, workedFrom } from '../util';
+import { agentState, cameBack } from './AgentMap';
 import { AgentWindow, ProcessWindow } from './DetailWindows';
 import { useOverlayKeys } from './Kit';
 import { FileWindow, fileSize, isImage } from './Outputs';
@@ -104,20 +104,23 @@ export function WorkPanel({ run, items, providers, onImage, onOpen, onClose, ove
       />
     );
   };
-  const agent = (a: AgentRunInfo) => (
-    <Row
-      key={a.id}
-      icon={a.resetsAt ? TimerReset : STATUS_ICON[a.status]}
-      state={a.resetsAt ? resetWord(t, a.resetsAt) : agentStatus(t, a.status).label}
-      spin={a.status === 'running'}
-      name={a.role === 'subagent' ? subTitle(a) : agentRole(t, a)}
-      sub={isLive(a) ? doingNow(t, run, a) : cameBack(a, 100)}
-      side={elapsed(workedFrom(a), turnEnd(run, a))}
-      title={[`${providerName(providers, a.provider)}${a.model ? ` · ${modelLabel(a.model)}` : ''}`, a.brief ?? a.task].join('\n')}
-      muted={!isLive(a)}
-      onClick={() => onOpen({ agent: a.id })}
-    />
-  );
+  const agent = (a: AgentRunInfo) => {
+    const st = agentState(t, run, a);
+    return (
+      <Row
+        key={a.id}
+        icon={st.icon}
+        state={st.label}
+        spin={st.works}
+        name={a.role === 'subagent' ? subTitle(a) : agentRole(t, a)}
+        sub={isLive(a) ? doingNow(t, run, a) : cameBack(a, 100)}
+        side={elapsed(workedFrom(a), turnEnd(run, a))}
+        title={[`${providerName(providers, a.provider)}${a.model ? ` · ${modelLabel(a.model)}` : ''}`, a.brief ?? a.task].join('\n')}
+        muted={!isLive(a)}
+        onClick={() => onOpen({ agent: a.id })}
+      />
+    );
+  };
   const running = (n: number) => (n ? t(`${n} 個執行中`, `${n} running`) : undefined);
 
   return (
@@ -162,7 +165,7 @@ export function WorkPanel({ run, items, providers, onImage, onOpen, onClose, ove
             }),
           ]}
         />
-        <Section title="agent" note={running(agents.filter((a) => a.status === 'running').length)} rows={agents.map(agent)} />
+        <Section title="agent" note={running(agents.filter((a) => agentState(t, run, a).works).length)} rows={agents.map(agent)} />
         {messages.length > 0 && (
           <section className="wp-section">
             <h3 className="wp-head">{t('agent 訊息', 'Agent messages')}</h3>

@@ -352,6 +352,45 @@ test('agent 3 分鐘以上沒有回報：卡片在最後一個動作下面、工
   assert.deepEqual(await p.until("document.querySelector('.am-node-doing') && [...document.querySelectorAll('.am-node-doing')].map((e) => e.textContent)"), ['4 分鐘沒有動靜 · npm test', '12 分鐘沒有動靜', '等「盤點」回覆']);
 });
 
+test('在等額度重置、排隊、等你回答或暫停的子 agent：分工圖、它的詳細內容、按鈕上的數字、工作面板、批次那一列和它的卡片說的一樣，不算執行中，也不轉圈', onPage, async () => {
+  const at = new Date(NOW + 5 * DAY).setHours(9, 0, 0, 0);
+  const agent = (id, o) => [id, { id, workflowId: 'a', provider: 'codex', depth: 0, status: 'running', task: id, startedAt: NOW - 60_000, lastEventAt: NOW, stats: { events: 1, tools: 1, commands: 1, filesChanged: [] }, ...o }];
+  const run = (status, sub, o) => live('a', { status, stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'running', rounds: [{ n: 1, authorAgentId: 'main' }] } }, agents: Object.fromEntries([agent('main', { role: 'executor', stage: 'implement', round: 1, status: status === 'paused' ? 'paused' : 'running' }), agent('sub', { role: 'subagent', parentId: 'main', depth: 1, title: '盤點', activity: '▶ npm test', ...sub })]), ...o });
+  const question = { pending: { id: 'q', stage: 'implement', question: true, message: '？', allowText: true, options: [{ id: 'answer', label: '其他' }] } };
+  const word = `等額度重置 ${new Date(at).getFullYear() === new Date().getFullYear() ? '' : `${new Date(at).getFullYear()}/`}${new Date(at).getMonth() + 1}/${new Date(at).getDate()} 09:00`;
+  const text = (sel) => `(document.querySelector('${sel}')?.textContent ?? '').trim()`;
+  const turns = (sel) => `!!document.querySelector('${sel} .spin')`;
+  const panel = "[...document.querySelectorAll('.wp-row')].find((e) => e.textContent.includes('盤點'))";
+  for (const [why, r, state, row = state] of [
+    ['執行中', run('running', {}), '執行中', 'npm test'],
+    ['等額度重置', run('running', { status: 'queued', resetsAt: at }), word],
+    ['排隊', run('running', { status: 'queued' }), '排隊中'],
+    ['等你回答', run('waiting_human', { status: 'paused' }, question), '已暫停', '等你回答'],
+    ['暫停', run('paused', { status: 'paused' }), '已暫停'],
+    ['暫停時在等額度重置', run('paused', { status: 'queued', resetsAt: at }), '已暫停'],
+  ]) {
+    const works = state === '執行中';
+    const p = await open({ runs: [r] }, { hash: '#/run/a', width: 1440 });
+    await p.until(`!!document.querySelector('.batch-row') && !!${panel}`);
+    assert.equal(await p.at(turns('.batch-row')), works, `${why}: the row turns`);
+    assert.equal(await p.at(text('.batch-why')), row, why);
+    assert.deepEqual(await p.at(`((e) => [e.querySelector('svg').getAttribute('aria-label'), !!e.querySelector('.spin')])(${panel})`), [state, works], `${why}: in the work panel`);
+    assert.deepEqual(await p.at(`[${text('.am-open')}, !!document.querySelector('.am-open .am-dot'), document.querySelector('.am-open').title.split('\\n')[1]]`), [works ? '分工圖· 1' : '分工圖', works, `這則訊息派出的 agent：${works ? 1 : 0} 個執行中，共 1 個`], `${why}: the map's button`);
+    await p.click('.am-open');
+    await p.until("!!document.querySelector('[data-am-id=sub]')");
+    const working = r.status === 'paused' ? 0 : works ? 2 : 1;
+    assert.equal(await p.at("/，(\\d+) 個執行中/.exec(document.querySelector('.am-modal .dialog-body').textContent)?.[1] ?? '0'"), String(working), `${why}: the map's first line`);
+    assert.deepEqual([await p.at(text('[data-am-id=sub] .state-word')), await p.at(turns('[data-am-id=sub]'))], [state, works], `${why}: on the map`);
+    await p.click('[data-am-id=sub]');
+    await p.until("!!document.querySelector('.am-facts')");
+    assert.deepEqual([await p.at(text('.am-facts .state-word')), await p.at(turns('.am-modal')), await p.at("document.querySelector('.am-modal').textContent.includes('正在做')")], [state, works, works], `${why}: opened on the map`);
+    await p.press('Escape', 'Escape');
+    await p.at(`${panel}.click()`);
+    await p.until("!!document.querySelector('.detail-window')");
+    assert.deepEqual([await p.at(text('.detail-window .state-word')), await p.at("/現在/.test(document.querySelector('.detail-window').textContent)")], [state, works], `${why}: its window`);
+  }
+});
+
 test('設定的「通知」與「檢查新版本」；有新版本時，對話清單的「設定」上面和設定裡的版本旁各有一行，連到發布頁，沒有就什麼都不寫', onPage, async () => {
   let p = await open({ runs: [], update: { version: '0.4.5', url: 'https://example.com/releases' } });
   const bottom = "[...document.querySelectorAll('.side-bottom a')].map((a) => a.textContent.trim() + ' ' + a.getAttribute('href'))";
