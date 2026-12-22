@@ -315,7 +315,7 @@ test('另一邊改了供應商：這一邊只通知畫面一次，新加的帳�
   const id = app.addAccount('tool', 'work');
   assert.equal(app.follow(), false, 'its own change');
   assert.equal(vscode.follow(), true);
-  assert.ok(vscode.auth.get(id), 'its sign-in is looked at here too');
+  assert.deepEqual([...vscode.auth.keys()], [id], 'its sign-in is looked at here too, and no other CLI is asked again');
   assert.equal(vscode.follow(), false, 'told once');
   // A change of its own right after the other's: the other's is still told.
   app.setColor('tool', '#112233');
