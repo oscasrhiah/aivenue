@@ -20,6 +20,7 @@ const bundled = await build({
       export { backgroundLaunch, launchFolder, pidFromOutput, sameScript, scriptOf } from './packages/core/src/procdetect';
       export { fileReadOf, POLLING, collectActivity, activityBlock, ownWorkBlock, toolCallPage, TOOL_OUTPUT_PAGE, checkRecords, verifiedChecks, checkKey, checkRun, isCheckCommand, shellParts, writesFiles } from './packages/core/src/ledger';
       export { contextBlock, conversationLog, formatTranscript, handoverOf, overview, shownElsewhere, toolInputText } from './packages/core/src/context';
+      export { agentsList } from './packages/core/src/agentMessages';
       export { groupFolders } from './packages/core/src/outputs';
       export { codexContext } from './packages/core/src/agentContext';
       export { buildTopics, topicDetail, topicIndexBlock, topicList } from './packages/core/src/topics';
@@ -669,6 +670,49 @@ test('交接：下一個 agent 拿到前一個自己寫的交接，不是它的�
   // The directory still names it, but points at the hand-off instead of repeating it.
   assert.match(text, /Agents so far[^\n]*:\n- aaaaaaaa-111 — implementer[^\n]*\n  hand-off: in HAND-OFF TO YOU above/);
   assert.equal(text.split('Fixed the mask in src/model.py').length - 1, 1, 'the hand-off text appears once');
+});
+
+test('交接：實作者問過的顧問不算「上一個 agent」，審查者拿到的仍是實作者的交接', () => {
+  const { run, a1, a2, eventsOf } = sharedRun(os.tmpdir());
+  a1.handover = { text: 'Look at collate() next.', ts: 45 };
+  // An advisor has its asker's level and starts after it.
+  run.agents['cccccccc-333'] = { id: 'cccccccc-333', role: 'advisor', provider: 'claude', status: 'completed', depth: 0, parentId: a1.id, startedAt: 30, endedAt: 40, finalText: 'Use a mask.', stats: {} };
+  assert.match(W.contextBlock(run, a2, eventsOf, { maxChars: 200000 }), /THE AGENT BEFORE YOU — aaaaaaaa-111 — implementer/);
+});
+
+test('list_agents：正在做事的排前面，寫出誰派的、現在在做什麼；結束的附一行結果；看得出哪一個是自己', () => {
+  const at = 1_000_000_000;
+  const min = (n) => at - n * 60000;
+  const stats = { events: 0, tools: 0, commands: 0, filesChanged: [] };
+  const run = {
+    config: { goal: 'g' },
+    steps: [{ id: '1', title: 'Parser', status: 'done' }, { id: '2', title: 'Writer', status: 'in_progress' }],
+    stages: { plan: { rounds: [{ n: 1, authorAgentId: 'plan1', submission: { summary: 's', plan: { summary: 'Split the parser', steps: [] } } }] }, implement: { rounds: [{ n: 1, authorAgentId: 'impl1' }] } },
+    agents: {
+      plan1: { id: 'plan1', role: 'planner', provider: 'claude', model: 'opus', status: 'completed', depth: 0, stage: 'plan', round: 1, task: '', startedAt: min(30), endedAt: min(20), stats },
+      impl1: { id: 'impl1', role: 'executor', provider: 'codex', status: 'running', depth: 0, stage: 'implement', round: 1, task: '', startedAt: min(12), activity: '▶ npm test', stats },
+      sub1: { id: 'sub1', role: 'subagent', provider: 'opencode', status: 'running', depth: 1, parentId: 'impl1', task: 'long text', title: 'Write expense tests', startedAt: min(3), waiting: 'Waiting for: port 3000', stats },
+      sub2: { id: 'sub2', role: 'subagent', provider: 'opencode', status: 'failed', depth: 1, parentId: 'impl1', task: 'Docs', startedAt: min(5), endedAt: at - 40000, stats },
+      comp: { id: 'comp', role: 'compactor', provider: 'claude', status: 'running', depth: 0, task: '', startedAt: min(1), stats },
+    },
+  };
+  assert.equal(
+    W.agentsList(run, 'sub1', at),
+    [
+      'WORKING NOW:',
+      '- impl1 — implementer (codex), round 1: working for 12 min; on plan step 2 of 2 (Writer); now: ▶ npm test',
+      '- sub1 — sub-agent (opencode) "Write expense tests", started by impl1: you',
+      '',
+      'ENDED (newest first):',
+      '- sub2 — sub-agent (opencode) "Docs", started by impl1: failed 40 s ago: (no result)',
+      '- plan1 — planner (claude, opus), round 1: completed 20 min ago: plan: Split the parser',
+    ].join('\n'),
+  );
+  // The implementer's view: its own sub-agents are said to be its own, with what one waits for.
+  assert.match(W.agentsList(run, 'impl1', at), /sub1 — sub-agent \(opencode\) "Write expense tests", started by you: working for 3 min; Waiting for: port 3000/);
+  // Every role that works may look; the compactor (its prompt only) and the connection test may not.
+  for (const r of ['planner', 'plan_reviewer', 'executor', 'code_reviewer', 'verifier', 'adjudicator', 'subagent', 'advisor']) assert.ok(W.toolsForRole(r, false).some((x) => x.name === 'list_agents'), r);
+  for (const r of ['compactor', 'test']) assert.ok(!W.toolsForRole(r, false).some((x) => x.name === 'list_agents'), r);
 });
 
 test('交接：沒寫交接時 Aivenue 用它的結果與最後的指令湊一份，不另外呼叫模型', () => {

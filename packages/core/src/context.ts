@@ -36,7 +36,7 @@ const cut = (s: string | undefined, n: number) => {
   return t.length > n ? `${t.slice(0, n)}… (+${t.length - n} chars)` : t;
 };
 
-const oneLine = (s: string | undefined, n: number) => cut((s ?? '').replace(/\s+/g, ' '), n);
+export const oneLine = (s: string | undefined, n: number) => cut((s ?? '').replace(/\s+/g, ' '), n);
 
 /** A note that passes on what the user asked or said. */
 export const USER_SAID = /\b(the )?user (said|says|asked|asks|wants|prefers|requested|instructed|told|requires|chose)\b|\buser'?s? (instruction|request|preference|requirement)|使用者|用戶/i;
@@ -329,7 +329,7 @@ export function contextBlock(run: WorkflowRun, self: AgentRunInfo, transcriptOf:
   const agents = others(run, self.id);
   // Whoever worked right before this agent hands over to it (handoffToYou), not its raw conversation: that stays in the
   // shared records (read_context {agent_id}). A sub-agent has its task from its parent instead.
-  const prev = self.parentId ? undefined : agents.filter((a) => a.depth === 0 && a.status !== 'running').pop();
+  const prev = self.parentId ? undefined : agents.filter((a) => !a.parentId && a.status !== 'running').pop();
   const handover = prev && fresh(prev) ? handoverOf(run, prev, transcriptOf(prev.id)) : undefined;
   const foldedCount = agents.filter((a) => folded(run, a)).length;
   const list = [

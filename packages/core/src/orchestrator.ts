@@ -91,6 +91,7 @@ import { diffSnapshots, snapshot, type Snapshot } from './outputs';
 import { captureScreenshot, isLoopbackUrl, resolveTarget } from './screenshot';
 import { CliPool } from './cliPool';
 import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
+import { agentsList } from './agentMessages';
 import { codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
 import { applyWorktree, createWorktree, gitStamp, keepWorktree, removeWorktree, safeGit } from './worktree';
 import * as P from './prompts';
@@ -2331,6 +2332,8 @@ export class Orchestrator {
         this.touch(run);
         return JSON.stringify({ renamed: name, note: 'The user sees the new name in the sidebar and above the chat.' });
       }
+      case 'list_agents':
+        return agentsList(run, info.id, now());
       case 'spawn_subagent':
         return this.spawnSubagent(run, info, args);
       case 'wait_subagent':

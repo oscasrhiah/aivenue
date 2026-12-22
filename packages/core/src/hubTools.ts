@@ -496,6 +496,11 @@ export const TOOL_DEFS: Record<string, ToolDef> = {
       required: ['question'],
     },
   },
+  list_agents: {
+    name: 'list_agents',
+    description: 'List the agents of this workflow: who each one is, who started it, what it is doing right now, and how the ended ones ended.',
+    inputSchema: { type: 'object', properties: {} },
+  },
   read_context: {
     name: 'read_context',
     description:
@@ -631,7 +636,7 @@ export function toolsForRole(role: AgentRole, canSpawn: boolean, shareContext = 
   if (role !== 'test' && role !== 'advisor') names.push('search_records', 'report_skill_use');
   if (role !== 'test' && role !== 'advisor' && role !== 'adjudicator') names.push('reply_user', 'ask_user');
   if (role === 'test') names.push('list_providers');
-  else names.push('capture_screenshot');
+  else names.push('capture_screenshot', 'list_agents');
   // Anything that changes GitHub or another outside service needs the user's OK first (the advisor only advises).
   if (role !== 'test' && role !== 'advisor') names.push('confirm_external_action');
   if (shareContext && role !== 'test') names.push('read_context', 'post_note');
