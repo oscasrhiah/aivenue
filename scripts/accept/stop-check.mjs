@@ -61,20 +61,23 @@ function below(root) {
 function prepare(dir) {
   fs.rmSync(dir, { recursive: true, force: true });
   fs.mkdirSync(dir, { recursive: true });
-  // (Put in place whole: it is read while it is written. Windows refuses that at times; the next one is half a second away.)
-  const beat = (name) => `const beat = () => { const fs = require('fs'), f = __dirname + '/beat-${name}.txt'; try { fs.writeFileSync(f + '.tmp', process.pid + ' ' + Date.now()); fs.renameSync(f + '.tmp', f); } catch {} }; beat(); setInterval(beat, 500); setTimeout(() => process.exit(0), 1200000);`;
+  const beat = (name) => `const beat = () => require('fs').writeFileSync(__dirname + '/beat-${name}.txt', process.pid + ' ' + Date.now()); beat(); setInterval(beat, 500); setTimeout(() => process.exit(0), 1200000);`;
   fs.writeFileSync(path.join(dir, 'keep.js'), beat('keep') + '\n');
   fs.writeFileSync(path.join(dir, 'shared.js'), beat('shared') + '\n');
   fs.writeFileSync(path.join(dir, 'stubborn.js'), `process.on('SIGTERM', () => {}); process.on('SIGHUP', () => {}); ${beat('stubborn')}\n`);
   fs.writeFileSync(path.join(dir, 'hold.js'), `// Holds for 20 minutes: one child shares its output, one has none and ignores a polite request to end.\nconst { spawn } = require('child_process');\nspawn(process.execPath, [__dirname + '/shared.js'], { stdio: 'inherit' });\nspawn(process.execPath, [__dirname + '/stubborn.js'], { stdio: 'ignore' });\nconsole.log('holding');\n${beat('hold')}\n`);
 }
+/** The last whole one: read between emptying and writing it, a file holds nothing. (Ending "PID 0" would end this check and all around it.) */
+const beats = new Map();
 const beatOf = (dir, name) => {
+  const file = path.join(dir, `beat-${name}.txt`);
   try {
-    const [pid, at] = fs.readFileSync(path.join(dir, `beat-${name}.txt`), 'utf8').split(' ').map(Number);
-    return pid > 1 && at ? { pid, at } : undefined; // (ending PID 0 would end this check and all around it)
+    const [pid, at] = fs.readFileSync(file, 'utf8').split(' ').map(Number);
+    if (pid && at) beats.set(file, { pid, at });
   } catch {
-    return undefined;
+    // not there yet
   }
+  return beats.get(file);
 };
 
 const GOAL = [

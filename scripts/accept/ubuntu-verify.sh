@@ -40,11 +40,10 @@ if [ "$V" = "$WANTV" ]; then say "PASS  version is the expected $V"; else say "F
 
 step npm-ci npm ci
 step typecheck npm run typecheck
-# Both test entry points, one after the other on the same checkout (each uses the whole machine). In a session of their
-# own: an interactive shell that a test starts can otherwise stop everything in this terminal.
-step test-npm setsid -w env AIVENUE_TEST_VERBOSE=1 npm test
+# Both test entry points, one after the other on the same checkout (each uses the whole machine).
+step test-npm env AIVENUE_TEST_VERBOSE=1 npm test
 say "      npm test: $(grep -E '^ℹ (tests|pass|fail|skipped|todo) ' "$R/test-npm.log" | tail -n 5 | tr '\n' ' ')"
-step test-direct setsid -w sh -c 'node --test --test-reporter=spec scripts/test-*.mjs'
+step test-direct sh -c 'node --test --test-reporter=spec scripts/test-*.mjs'
 say "      direct:   $(grep -E '^ℹ (tests|pass|fail|skipped|todo) ' "$R/test-direct.log" | tail -n 5 | tr '\n' ' ')"
 step test-compare node "$HERE/compare-runs.mjs" "$R/test-direct.log" "$R/test-npm.log"
 say "      $(grep -E '^test lines' "$R/test-compare.log")"

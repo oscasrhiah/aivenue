@@ -32,7 +32,7 @@ missing=
 for c in git node npm python3 xprop dbus-monitor tar sha256sum; do command -v "$c" > /dev/null || missing="$missing $c"; done
 [ -n "$missing" ] && { echo "Missing on this computer:$missing"; echo "(xprop: sudo apt install x11-utils; dbus-monitor: sudo apt install dbus)"; exit 2; }
 [ "$(node -p 'Number(process.versions.node.split(".")[0]) >= 24')" = true ] || { echo "Node $(node -v) is too old: 24 or newer is needed on PATH"; exit 2; }
-command -v opencode > /dev/null || [ -x "$HOME/.opencode/bin/opencode" ] || { echo "OpenCode is missing (npm install -g opencode-ai): two checks use it, with a free model and without a sign-in"; exit 2; }
+command -v opencode > /dev/null || [ -x "$HOME/.opencode/bin/opencode" ] || [ -x /opt/OpenCode/resources/opencode-cli ] || { echo "OpenCode is missing (npm install -g opencode-ai): two checks use it, with a free model and without a sign-in"; exit 2; }
 command -v "${CODE:-code}" > /dev/null || { echo "VS Code is missing on PATH (set CODE to its command)"; exit 2; }
 # (A browser from the snap store does not see the tests' folders in /tmp. Ubuntu's own chromium-browser is a script that starts it.)
 browser=${AIVENUE_BROWSER:-$(command -v google-chrome google-chrome-stable chromium chromium-browser microsoft-edge microsoft-edge-stable | head -n 1)}

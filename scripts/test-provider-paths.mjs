@@ -64,8 +64,9 @@ test('OpenCode：舊版 Desktop 的位置（@opencodedesktop）和官方安裝�
     const official = place(home, '.opencode/bin/opencode');
     assert.equal(specCommand(opencode), official);
   });
-  // Nothing installed in those folders: the command on PATH.
-  withHome(() => assert.equal(specCommand(opencode), 'opencode'));
+  // Nothing installed in those folders: OpenCode Desktop's on Linux (from its .deb) where there is one, else the command on PATH.
+  const deb = '/opt/OpenCode/resources/opencode-cli';
+  withHome(() => assert.equal(specCommand(opencode), fs.existsSync(deb) ? deb : 'opencode'));
 });
 
 test('OpenCode：使用者指定的程式排在所有位置前面；它不在了，或變成資料夾，就照原本的順序找', () => {
@@ -85,6 +86,7 @@ test('找過的位置：家目錄寫成完整路徑；別的系統的位置不�
     const { places, path: folders } = searchedPlaces(opencode);
     assert.ok(places.includes(path.join(home, '.opencode/bin/opencode')), places.join('\n'));
     assert.equal(places.some((p) => p.endsWith('.exe')), process.platform === 'win32');
+    assert.equal(places.includes('/opt/OpenCode/resources/opencode-cli'), process.platform !== 'win32');
     assert.ok(!places.some((p) => p.startsWith('~')));
     assert.equal(new Set(folders).size, folders.length);
     const full = path.join(home, 'tool');

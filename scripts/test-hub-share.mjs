@@ -1332,10 +1332,9 @@ test('重新檢查供應商時重讀 PATH：Aivenue 開著時加進 PATH 的資�
   const cp = createRequire(import.meta.url)('node:child_process');
   const real = cp.execFileSync;
   let folder = path.resolve('/tools/one');
-  let shell;
-  cp.execFileSync = function (file, args, o) {
+  cp.execFileSync = function (file, args) {
     if (file === 'reg') return `\r\n    Path    REG_SZ    ${folder}\r\n`;
-    if (args?.[0] === '-ilc') return (shell = o), `__AIVENUE__${folder}__AIVENUE__`;
+    if (args?.[0] === '-ilc') return `__AIVENUE__${folder}__AIVENUE__`;
     return real.apply(this, arguments);
   };
   const dir = tmp('path');
@@ -1348,8 +1347,6 @@ test('重新檢查供應商時重讀 PATH：Aivenue 開著時加進 PATH 的資�
       await v.call('providers.refresh', params);
       assert.ok(globalThis.__searched.split(path.delimiter).includes(folder), `${folder}: ${globalThis.__searched}`);
     }
-    // An interactive shell away from the terminal Aivenue was started from (two at once stop all in it), and ended when it hangs.
-    if (process.platform !== 'win32') assert.deepEqual([shell.detached, shell.killSignal, shell.timeout], [true, 'SIGKILL', 3000]);
     v.close();
     w.ch.close();
   } finally {

@@ -654,6 +654,22 @@ setInterval(() => {}, 1000);`);
   }
 });
 
+test('讀登入 shell 的 PATH 時不碰終端機（在自己的工作階段裡），卡住時 3 秒後真的結束它；讀不到就用原本的 PATH', async () => {
+  const out = await build({ stdin: { contents: "export { childPath } from './packages/core/src/proc';", resolveDir: process.cwd() }, bundle: true, platform: 'node', format: 'cjs', write: false, logLevel: 'silent', define: { 'process.platform': '"linux"' } });
+  const asked = [];
+  const real = createRequire(import.meta.url);
+  const childPath = (answer) => {
+    const m = { exports: {} };
+    new Function('require', 'module', 'exports', out.outputFiles[0].text)((name) => (/child_process$/.test(name) ? { ...real(name), execFileSync: (_shell, args, o) => (asked.push([args[0], o]), answer()) } : real(name)), m, m.exports);
+    return m.exports.childPath();
+  };
+  assert.match(childPath(() => '__AIVENUE__/home/me/.nvm/bin__AIVENUE__'), /\/home\/me\/\.nvm\/bin/);
+  assert.equal(asked[0][0], '-ilc');
+  // Two interactive shells on one terminal stop everything started from it; and they do not listen to SIGTERM.
+  assert.deepEqual([asked[0][1].detached, asked[0][1].killSignal, asked[0][1].timeout], [true, 'SIGKILL', 3000]);
+  assert.ok(childPath(() => { throw new Error('ETIMEDOUT'); }).length);
+});
+
 test('關閉 Aivenue（Linux）：不管怎麼結束，它開的 CLI 都跟著結束，登記過的背景程序留著', { skip: POSIX_ONLY }, async () => {
   const core = path.join(programDir(), 'core.cjs');
   fs.writeFileSync(core, bundled.outputFiles[0].text);

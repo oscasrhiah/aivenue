@@ -531,3 +531,32 @@ test('驗收樣本：決定不能建立在樣本明示條件的反面——用 v
   assert.equal(firstOption('Approach A'), 'A');
   assert.equal(firstOption('ABC'), undefined);
 });
+
+// ---------- 讀測試執行器的紀錄：linux-only-check.mjs、compare-runs.mjs ----------
+
+test('驗收讀 npm test 的紀錄：先印出來的測試檔有一個失敗，後面的照樣算有跑到；和直接執行 node --test 的比對也不會因此說不一樣', () => {
+  const dir = tmp('log');
+  const must = ['Linux：放金鑰的暫存資料夾與檔案，只有自己的帳號能讀', 'Linux：你自己收緊過權限的設定檔照舊', '停止 agent（Linux）：都結束', '停止一個背景程序（Linux）：結束', '關閉 Aivenue（Linux）：都結束'];
+  const files = { 'test-bench.mjs': ['quick'], 'test-workflow.mjs': must, 'test-page.mjs': Array.from({ length: 12 }, (_, i) => `page ${i}`), 'test-linux-install.mjs': ['install'], 'test-linux-install-faults.mjs': ['faults'] };
+  const failed = '✖ a slow one (12.3ms)';
+  const recap = `\n✖ failing tests:\n\ntest at scripts/test-bench.mjs:1:1\n${failed}\n  too slow\n`;
+  const lines = (names) => names.map((n) => `✔ ${n} (1.5ms)`).join('\n');
+  const totals = (n, bad) => `ℹ tests ${n}\nℹ pass ${n - bad}\nℹ fail ${bad}\nℹ skipped 0\nℹ todo 0\n`;
+  // As run-tests.mjs prints them: each process whole, as it ends, then the failed ones again and the totals.
+  const own = (f, names) => `=== scripts/${f} {} (exit ${f === 'test-bench.mjs' ? 1 : 0})\n${lines(names)}\n${f === 'test-bench.mjs' ? `${failed}\n${totals(2, 1)}${recap}` : totals(names.length, 0)}`;
+  const all = Object.values(files).flat();
+  const n = all.length + 1;
+  const npm = path.join(dir, 'npm.log');
+  const direct = path.join(dir, 'direct.log');
+  fs.writeFileSync(npm, `${Object.entries(files).map(([f, names]) => own(f, names)).join('\n')}\n=== FAILED scripts/test-bench.mjs\n${lines(['quick'])}\n${failed}\n${recap}\n${totals(n, 1)}`);
+  fs.writeFileSync(direct, `${lines(all)}\n${failed}\n${totals(n, 1)}${recap}`);
+  const only = spawnSync(process.execPath, [path.join(ACCEPT, 'linux-only-check.mjs'), npm], { encoding: 'utf8' });
+  assert.deepEqual([only.status, only.stdout.match(/FAIL.*/g)], [0, null], only.stdout);
+  const same = spawnSync(process.execPath, [path.join(ACCEPT, 'compare-runs.mjs'), direct, npm], { encoding: 'utf8' });
+  assert.equal(same.status, 0, same.stdout);
+  // One that did not run is still said, and so is one that failed in only one of them.
+  fs.writeFileSync(npm, fs.readFileSync(npm, 'utf8').replace(`✔ ${must[2]}`, `✖ ${must[2]}`));
+  assert.match(spawnSync(process.execPath, [path.join(ACCEPT, 'linux-only-check.mjs'), npm], { encoding: 'utf8' }).stdout, /FAIL {2}ran and passed: stopping an agent/);
+  assert.equal(spawnSync(process.execPath, [path.join(ACCEPT, 'compare-runs.mjs'), direct, npm]).status, 1);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

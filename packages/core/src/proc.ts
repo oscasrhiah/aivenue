@@ -246,8 +246,8 @@ export function specCommand(spec: { command: string; commandPaths?: string[]; pr
 
 /** Where specCommand and findOnPath look for a provider's CLI, for the page to show when it is in none of them. */
 export function searchedPlaces(spec: { command: string; commandPaths?: string[] }): { places: string[]; path: string[] } {
-  // A place of Windows in the list (OpenCode Desktop's .exe) says nothing on another system.
-  const places = placesOf(spec).filter((p) => isWin || !p.endsWith('.exe'));
+  // A place of Windows in the list (OpenCode Desktop's .exe) says nothing on another system, nor one of Linux on Windows.
+  const places = placesOf(spec).filter((p) => (isWin ? !p.startsWith('/') : !p.endsWith('.exe')));
   if (path.isAbsolute(spec.command)) return { places: [...places, spec.command], path: [] };
   if (isWin && process.env.LOCALAPPDATA && !path.extname(spec.command)) places.push(path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages', '*', `${spec.command}.exe`));
   return { places, path: [...new Set(childPath().split(path.delimiter))] };
