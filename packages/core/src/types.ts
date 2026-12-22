@@ -1838,6 +1838,17 @@ export interface WorkflowSummary {
   copyLeft?: boolean;
 }
 
+/** What happened to a workflow that the user may not see right now: it waits for them, an agent of it is silent, or it is over (attention.ts). */
+export interface Notice {
+  /** The workflow, its conversation, and that one's title in the chat list. */
+  id: string;
+  threadId: string;
+  title: string;
+  kind: 'question' | 'approval' | 'decision' | 'stalled' | 'completed' | 'incomplete' | 'failed';
+  /** The kind in words ("等你核准"). Only this and the title are shown outside the page: no command, no file content. */
+  text: string;
+}
+
 // ---------- Hub <-> UI protocol ----------
 
 export interface RpcRequest {
@@ -1859,6 +1870,7 @@ export type PushMessage =
   | { topic: 'workflows'; data: WorkflowSummary[] }
   /** A workflow deleted (in any window): a page that shows it says so, instead of keeping it as if it were there. */
   | { topic: 'deleted'; data: { id: string } }
+  | { topic: 'notice'; data: Notice }
   | { topic: 'agentEvent'; data: { workflowId: string; agentId: string; event: AgentEvent } }
   | { topic: 'providers'; data: ProviderInfo[] }
   | { topic: 'settings'; data: AppSettings }

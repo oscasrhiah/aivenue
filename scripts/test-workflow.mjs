@@ -43,6 +43,7 @@ const bundled = await build({
       export { resolveTarget as shotTarget, readPort, Cdp } from './packages/core/src/screenshot';
       export { doingNow } from './packages/ui/src/timeline';
       export { quietText } from './packages/ui/src/timeline';
+      export * as Attention from './packages/core/src/attention';
       export { matchesFilter, relativeDay } from './packages/ui/src/util';
       export { feed, preview as feedPreview, liveLine, turnSummary, reworkLine, plainPreview, stepState, isSubmissionText, groupLabel, groupCount, groupNames, checkRow, fullPath, errorPreview, isInternal, deliverableRows, batchesOf, batchCounts, runOverview, byFolder, shortTitle, deliverables, verificationStates, resultText, activityCounts, activityLabel, chatLines, issueCounts, verdictWords, reviseReason, talkOf, talkHead, talkState, workItems } from './packages/ui/src/timeline';
       export { actionsLink, ciDiagnosisBlock, diagnoseCi, failureSnippet, failureFocus, wantsCiDiagnosis } from './packages/core/src/ciDiagnose';
@@ -4273,6 +4274,59 @@ test('等你處理的說法：問題、核准、其他決定各一個詞，頁�
   // A message in another shape: the main agent that holds its turn for the answer.
   assert.equal(W.askerOf(zh, { pending: { message: '要換一家嗎？' }, agents: { a: { id: 'a', role: 'executor', provider: 'opencode', status: 'paused' }, s: { id: 's', role: 'subagent', provider: 'opencode', status: 'paused', parentId: 'a' } } }, providers), 'OpenCode · 實作');
   assert.equal(W.askerOf(zh, { pending: { message: '要換一家嗎？' }, agents: {} }, providers), undefined);
+});
+
+test('視窗外要說的事：問題、核准、決定開始等你，工作流結束，agent 沒有動靜，每件只說一次；你停止的、試跑的、自己等額度重置的、agent 不再等的核准都不說', () => {
+  const { newsIn, happened, noticer, mayNotify } = W.Attention;
+  const run = (o = {}) => ({ id: 'r', status: 'running', createdAt: 1, config: { title: '登入流程' }, agents: {}, ...o });
+  // What happened between two states of one workflow.
+  const from = (a, b) => happened(a && newsIn(run(a)), newsIn(run(b)));
+  const asks = (id, o = {}) => ({ status: 'waiting_human', pending: { id, question: true, ...o } });
+  const cards = (...ids) => ({ approvals: ids.map((id) => ({ id })) });
+  assert.deepEqual(from({}, asks('q1')), ['question']);
+  assert.deepEqual(from(asks('q1'), asks('q1')), [], 'it still waits: said');
+  assert.deepEqual(from(asks('q1'), asks('q2')), ['question'], 'another question');
+  assert.deepEqual(from({}, asks('d1', { question: false })), ['decision']);
+  assert.deepEqual(from({}, cards('a')), ['approval']);
+  assert.deepEqual(from(cards('a'), cards('a', 'b')), ['approval']);
+  assert.deepEqual(from({}, cards('a', 'b')), ['approval'], 'two at one moment: said once');
+  // Another thing waits meanwhile: what waited before is not said again after it.
+  const both = { ...asks('q1'), ...cards('a') };
+  assert.deepEqual([from(cards('a'), both), from(both, cards('a'))], [['question'], []]);
+  // The agent gave up on the call: nobody waits. It asks for the same again: it does.
+  const left = { approvals: [{ id: 'a', abandoned: true }] };
+  assert.deepEqual([from({}, left), from(cards('a'), left), from(left, cards('a'))], [[], [], ['approval']]);
+  // Aivenue decides this one itself after a quota reset; not enough then, it is the user's again.
+  const auto = asks('d1', { question: false, auto: { at: 5, optionId: 'wait' } });
+  assert.deepEqual([from({}, auto), from(auto, asks('d1', { question: false }))], [[], ['decision']]);
+  for (const status of ['completed', 'incomplete', 'failed']) {
+    assert.deepEqual(from({}, { status, ...cards('a') }), [status]);
+    assert.deepEqual(from({ status }, { status }), []);
+    assert.deepEqual(from({}, { status, config: { dryRun: true } }), []);
+  }
+  for (const status of ['cancelled', 'interrupted', 'paused']) assert.deepEqual(from({}, { status }), [], status);
+  // A silent agent, once per turn of it; one that is over is history.
+  const agents = (o) => ({ agents: { x: { id: 'x', status: 'running', ...o } } });
+  assert.deepEqual([from(agents({}), agents({ stalledAt: 7 })), from(agents({ stalledAt: 7 }), agents({ stalledAt: 7 })), from(agents({ stalledAt: 7 }), agents({ stalledAt: 9 }))], [['stalled'], [], ['stalled']]);
+  assert.deepEqual(from({}, agents({ stalledAt: 7, status: 'cancelled' })), []);
+  // The object changes in place; the title is the conversation's; what was there at the start (a restart) is not news.
+  const old = run({ id: 'old', status: 'cancelled', agents: undefined, config: { title: '舊的' } });
+  const first = run({ id: 'one', status: 'completed' });
+  const second = run({ id: 'two', createdAt: 2, config: { title: '再加一個測試', threadId: 'one' } });
+  const runs = new Map([old, first, second].map((r) => [r.id, r]));
+  const news = noticer(runs);
+  assert.deepEqual([news(old), news(first), news(second)], [[], [], []]);
+  Object.assign(second, cards('a'));
+  assert.deepEqual(news(second), [{ id: 'two', threadId: 'one', title: '登入流程', kind: 'approval', text: '等你核准' }]);
+  assert.deepEqual(news(second), []);
+  // One made since then that failed before anybody looked.
+  const quick = run({ id: 'quick', status: 'failed' });
+  runs.set('quick', quick);
+  assert.deepEqual(news(quick).map((n) => n.text), ['失敗']);
+  // The setting: everything, only what is for the user to look at, nothing.
+  const kinds = ['question', 'approval', 'decision', 'stalled', 'completed', 'incomplete', 'failed'];
+  assert.deepEqual([undefined, 'all', 'waiting', 'off'].map((s) => kinds.filter((k) => mayNotify(s, k)).length), [7, 7, 4, 0]);
+  assert.ok(mayNotify('waiting', 'stalled'));
 });
 
 test('☰ 的數字：等你處理（含等你核准）和一天內失敗的對話一起算，名稱分開說；更早的失敗不算；沒有就只說「對話紀錄」', () => {

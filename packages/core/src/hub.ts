@@ -8,7 +8,8 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import { AttachmentStore } from './attachments';
 import type { ExtensionId, PackSkillId, PonytailLevel } from './types';
 import type { MemoryPatch } from './memoryStore';
-import type { AppSettings, Attachment, CapabilitiesConfig, HostInfo, InstructionRole, McpServerConfig, ProviderSpec, PushMessage, RpcRequest, RpcResponse, WorkflowConfig, WorkflowPreset } from './types';
+import type { AppSettings, Attachment, CapabilitiesConfig, HostInfo, InstructionRole, McpServerConfig, Notice, ProviderSpec, PushMessage, RpcRequest, RpcResponse, WorkflowConfig, WorkflowPreset } from './types';
+import { mayNotify, noticer } from './attention';
 import { CapabilityStore } from './capabilities';
 import { GithubService } from './github';
 import { AntigravityQuota } from './antigravityQuota';
@@ -48,6 +49,10 @@ export interface HostHooks {
   openExternal?: (url: string) => Promise<void> | void;
   /** The page's theme as shown (light or dark, after "system" is resolved): the desktop app matches its window icon. */
   setAppearance?: (a: { dark: boolean }) => void;
+  /** Something happened to a workflow (as far as the user's setting lets it out): shown outside the page, unless they are looking at it. */
+  notify?: (n: Notice) => void;
+  /** How many conversations wait for the user, whenever that changes. */
+  setWaiting?: (count: number) => void;
 }
 
 export interface HubOptions {
@@ -222,7 +227,10 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     dataDir,
     bridgePath: opts.bridgePath,
     hubUrl: () => baseUrl,
-    push,
+    push: (m) => {
+      push(m);
+      outside(m);
+    },
     github: () => github.promptInfo(githubMcpOn()),
     securityAudit: () => extensions.securityAuditSkill(),
     ghFixCi: () => extensions.ghFixCiSkill(),
@@ -232,6 +240,23 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     servedBy: (provider, model, from, to) => (provider === 'omniroute' ? extensions.servedBy(model ?? registry.defaults(provider).model, from, to) : Promise.resolve(undefined)),
   });
   attachments.owns = (runId) => orchestrator.runs.has(runId);
+  // What happens while nobody looks is told outside the page too. (A shell that cannot, e.g. a window just closed, stops no workflow.)
+  const newsOf = noticer(orchestrator.runs);
+  let waiting = 0;
+  const outside = (m: PushMessage) => {
+    try {
+      if (m.topic === 'workflow')
+        for (const n of newsOf(m.data)) {
+          push({ topic: 'notice', data: n });
+          if (mayNotify(settings.get().notify, n.kind)) opts.hooks.notify?.(n);
+        }
+      if (m.topic !== 'workflows') return;
+      const count = new Set(m.data.filter((w) => w.waiting && !w.resumesAt).map((w) => w.threadId)).size;
+      if (count !== waiting) opts.hooks.setWaiting?.((waiting = count));
+    } catch (e) {
+      console.warn(`[notify] ${(e as Error).message}`);
+    }
+  };
   // Settings → General: how long kept CLIs stay idle after their workflow ended.
   orchestrator.setCliIdleMinutes(settings.get().cliIdleMinutes ?? 5);
   // Workflows an update or a restart cut off go on by themselves (Settings → General can turn it off).
@@ -667,7 +692,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
         socket.destroy();
         return;
       }
-      wss.handleUpgrade(req, socket, head, (ws) => opts.windows!.attach(win, ws));
+      wss.handleUpgrade(req, socket, head, (ws) => opts.windows!.attach(win, ws, url.searchParams.has('listens')));
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req, win));

@@ -111,6 +111,23 @@ function GeneralPane() {
             <option value="off">{t('手動接續', 'Manual')}</option>
           </select>
         </section>
+        <section className="setting">
+          <div>
+            <div className="setting-title">{t('通知', 'Notifications')}</div>
+            <Hint
+              className="setting-desc"
+              text={t(
+                '你沒有在看 Aivenue 時通知你：桌面版用系統通知和工作列閃爍，VS Code 用右下角的訊息。內容只有對話名稱和狀態：等你回答、核准或決定，agent 10 分鐘沒有動靜，以及工作流已完成、未完成或失敗。選「只有等你處理時」，工作流結束就不通知。',
+                'Tells you when you are not looking at Aivenue: the app with a system notification and a flashing taskbar button, VS Code with a message in its lower right corner. It holds only the name of the chat and its state: it waits for your answer, approval or decision, an agent has shown no activity for 10 minutes, or the workflow completed, ended incomplete or failed. With Only when needed, the end of a workflow is not announced.',
+              )}
+            />
+          </div>
+          <select aria-label={t('通知', 'Notifications')} value={s.notify ?? 'all'} onChange={(e) => saveSettings({ notify: e.target.value as 'all' | 'waiting' | 'off' })}>
+            <option value="all">{t('全部', 'All')}</option>
+            <option value="waiting">{t('只有等你處理時', 'Only when needed')}</option>
+            <option value="off">{t('關閉', 'Off')}</option>
+          </select>
+        </section>
         {/* A path, not a control: under its name, left-aligned over the whole width. */}
         <section className="setting">
           <div className="grow min0">

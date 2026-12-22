@@ -1,0 +1,150 @@
+// The desktop app's own shell (packages/desktop/src/main.ts) with stand-ins for Electron and the hub: what it does with the
+// window, the taskbar and the system's notifications. The page and the hub have their own tests.
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import * as fs from 'node:fs';
+import { createRequire } from 'node:module';
+import { build } from 'esbuild';
+import { test } from './lib/test-shard.mjs';
+
+const bundled = await build({
+  entryPoints: ['packages/desktop/src/main.ts'],
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  write: false,
+  logLevel: 'silent',
+  plugins: [
+    {
+      name: 'stand-ins',
+      setup(b) {
+        b.onResolve({ filter: /^(electron|@aivenue\/core)$/ }, (a) => ({ path: a.path, namespace: 'stand-in' }));
+        b.onLoad({ filter: /.*/, namespace: 'stand-in' }, (a) => ({ contents: `module.exports = globalThis.__desktop[${JSON.stringify(a.path)}];`, loader: 'js' }));
+      },
+    },
+  ],
+});
+
+/** The app, started. `did`: what it asked of the system, in order; `question`: what the hub answers when the window is to close. */
+async function start(o = {}) {
+  const d = { did: [], notes: [], asked: [], question: undefined };
+  const app = Object.assign(new EventEmitter(), {
+    setAppUserModelId: (id) => d.did.push(`id ${id}`),
+    requestSingleInstanceLock: () => true,
+    whenReady: async () => undefined,
+    getVersion: () => '0.4.3',
+    getName: () => 'Aivenue',
+    quit: () => d.did.push('quit'),
+  });
+  class BrowserWindow extends EventEmitter {
+    focused = true;
+    constructor() {
+      super();
+      d.win = this;
+      this.webContents = Object.assign(new EventEmitter(), { setWindowOpenHandler() {}, executeJavaScript: async (js) => void d.did.push(js) });
+    }
+    async loadURL() {}
+    alive() {
+      if (this.gone) throw new Error('Object has been destroyed');
+    }
+    isDestroyed = () => !!this.gone;
+    isFocused = () => (this.alive(), this.focused);
+    isMinimized = () => (this.alive(), !!this.minimized);
+    restore() {
+      this.minimized = false;
+    }
+    focus() {
+      this.alive();
+      this.focused = true;
+      d.did.push('focus');
+      this.emit('focus');
+    }
+    flashFrame(on) {
+      this.alive();
+      d.did.push(`flash ${on}`);
+    }
+    close() {
+      let kept = false;
+      this.emit('close', { preventDefault: () => (kept = true) });
+      if (kept) return;
+      this.gone = true;
+      this.emit('closed');
+      app.emit('window-all-closed');
+    }
+  }
+  class Notification extends EventEmitter {
+    static isSupported = () => o.notifications !== false;
+    constructor(n) {
+      super();
+      this.n = n;
+    }
+    show() {
+      d.notes.push(this);
+    }
+    close() {
+      d.notes = d.notes.filter((x) => x !== this);
+    }
+  }
+  globalThis.__desktop = {
+    electron: {
+      app,
+      BrowserWindow,
+      Notification,
+      dialog: { showMessageBox: (_w, q) => new Promise((resolve, reject) => d.asked.push({ q, press: (response) => resolve({ response }), fail: reject })), showErrorBox: (_t, m) => assert.fail(m) },
+      Menu: { setApplicationMenu() {} },
+      nativeTheme: { shouldUseDarkColors: false },
+      safeStorage: { isEncryptionAvailable: () => false },
+      shell: {},
+    },
+    '@aivenue/core': {
+      startHub: async ({ hooks }) => ((d.hooks = hooks), { url: 'http://x', uiUrl: 'http://x/', closeQuestion: () => d.question, close: async () => void d.did.push('hub closed') }),
+    },
+  };
+  new Function('require', 'module', 'exports', '__dirname', bundled.outputFiles[0].text)(createRequire(import.meta.url), { exports: {} }, {}, 'dist');
+  await tick();
+  assert.ok(d.win, 'the window is there');
+  d.app = app;
+  return d;
+}
+const tick = () => new Promise((r) => setTimeout(r, 10));
+const notice = (id, title, text) => ({ id, threadId: `t-${title}`, title, kind: 'approval', text });
+
+test('桌面版：視窗不在最前面時，工作列閃爍並顯示系統通知，內容只有對話名稱和狀態；按了就把視窗帶到前面、開啟那段對話；視窗在最前面時都沒有', async () => {
+  const d = await start();
+  const { appId } = JSON.parse(fs.readFileSync('packages/desktop/package.json', 'utf8')).build;
+  assert.deepEqual(d.did, process.platform === 'win32' ? [`id ${appId}`] : [], 'Windows knows it by the id of its installer');
+  d.hooks.notify(notice('r1', '登入流程', '等你核准'));
+  assert.deepEqual([d.did.includes('flash true'), d.notes.length], [false, 0], 'the user sees it');
+  d.did.length = 0;
+  Object.assign(d.win, { focused: false, minimized: true });
+  d.hooks.notify(notice('r1', '登入流程', '等你核准'));
+  d.hooks.notify(notice('r2', '匯出', '已完成'));
+  // The same conversation again: its newest state only.
+  d.hooks.notify(notice('r3', '登入流程', '失敗'));
+  assert.deepEqual(d.notes.map((x) => x.n), [{ title: '匯出', body: '已完成' }, { title: '登入流程', body: '失敗' }]);
+  assert.deepEqual(d.did, ['flash true', 'flash true', 'flash true']);
+  d.did.length = 0;
+  d.notes[1].emit('click');
+  assert.deepEqual([d.win.minimized, d.did], [false, ['focus', 'flash false', 'location.hash = "#/run/r3"']]);
+  // Back in front: what they said is on the page.
+  assert.equal(d.notes.length, 0);
+});
+
+test('桌面版：系統不能顯示通知時照樣閃爍；視窗關閉後才發生的事不出錯，留著的通知也收掉', async () => {
+  let d = await start({ notifications: false });
+  d.win.focused = false;
+  d.did.length = 0;
+  d.hooks.notify(notice('r1', '登入流程', '等你核准'));
+  assert.deepEqual([d.did, d.notes], [['flash true'], []]);
+  d = await start();
+  d.win.focused = false;
+  d.hooks.notify(notice('r1', '登入流程', '等你核准'));
+  const [left] = d.notes;
+  d.win.close();
+  assert.equal(d.notes.length, 0);
+  // Agents are still being stopped: a workflow may end now, and the old notification be clicked.
+  d.hooks.notify(notice('r2', '匯出', '已完成'));
+  left.emit('click');
+  d.app.emit('second-instance');
+  assert.equal(d.notes.length, 0);
+});

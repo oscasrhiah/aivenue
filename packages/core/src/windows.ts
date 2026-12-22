@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { WebSocket } from 'ws';
 import type { HostHooks } from './hub';
 import type { SecretStore } from './secrets';
+import type { Notice } from './types';
 import { L } from './i18n';
 
 /**
@@ -21,13 +22,17 @@ interface Win {
   ws: WebSocket;
   /** That window's project folder: where a new chat started from it works. */
   cwd?: string;
+  /** In front now, and when it last was. */
+  focused?: boolean;
   focusedAt: number;
+  /** Aivenue was not opened in it: it hears what the hub tells, and does not keep the hub running. */
+  listens?: boolean;
 }
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: NodeJS.Timeout };
 
 /** Hooks a window answers. */
-export type WindowHook = 'pickFolder' | 'pickFiles' | 'openPath' | 'openExternal' | 'openTerminal' | 'secrets.set' | 'secrets.delete';
+export type WindowHook = 'pickFolder' | 'pickFiles' | 'openPath' | 'openExternal' | 'openTerminal' | 'secrets.set' | 'secrets.delete' | 'notify' | 'waiting';
 
 export class WindowRegistry {
   private wins = new Map<string, Win>();
@@ -35,9 +40,12 @@ export class WindowRegistry {
   private listeners = new Set<(count: number) => void>();
   /** Answers to window-only requests (status, shutdown): set by the shared hub. */
   control?: (method: string) => unknown;
+  /** Conversations that wait for the user: said in every window. */
+  private waiting = 0;
 
+  /** The windows Aivenue was opened in. */
   get count(): number {
-    return this.wins.size;
+    return [...this.wins.values()].filter((w) => !w.listens).length;
   }
 
   ids(): string[] {
@@ -50,11 +58,12 @@ export class WindowRegistry {
   }
 
   /** A window's control channel connected (a reconnect of the same window replaces its old channel). */
-  attach(id: string, ws: WebSocket): void {
+  attach(id: string, ws: WebSocket, listens = false): void {
     const old = this.wins.get(id);
     if (old && old.ws !== ws) old.ws.close();
-    const win: Win = { id, ws, cwd: old?.cwd, focusedAt: Date.now() };
+    const win: Win = { id, ws, cwd: old?.cwd, focusedAt: Date.now(), listens };
     this.wins.set(id, win);
+    this.sayWaiting(win);
     ws.on('message', (raw) => this.message(win, raw.toString()));
     ws.on('close', () => {
       if (this.wins.get(id)?.ws !== ws) return;
@@ -71,11 +80,16 @@ export class WindowRegistry {
   }
 
   private changed() {
-    for (const fn of this.listeners) fn(this.wins.size);
+    for (const fn of this.listeners) fn(this.count);
+  }
+
+  private sayWaiting(win: Win) {
+    // (A window of an older build does not know the word.)
+    void this.call<void>('waiting', [this.waiting ? L(`Aivenue：${this.waiting} 段等你處理`, `Aivenue: ${this.waiting} waiting for you`) : 'Aivenue'], { win }).catch(() => undefined);
   }
 
   private message(win: Win, raw: string) {
-    let m: { hookResult?: { id: string; result?: unknown; error?: string }; state?: { cwd?: string; focused?: boolean }; control?: { id: number; method: string } };
+    let m: { hookResult?: { id: string; result?: unknown; error?: string }; state?: { cwd?: string; focused?: boolean; focusedAt?: number }; control?: { id: number; method: string } };
     try {
       m = JSON.parse(raw);
     } catch {
@@ -83,7 +97,10 @@ export class WindowRegistry {
     }
     if (m.state) {
       if ('cwd' in m.state) win.cwd = m.state.cwd || undefined;
-      if (m.state.focused) win.focusedAt = Date.now();
+      win.focused = !!m.state.focused;
+      // (The window knows best when it was last in front, also from before this hub started.)
+      if (typeof m.state.focusedAt === 'number') win.focusedAt = m.state.focusedAt;
+      else if (m.state.focused) win.focusedAt = Date.now();
     }
     if (m.hookResult) {
       const key = `${win.id}:${m.hookResult.id}`;
@@ -113,8 +130,12 @@ export class WindowRegistry {
   target(): Win | undefined {
     const id = requestContext.getStore()?.window;
     const own = id ? this.wins.get(id) : undefined;
-    if (own) return own;
-    return [...this.wins.values()].sort((a, b) => b.focusedAt - a.focusedAt)[0];
+    return own ?? this.lastUsed().find((w) => !w.listens);
+  }
+
+  /** The window in front first, then the others as they last were. */
+  private lastUsed(): Win[] {
+    return [...this.wins.values()].sort((a, b) => Number(!!b.focused) - Number(!!a.focused) || b.focusedAt - a.focusedAt);
   }
 
   /** Ask a window to do `hook`; waits for its answer (a dialog may wait on the user). */
@@ -142,6 +163,12 @@ export class WindowRegistry {
       openPath: (p) => this.call<void>('openPath', [p]),
       openExternal: (url) => this.call<void>('openExternal', [url]),
       openTerminal: (req) => void this.call<void>('openTerminal', [req]).catch(() => undefined),
+      // One window says it: the one used last, whichever window's page started the workflow.
+      notify: (n: Notice) => void this.call<void>('notify', [n, L('前往', 'Open')], { win: this.lastUsed()[0] }).catch(() => undefined),
+      setWaiting: (count) => {
+        this.waiting = count;
+        for (const win of this.wins.values()) this.sayWaiting(win);
+      },
     };
   }
 

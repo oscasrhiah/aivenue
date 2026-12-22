@@ -393,6 +393,207 @@ test('關閉一個視窗：其他視窗的工作照常進行；那個視窗沒�
   }
 });
 
+/** Asks the user once, then hands in its work. */
+const askOnce = (hub) => async (n, opts, secret) => {
+  if (n % 2) {
+    await hub.orchestrator.callTool(secret, 'ask_user', { question: 'Which one?', options: ['left', 'right'] });
+    await new Promise((r) => opts.signal?.addEventListener('abort', r));
+    return { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: 'Cancelled' };
+  }
+  await hub.orchestrator.callTool(secret, 'submit_work', { summary: 'done' });
+};
+const answer = (hub, id) => hub.orchestrator.decide(id, hub.orchestrator.runs.get(id).pending.id, 'answer:0');
+
+test('等你處理或做完時，只有最後使用的 VS Code 視窗收到通知，不管工作流是哪個視窗開始的；每個視窗都知道有幾段在等；沒開過 Aivenue 的視窗也聽得到，但不會讓背景服務留著；設定只管通知', async () => {
+  const dir = tmp('notify');
+  const { hub, windows, ep } = await sharedHub(dir);
+  const win = async (id, state, listens) => {
+    const w = { said: [], labels: [] };
+    w.ch = await openChannel(ep, id, { notify: (n, open) => void w.said.push([n.text, n.title, open]), waiting: (label) => void w.labels.push(label) }, 3000, listens);
+    w.ch.state(state);
+    return w;
+  };
+  try {
+    // B was used last; Aivenue was never opened there. A connected after it.
+    const b = await win('win-b', { focused: false, focusedAt: 200 }, true);
+    const a = await win('win-a', { focused: false, focusedAt: 100 });
+    assert.equal(hub.status().windows, 1, 'a window that only listens does not count');
+    const cwd = path.join(dir, 'projA');
+    fs.mkdirSync(cwd);
+    const va = new View(ep, 'win-a');
+    agents(hub, { turn: askOnce(hub) });
+    const id = await va.call('workflows.start', { config: cfg(cwd) });
+    await until(() => b.said.length, 'the message');
+    assert.deepEqual([a.said, b.said], [[], [['等你回答', 'shared', '前往']]]);
+    await until(() => a.labels.length > 1 && b.labels.length > 1, 'the count');
+    assert.deepEqual([a.labels, b.labels], [['Aivenue', 'Aivenue：1 段等你處理'], ['Aivenue', 'Aivenue：1 段等你處理']]);
+    // One that opens now is told at once.
+    const c = await win('win-c', { focused: false, focusedAt: 1 }, true);
+    await until(() => c.labels.length, 'the count in a new window');
+    assert.deepEqual(c.labels, ['Aivenue：1 段等你處理']);
+    // The one in front now, whenever the others were.
+    a.ch.state({ focused: true, focusedAt: 150 });
+    await sleep(50);
+    answer(hub, id);
+    await until(() => a.said.length, 'the message of its end');
+    assert.deepEqual([a.said, b.said.length, c.said], [[['已完成', 'shared', '前往']], 1, []]);
+    await until(() => c.labels.length > 1, 'nobody waits');
+    assert.equal(c.labels.at(-1), 'Aivenue');
+    // Only what waits: the end is not announced; the page still hears of it (it marks the conversation).
+    const again = async (notify) => {
+      await va.call('settings.set', { patch: { notify } });
+      const next = await va.call('workflows.start', { config: cfg(cwd) });
+      await until(() => hub.orchestrator.runs.get(next).pending, 'the question');
+      await until(() => a.labels.at(-1) !== 'Aivenue', 'the count');
+      answer(hub, next);
+      await until(() => va.pushes.some((p) => p.topic === 'notice' && p.data.id === next && p.data.kind === 'completed'), 'the page to hear');
+      await until(() => a.labels.at(-1) === 'Aivenue', 'nobody waits');
+      return a.said.splice(0).map(([text]) => text);
+    };
+    a.said.length = 0;
+    assert.deepEqual([await again('waiting'), await again('off'), await again('all')], [['等你回答'], [], ['等你回答', '已完成']]);
+    // What a page without a window of its own asks (Aivenue in the browser) goes to a window that has Aivenue open.
+    b.ch.state({ cwd: path.join(dir, 'projB'), focused: true, focusedAt: 900 });
+    a.ch.state({ cwd, focused: false, focusedAt: 150 });
+    await sleep(50);
+    assert.equal((await new View(ep, '').call('host.info')).defaultCwd, cwd);
+    // The last window that has Aivenue open closes: the hub may end, though others listen.
+    const counts = [];
+    windows.onCount((n) => counts.push(n));
+    a.ch.close();
+    await until(() => counts.length, 'the hub to notice');
+    assert.deepEqual([counts, hub.status().windows], [[0], 0]);
+  } finally {
+    await hub.close();
+  }
+  // Started again on the same chats: one that was over before is no news, whatever is done with it.
+  const next = await sharedHub(dir);
+  try {
+    const view = new View(next.ep, 'win-later');
+    const [{ id }] = await view.call('workflows.list');
+    await view.call('workflows.rename', { id, title: 'renamed' });
+    await until(() => view.last('workflow')?.id === id, 'the change');
+    await sleep(100);
+    assert.equal(view.last('notice'), undefined);
+  } finally {
+    await next.hub.close();
+  }
+});
+
+/** The extension itself (extension.ts) with a stand-in for VS Code's API, in one window. */
+async function extensionWindow(dir) {
+  const out = await build({ ...common, plugins: [{ name: 'vscode', setup(b) {
+    b.onResolve({ filter: /^vscode$/ }, () => ({ path: 'vscode', namespace: 'stand-in' }));
+    b.onLoad({ filter: /.*/, namespace: 'stand-in' }, () => ({ contents: 'module.exports = globalThis.__vscode;', loader: 'js' }));
+  } }], entryPoints: [path.join(root, 'packages/vscode/src/extension.ts')] });
+  const event = () => {
+    const fns = new Set();
+    return Object.assign((fn) => (fns.add(fn), { dispose: () => fns.delete(fn) }), { fire: (e) => [...fns].forEach((fn) => fn(e)) });
+  };
+  const uri = (s) => ({ fsPath: s, toString: () => s });
+  const w = { messages: [], posted: [], status: {}, focusChanged: event(), timers: [] };
+  const received = event();
+  w.view = { visible: true, onDidChangeVisibility: event(), onDidDispose: event(), webview: { html: '', cspSource: 'x', asWebviewUri: (u) => u, onDidReceiveMessage: received, postMessage: async (m) => (w.posted.push(m), true) } };
+  w.page = (m) => received.fire(m);
+  let provider;
+  globalThis.__vscode = {
+    Uri: { parse: uri, file: uri, joinPath: (u, ...p) => uri(path.join(u.fsPath, ...p)) },
+    StatusBarAlignment: { Left: 1 },
+    workspace: { getConfiguration: () => ({ get: () => false }), onDidChangeWorkspaceFolders: event() },
+    env: { asExternalUri: async (u) => u },
+    commands: {
+      registerCommand: () => ({ dispose() {} }),
+      executeCommand: async (name) => {
+        assert.equal(name, 'aivenue.chat.focus');
+        if (!w.opened) await provider.resolveWebviewView((w.opened = w.view));
+      },
+    },
+    window: {
+      state: { focused: false },
+      onDidChangeWindowState: w.focusChanged,
+      onDidChangeActiveTextEditor: event(),
+      registerWebviewViewProvider: (_id, p) => ((provider = p), { dispose() {} }),
+      createStatusBarItem: () => Object.assign(w.status, { show() {}, dispose() {} }),
+      showInformationMessage: (text, ...items) => new Promise((pick) => w.messages.push({ text, items, pick })),
+      showErrorMessage: (text) => assert.fail(text),
+    },
+  };
+  w.focus = (focused) => {
+    globalThis.__vscode.window.state.focused = focused;
+    w.focusChanged.fire({ focused });
+  };
+  fs.mkdirSync(path.join(dir, 'ext', 'dist', 'ui'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'ext', 'dist', 'ui', 'index.html'), '<html><head></head><body></body></html>');
+  const m = { exports: {} };
+  new Function('require', 'module', 'exports', '__dirname', out.outputFiles[0].text)(createRequire(import.meta.url), m, m.exports, root);
+  w.ctx = { subscriptions: [], extensionUri: uri(path.join(dir, 'ext')), globalState: { get: (_k, d) => d } };
+  m.exports.activate(w.ctx);
+  w.close = async () => {
+    await m.exports.deactivate();
+    for (const s of w.ctx.subscriptions) s.dispose();
+    delete globalThis.__vscode;
+  };
+  return w;
+}
+
+test('VS Code 擴充端：沒開過 Aivenue 的視窗也在狀態列寫出有幾段在等，並顯示一則訊息；按「前往」就開啟那段對話；正在看那段對話時不再說', async () => {
+  const dir = tmp('extension');
+  const { hub, ep } = await sharedHub(dir);
+  fs.writeFileSync(endpointFile(dir), JSON.stringify({ ...ep, build: 'dev' }));
+  const home = process.env.AIVENUE_HOME;
+  process.env.AIVENUE_HOME = dir;
+  const w = await extensionWindow(dir);
+  try {
+    assert.equal(w.status.text, '$(hubot) Aivenue');
+    const cwd = path.join(dir, 'proj');
+    fs.mkdirSync(cwd);
+    agents(hub, { turn: askOnce(hub) });
+    await sleep(200);
+    const { id } = hub.orchestrator.start(cfg(cwd));
+    await until(() => w.messages.length, 'the message');
+    assert.deepEqual([w.messages[0].text, w.messages[0].items], ['等你回答 · shared', ['前往']]);
+    await until(() => /1 段/.test(w.status.text), 'the status bar');
+    assert.equal(w.status.text, '$(hubot) Aivenue：1 段等你處理');
+    assert.equal(hub.status().windows, 0, 'it only listens');
+    // 「前往」 opens Aivenue here, at that conversation.
+    w.messages[0].pick('前往');
+    await until(() => w.view.webview.html.includes('__AIVENUE__'), 'the view');
+    assert.ok(w.view.webview.html.includes(`location.hash="#/run/${id}"`), w.view.webview.html);
+    await until(() => hub.status().windows === 1, 'the window to be connected');
+    assert.equal(w.status.text, '$(hubot) Aivenue：1 段等你處理', 'the count goes on over the new channel');
+    // The page says what it shows, and is told whether the user has it in front of them.
+    w.page({ type: 'aivenue.showing', threadId: id });
+    assert.deepEqual(w.posted.at(-1), { type: 'aivenue.front', on: false });
+    w.focus(true);
+    assert.deepEqual(w.posted.at(-1), { type: 'aivenue.front', on: true });
+    // It ends in front of the user: nothing to say.
+    answer(hub, id);
+    await until(() => w.status.text === '$(hubot) Aivenue', 'nobody waits');
+    await sleep(300);
+    assert.equal(w.messages.length, 1);
+    // Another conversation, while that one is shown: said, and the page is taken there.
+    const other = hub.orchestrator.start(cfg(cwd, { title: '另一段 [按我](command:x)' })).id;
+    await until(() => w.messages.length === 2, 'the other message');
+    assert.equal(w.messages[1].text, '等你回答 · 另一段 [按我] (command:x)', 'a name is no link');
+    w.posted.length = 0;
+    w.messages[1].pick('前往');
+    await until(() => w.posted.some((m) => m.type === 'aivenue.open'), 'the page to be told');
+    assert.deepEqual(w.posted.find((m) => m.type === 'aivenue.open'), { type: 'aivenue.open', id: other });
+    // Shown, but the window is behind another one: said. Closed without a choice: nothing happens.
+    w.page({ type: 'aivenue.showing', threadId: other });
+    w.focus(false);
+    answer(hub, other);
+    await until(() => w.messages.length === 3, 'the message of its end');
+    w.messages[2].pick(undefined);
+    assert.match(w.messages[2].text, /^已完成 · 另一段/);
+  } finally {
+    await w.close();
+    if (home === undefined) delete process.env.AIVENUE_HOME;
+    else process.env.AIVENUE_HOME = home;
+    await hub.close();
+  }
+});
+
 test('斷線重連：重新取得最新狀態與完整事件，不漏不重複；斷線前送出、重連後重送的操作只執行一次', async () => {
   const dir = tmp('reconnect');
   const { hub, ep } = await sharedHub(dir);
@@ -773,7 +974,9 @@ test(
       await sleep(4000); // past another auto-resume window
       assert.equal(turns(), 2, 'resumed once only');
       vb.close();
-      // Both windows close: the hub stops by itself after the grace period, and removes its endpoint file.
+      // Both windows close: the hub stops by itself after the grace period, and removes its endpoint file. (Another window
+      // that only listens, Aivenue never opened in it, does not keep it.)
+      await openChannel(na.endpoint, 'win-listens', {}, 3000, true);
       na.close();
       nb.close();
       await until(() => !alive(na.endpoint.pid), 'the hub to stop after the last window', 15_000);

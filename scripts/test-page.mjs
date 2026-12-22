@@ -24,6 +24,7 @@ function standInHub(data) {
   window.hub = data;
   window.saved = [];
   window.push = (topic, d) => setTimeout(() => socket.onmessage({ data: JSON.stringify({ push: { topic, data: d } }) }));
+  window.relist = () => window.push('workflows', lists());
   const lists = () => data.runs.map((r) => ({ id: r.id, threadId: r.id, title: r.config.title, status: r.status, waiting: r.waiting, createdAt: r.createdAt, updatedAt: r.updatedAt, cwd: r.config.cwd }));
   const methods = {
     'host.info': () => ({ host: data.vscode ? 'vscode' : 'desktop', defaultCwd: '/work/app' }),
@@ -112,7 +113,7 @@ async function open(data, { width = 1300, hash = '#/new' } = {}) {
   const { cdp } = await start();
   const file = path.join(dir, `page-${++pages}.html`);
   const json = JSON.stringify({ settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6' }, ...data }).replace(/</g, '\\u003c');
-  fs.writeFileSync(file, `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="page.css"></head><body><div id="root"></div><script>${data.vscode ? "window.__AIVENUE__={host:'vscode'};" : ''}(${standInHub})(${json})</script><script src="page.js"></script></body></html>`);
+  fs.writeFileSync(file, `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="page.css"></head><body><div id="root"></div><script>${data.vscode ? "window.__AIVENUE__={host:'vscode'};window.posted=[];window.acquireVsCodeApi=()=>({postMessage:(m)=>window.posted.push(m)});" : ''}(${standInHub})(${json})</script><script src="page.js"></script></body></html>`);
   await cdp.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
   await cdp.send('Page.navigate', { url: `${pathToFileURL(file)}${hash}` });
   const p = {
@@ -195,7 +196,69 @@ test('對話多於 8 段時清單上方有篩選欄：比對標題與資料夾�
   assert.equal(await p.until(`${LIST}.split('|').length < 11 && ${LIST}`), '今天|PDF 匯出');
 });
 
+/** What the hub says when a conversation ends (or waits), then the list as it is now. */
+const becomes = (p, id, status, o = {}) => p.at(`(() => { const r = window.hub.runs.find((x) => x.id === '${id}'); Object.assign(r, ${JSON.stringify({ status, waiting: null, ...o })}); if (${/^(completed|incomplete|failed)$/.test(status)}) window.push('notice', { id: '${id}', threadId: '${id}', title: '${id}', kind: '${status}', text: '' }); window.relist(); })()`);
 const live = (id, run = {}) => chat(id, id, { run: { status: 'running', endedAt: undefined, stages: { plan: { status: 'skipped', rounds: [] }, implement: { status: 'running', rounds: [] } }, ...run } });
+const DOTS = "[...document.querySelectorAll('.side-row')].filter((r) => r.querySelector('.side-dot')).map((r) => r.querySelector('.side-item').textContent).join('|')";
+
+test('視窗標題寫出在等你的事；沒在看的對話結束時，清單上留一個點並讀得出「剛完成」，打開才消失；你停止的不標；視窗不在前面時，開著的那段也標', onPage, async () => {
+  const p = await open({ runs: ['a', 'b', 'c', 'd', 'e'].map((id) => live(id)) }, { hash: '#/run/a' });
+  assert.equal(await p.at('document.title'), 'Aivenue');
+  await becomes(p, 'b', 'running', { waiting: 'approval' });
+  await p.until("document.title === '等你核准 · b'");
+  await becomes(p, 'c', 'waiting_human', { waiting: 'question' });
+  await p.until("document.title === '2 段對話等你處理'");
+  await becomes(p, 'b', 'completed');
+  await p.until("document.title === '等你回答 · c'");
+  await becomes(p, 'c', 'failed');
+  await becomes(p, 'd', 'incomplete');
+  await becomes(p, 'e', 'cancelled');
+  assert.equal(await p.until(`document.title === 'Aivenue' && ${DOTS}`), 'b剛完成|c 失敗|d未完成');
+  assert.match(await p.at("document.querySelector('[href=\"#/run/b\"]').title"), /^b\n剛完成\n/);
+  await p.click('[href="#/run/b"]');
+  await p.until(`${DOTS} === 'c 失敗|d未完成'`);
+  assert.match(await p.at("document.querySelector('[href=\"#/run/b\"]').title"), /^b\n已完成\n/);
+  // It goes on (another window sent a message) and ends again: marked again.
+  await becomes(p, 'c', 'running');
+  await p.until(`${DOTS} === 'd未完成'`);
+  await becomes(p, 'c', 'completed');
+  await p.until(`${DOTS} === 'c剛完成|d未完成'`);
+  // The one in view, with the window in front: seen. With the window behind another one: marked until it is in front again.
+  await p.click('[href="#/run/a"]');
+  await p.until("document.querySelector('.title-text').textContent === 'a'");
+  await becomes(p, 'a', 'completed');
+  await p.until("/已完成/.test(document.querySelector('[href=\"#/run/a\"]').title)");
+  assert.equal(await p.at(DOTS), 'c剛完成|d未完成');
+  await becomes(p, 'a', 'running');
+  await p.at("document.hasFocus = () => window.inFront; window.inFront = false; dispatchEvent(new Event('blur'))");
+  await becomes(p, 'a', 'completed');
+  await p.until(`${DOTS} === 'a剛完成|c剛完成|d未完成'`);
+  await p.at("window.inFront = true; dispatchEvent(new Event('focus'))");
+  await p.until(`${DOTS} === 'c剛完成|d未完成'`);
+});
+
+test('VS Code 的頁面：告訴擴充端現在是哪一段對話；在編輯器裡打字時，看得到的那段結束不標；側欄收起來時才標；按訊息的「前往」會開到那段', onPage, async () => {
+  const p = await open({ vscode: true, runs: ['a', 'b'].map((id) => live(id)) }, { hash: '#/run/a' });
+  const shown = "window.posted.filter((m) => m.type === 'aivenue.showing').at(-1)?.threadId";
+  await p.until(`${shown} === 'a'`);
+  const says = (m) => p.at(`window.postMessage(${JSON.stringify(m)}, '*')`);
+  await says({ type: 'aivenue.front', on: true });
+  await p.at("dispatchEvent(new Event('blur'))");
+  await becomes(p, 'a', 'completed');
+  await p.until("/已完成/.test(document.querySelector('[href=\"#/run/a\"]').title)");
+  assert.equal(await p.at(DOTS), '');
+  await becomes(p, 'a', 'running');
+  await says({ type: 'aivenue.front', on: false });
+  await becomes(p, 'a', 'completed');
+  await p.until(`${DOTS} === 'a剛完成'`);
+  await says({ type: 'aivenue.front', on: true });
+  await p.until(`${DOTS} === ''`);
+  await says({ type: 'aivenue.open', id: 'b' });
+  await p.until(`document.querySelector('.title-text').textContent === 'b' && ${shown} === 'b'`);
+  await says({ type: 'aivenue.open', id: '../x' });
+  assert.equal(await p.at('new Promise((r) => setTimeout(() => r(location.hash), 200))'), '#/run/b');
+});
+
 test('agent 3 分鐘以上沒有回報：卡片在最後一個動作下面、工作面板和分工圖的那一列都寫出幾分鐘沒有動靜；在等的 agent 不寫', onPage, async () => {
   const min = (n) => NOW - n * 60_000 - 5_000;
   const agent = (id, o) => [id, { id, workflowId: 'a', provider: 'codex', depth: 0, status: 'running', task: id, startedAt: min(20), stats: { events: 1, tools: 1, commands: 1, filesChanged: [] }, ...o }];
