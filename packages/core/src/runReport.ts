@@ -45,6 +45,11 @@ export function runReportHtml(run: WorkflowRun, eventsOf: (agentId: string) => A
     return esc(n ? cut(r.text, n) : r.text.trim());
   };
   const agents = Object.values(run.agents).sort((a, b) => (a.startedAt ?? Infinity) - (b.startedAt ?? Infinity));
+  const roleOf = (a: AgentRunInfo) => {
+    const asked = a.answersAs && ROLE_PERSON[a.answersAs];
+    const names = ROLE[a.role];
+    return asked ? L(`${asked[0]}回答`, `Answering as ${asked[1]}`) : names ? L(names[0], names[1]) : a.role;
+  };
   const parts: string[] = [];
   const title = text(run.config.title || run.config.goal.split('\n')[0].slice(0, 80));
   parts.push(`<h1>${title}</h1>`);
@@ -53,17 +58,24 @@ export function runReportHtml(run: WorkflowRun, eventsOf: (agentId: string) => A
   );
   parts.push(`<h2>${L('你的訊息', 'Your message')}</h2><div class="msg user">${text(run.config.goal)}</div>`);
   for (const a of agents) {
-    const names = ROLE[a.role];
-    const asked = a.answersAs && ROLE_PERSON[a.answersAs];
-    const role = asked ? L(`${asked[0]}回答`, `Answering as ${asked[1]}`) : names ? L(names[0], names[1]) : a.role;
     const who = `${a.provider}${a.model ? ` · ${a.model}` : ''}`;
-    parts.push(`<h2>${esc(role)}${a.round ? ` · ${L(`第 ${a.round} 輪`, `round ${a.round}`)}` : ''} <span class="who">${text(who)} · ${esc(a.status)}${took(a.startedAt, a.endedAt) ? ` · ${took(a.startedAt, a.endedAt)}` : ''}</span></h2>`);
-    if (a.depth > 0 && a.task) parts.push(`<div class="task">${a.answersAs ? L('問題', 'Question') : L('任務', 'Task')}：${text(a.task, 1500)}</div>`);
+    parts.push(`<h2>${esc(roleOf(a))}${a.round ? ` · ${L(`第 ${a.round} 輪`, `round ${a.round}`)}` : ''} <span class="who">${text(who)} · ${esc(a.status)}${took(a.startedAt, a.endedAt) ? ` · ${took(a.startedAt, a.endedAt)}` : ''}</span></h2>`);
+    if (a.depth > 0 && a.task) parts.push(`<div class="task">${a.answersAs ? L('問題', 'Question') : L('任務', 'Task')}：${text(a.brief ?? a.task, 8000)}</div>`);
     const events = eventsOf(a.id);
+    // What other agents told it, whole and where it read it (the sender's own line is its tool call, shortened).
+    const mail = (run.messages ?? []).filter((m) => m.to === a.id && m.text !== a.brief).sort((x, y) => (x.readAt ?? Infinity) - (y.readAt ?? Infinity));
+    const readUpTo = (ts: number) => {
+      while (mail.length && (mail[0].readAt ?? Infinity) <= ts) {
+        const m = mail.shift()!;
+        const from = run.agents[m.from];
+        parts.push(`<div class="mail"><div class="lbl">${L('agent 訊息，來自', 'Agent message from')} ${esc(from ? roleOf(from) : m.from)}${m.readAt ? '' : L('（沒有讀到）', ' (never read)')}</div>${text(m.text)}</div>`);
+      }
+    };
     // A tool call is recorded when it starts and again when it ends: one line per call, with its last state.
     const last = new Map<string, number>();
     events.forEach((e, i) => e.tool && last.set(e.tool.id, i));
     events.forEach((e, i) => {
+      readUpTo(e.ts);
       if (e.kind === 'message' && e.text?.trim()) parts.push(`<div class="msg">${text(e.text)}</div>`);
       else if (e.kind === 'error' && e.text?.trim()) parts.push(`<div class="err">${text(e.text, 2000)}</div>`);
       else if (e.kind === 'tool' && e.tool && last.get(e.tool.id) === i) {
@@ -71,14 +83,15 @@ export function runReportHtml(run: WorkflowRun, eventsOf: (agentId: string) => A
         parts.push(`<div class="tool"><b>${text(e.tool.title || e.tool.name)}</b> <span class="st ${esc(e.tool.status)}">${esc(e.tool.status)}</span>${out ? `<pre>${text(out, 600)}</pre>` : ''}</div>`);
       }
     });
+    readUpTo(Infinity);
     if (a.finalText?.trim()) parts.push(`<div class="final"><div class="lbl">${L('結果', 'Result')}</div>${text(a.finalText)}</div>`);
     if (a.error) parts.push(`<div class="err">${text(a.error, 2000)}</div>`);
   }
   const css = `body{font:11pt/1.55 "Segoe UI","Microsoft JhengHei","PingFang TC","Noto Sans CJK TC",system-ui,sans-serif;color:#1d1d1f;margin:0}
 h1{font-size:18pt;margin:0 0 8px}h2{font-size:12.5pt;margin:22px 0 6px;border-bottom:1px solid #ddd;padding-bottom:3px;break-after:avoid}
 .who{font-weight:400;color:#666;font-size:9.5pt}.meta{display:grid;grid-template-columns:auto 1fr;gap:2px 12px;font-size:9.5pt;color:#444;margin:0 0 10px}
-.meta dt{color:#888}.meta dd{margin:0}.msg,.final,.task{white-space:pre-wrap;word-break:break-word;margin:6px 0}.user{background:#f2f4f8;border-radius:6px;padding:8px 10px}
-.task{color:#555;font-size:10pt}.final{border-left:3px solid #3b6fd8;padding-left:10px}.lbl{font-size:9pt;color:#3b6fd8;font-weight:600}
+.meta dt{color:#888}.meta dd{margin:0}.msg,.final,.task,.mail{white-space:pre-wrap;word-break:break-word;margin:6px 0}.user{background:#f2f4f8;border-radius:6px;padding:8px 10px}
+.task{color:#555;font-size:10pt}.final{border-left:3px solid #3b6fd8;padding-left:10px}.mail{border-left:3px solid #bbb;padding-left:10px;font-size:10pt}.lbl{font-size:9pt;color:#3b6fd8;font-weight:600}
 .tool{font-size:9pt;color:#444;margin:4px 0}.tool pre{white-space:pre-wrap;word-break:break-word;background:#f6f6f6;padding:5px 7px;border-radius:4px;margin:3px 0;font:8.5pt/1.4 Consolas,"Cascadia Mono",monospace}
 .st.error,.err{color:#b3261e}.err{white-space:pre-wrap;font-size:10pt;margin:6px 0}`;
   return { html: `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title><style>${css}</style></head><body>${parts.join('\n')}</body></html>`, masked };

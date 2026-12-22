@@ -448,8 +448,12 @@ export class Orchestrator {
   constructor(private d: OrchestratorDeps) {
     for (const r of d.store.loadAll()) this.runs.set(r.id, r);
     this.resources = new ResourceManager(d.dataDir, d.gpuQuery, d.gpuSmi);
-    this.capTimer = setInterval(() => void this.checkCaps().catch(() => undefined), 60000);
+    this.capTimer = setInterval(() => {
+      void this.checkCaps().catch(() => undefined);
+      this.checkLeftProcesses();
+    }, 60000);
     this.capTimer.unref?.();
+    this.checkLeftProcesses(true);
   }
 
   // ---------- public API ----------
@@ -812,11 +816,13 @@ export class Orchestrator {
    * invoke(), surviving pauses: an agent stopped by a pause waits for resume and then continues its own
    * session (or starts the same turn again when the CLI cannot resume).
    */
-  private async invokePausable(run: WorkflowRun, info: AgentRunInfo, prompt: string, mode: 'write' | 'readonly', resume?: string, seqStart?: number): Promise<RunAgentResult> {
+  private async invokePausable(run: WorkflowRun, info: AgentRunInfo, prompt: string, mode: 'write' | 'readonly', resume?: string, seqStart?: number, o: { fresh?: string; goesOn?: boolean } = {}): Promise<RunAgentResult> {
     await this.waitIfPaused(run);
     // Its account is at a usage cap the user set: the user decides first (it may move to another provider).
     if (await this.capGate(run, info)) resume = undefined;
-    let res = await this.invoke(run, info, prompt, mode, resume, seqStart);
+    // A prompt that only continues a conversation says too little once that one is gone (moved to another provider).
+    const start = () => (resume ? prompt : (o.fresh ?? prompt));
+    let res = await this.invoke(run, info, start(), mode, resume, seqStart, o.goesOn);
     while (this.pausedAgents.delete(info.id) && !this.aborted(run)) {
       info.status = 'paused';
       this.touch(run);
@@ -829,7 +835,9 @@ export class Orchestrator {
       const answer = question ? await this.askUserFor(run, info, question) : undefined;
       const said = this.agentNotes.get(info.id);
       this.agentNotes.delete(info.id);
-      const note = [said, await this.waitIfPaused(run)].filter(Boolean).join('\n') || undefined;
+      const paused = await this.waitIfPaused(run);
+      // (One that answers a question goes on with that: the agent that asked gets the user's message.)
+      const note = info.answersAs ? undefined : [said, paused].filter(Boolean).join('\n') || undefined;
       const session = moved ? undefined : (res.sessionId ?? info.sessionId);
       const spec = this.d.registry.get(info.provider);
       const canResume = !!(session && spec?.run.resume && spec.capabilities?.resume !== false);
@@ -841,11 +849,11 @@ export class Orchestrator {
       const since = now();
       res = question && answer !== undefined
         ? canResume
-          ? await this.invoke(run, info, P.userAnswerPrompt(question.question, answer) + extra, mode, session, res.lastSeq)
-          : await this.invoke(run, info, `${prompt}\n\n${P.userAnswerPrompt(question.question, answer)}${extra}`, mode, resume, res.lastSeq)
+          ? await this.invoke(run, info, P.userAnswerPrompt(question.question, answer) + extra, mode, session, res.lastSeq, true)
+          : await this.invoke(run, info, `${start()}\n\n${P.userAnswerPrompt(question.question, answer)}${extra}`, mode, resume, res.lastSeq)
         : canResume
-        ? await this.invoke(run, info, (updated ? '' : P.resumeAfterPause()) + extra, mode, session, res.lastSeq)
-        : await this.invoke(run, info, prompt + extra, mode, resume, res.lastSeq);
+        ? await this.invoke(run, info, (updated ? '' : P.resumeAfterPause()) + extra, mode, session, res.lastSeq, true)
+        : await this.invoke(run, info, start() + extra, mode, resume, res.lastSeq);
       if (note && !updated) this.autoReply(run, info, since);
     }
     return res;
@@ -1205,6 +1213,12 @@ export class Orchestrator {
     }
   }
 
+  /** The user chose to end the workflow, also when a sub-agent asked: that one's own end would leave the others working. */
+  private endRun(run: WorkflowRun): never {
+    this.cancel(run.id);
+    throw new Cancelled();
+  }
+
   private capTimer?: NodeJS.Timeout;
 
   /** A quota window of the account at or past the cap the user set for it on the Usage page (none: go on). */
@@ -1221,6 +1235,11 @@ export class Orchestrator {
       return { key: quotaWindowKey(w), name: quotaWindowName(w), used: w.usedPercent, cap, resetsAt: w.resetsAt };
     }
     return undefined;
+  }
+
+  /** Why an account at a cap cannot be used, for an agent that wanted something from it. */
+  private capText(provider: string, hit: { used: number; cap: number }): string {
+    return `${this.providerName(provider)} is at the usage cap the user set (${Math.round(hit.used)}% used, cap ${hit.cap}%)`;
   }
 
   /** Working agents on an account past a usage cap (checked every minute) stop; capGate then asks the user. */
@@ -1249,7 +1268,10 @@ export class Orchestrator {
     let moved = false;
     let refresh = false;
     for (;;) {
-      if (this.aborted(run) || !(await this.capHit(info.provider, refresh))) return moved;
+      const over = this.aborted(run) ? undefined : await this.capHit(info.provider, refresh);
+      if (!over) return moved;
+      // One that answers a question: nothing for the user to decide, the agent that asked goes on without the answer.
+      if (info.answersAs) throw new Error(this.capText(info.provider, over));
       refresh = false;
       const got = await this.oneAsk(run, async () => {
         // Another agent's answer may have settled it meanwhile (a higher cap, another provider).
@@ -1280,7 +1302,7 @@ export class Orchestrator {
       });
       if (!got) continue;
       const { dec, hit } = got;
-      if (dec.optionId === 'abort') throw new Cancelled();
+      if (dec.optionId === 'abort') this.endRun(run);
       if (dec.optionId === 'raise') {
         const n = Number((dec.text ?? '').match(/\d+(?:\.\d+)?/)?.[0]);
         if (n > 0 && n <= 100) {
@@ -1335,7 +1357,7 @@ export class Orchestrator {
       // Always a way to answer otherwise: none of the listed answers fits, or there were none.
       const own = { id: 'answer', label: options.length ? L('其他（自己寫）', 'Other (write your own)') : L('寫下你的回答', 'Write your answer') };
       const dec = await this.ask(run, info.stage ?? 'run', L(`${who} 問你：${q.question}`, `${who} asks: ${q.question}`), [...options, own, { id: 'abort', label: L('停止工作流', 'Stop the workflow') }], true, true);
-      if (dec.optionId === 'abort') throw new Cancelled();
+      if (dec.optionId === 'abort') this.endRun(run);
       const picked = options.find((o) => o.id === dec.optionId)?.label;
       // Said so the agent can tell a listed answer with a condition from an answer of the user's own.
       const answer = picked
@@ -1699,7 +1721,11 @@ export class Orchestrator {
     const target = moved
       ? { provider: provider!, model: pinned?.model || this.d.registry.defaults(provider!).model, effort: pinned?.effort || this.d.registry.defaults(provider!).effort }
       : { provider: a.provider, model: a.model, effort: a.effort };
-    const child = this.launchChild(run, parent, { ...target, task: spec.task, mode: spec.mode, rerunOf: a.id, title: a.title });
+    // What its parent told it since is part of its work.
+    const told = (run.messages ?? []).filter((m) => m.from === parent.id && m.to === a.id && m.kind !== 'question');
+    const asked = (id?: string) => run.messages!.find((m) => m.id === id)?.text;
+    const task = [spec.task, ...told.map((m) => `ADDED LATER by the agent that gave you this task${m.replyTo ? `, when asked "${oneLine(asked(m.replyTo) ?? '', 300)}"` : ''}:\n${m.text}`)].join('\n\n');
+    const child = this.launchChild(run, parent, { ...target, task, mode: spec.mode, rerunOf: a.id, title: a.title });
     if (moved) this.log(run, L(`你把子 agent「${a.title ?? a.task.slice(0, 40)}」改由 ${this.providerName(provider!)} 重跑`, `You moved sub-agent "${a.title ?? a.task.slice(0, 40)}" to ${this.providerName(provider!)}`), 'info', true);
     this.notifyParent(run, child, `the user re-ran sub-agent ${a.id}${moved ? ` on another provider (${provider})` : ''} as ${child.id}; collect it with wait_subagent {subagent_id: "${child.id}"} (ignore ${a.id}).`);
     return child.id;
@@ -1730,6 +1756,7 @@ export class Orchestrator {
     if (p.alive !== d.alive) {
       p.alive = d.alive;
       p.checkedAt = now();
+      if (!d.alive) p.endedAt ??= now();
       this.touch(run);
     }
     return d;
@@ -1903,7 +1930,8 @@ export class Orchestrator {
     const run = this.runs.get(s.workflowId);
     const info = run?.agents[s.agentId];
     if (!run || !info) return [];
-    const tools = toolsForRole(info.role, this.canSpawn(run, info), sharingOf(run) !== 'summary', this.crossAdvisor(run), this.hasGpu(), askable(run, info).length > 0);
+    // (An answer is advice to the one that asked: no note, which every later agent would read as a decision.)
+    const tools = toolsForRole(info.role, this.canSpawn(run, info), sharingOf(run) !== 'summary', this.crossAdvisor(run), this.hasGpu(), askable(run, info).length > 0).filter((t) => !info.answersAs || t.name !== 'post_note');
     // The graph lookups: only while Graphify is on and the folder the agents work in has a graph.
     if (info.role !== 'compactor' && this.d.graphify?.active() && fs.existsSync(path.join(run.config.cwd, 'graphify-out', 'graph.json'))) tools.push(...GRAPH_TOOLS.map((n) => TOOL_DEFS[n]));
     // CodeGraph's: only while CodeGraph is on and the folder has its index.
@@ -1911,7 +1939,8 @@ export class Orchestrator {
     return s.permission === 'ask' ? [...tools, TOOL_DEFS.approval_prompt] : tools;
   }
 
-  private approvalWaiters = new Map<string, (d: { allow: boolean; always?: boolean; message?: string }) => void>();
+  /** `gone`: the agent that asked has ended, nobody decided. */
+  private approvalWaiters = new Map<string, (d: { allow: boolean; always?: boolean; message?: string; gone?: boolean }) => void>();
   private allowAlways = new Map<string, Set<string>>();
 
   /** Ask the user to approve one tool call ("ask" permission level). Resolves when they decide or the run stops. */
@@ -1938,7 +1967,7 @@ export class Orchestrator {
     this.touch(run);
     const wf = this.aborts.get(run.id);
     return new Promise((resolve) => {
-      const done = (d: { allow: boolean; always?: boolean; message?: string }) => {
+      const done = (d: { allow: boolean; always?: boolean; message?: string; gone?: boolean }) => {
         wf?.signal.removeEventListener('abort', onAbort);
         this.approvalWaiters.delete(req.id);
         run.approvals = (run.approvals ?? []).filter((a) => a.id !== req.id);
@@ -1947,7 +1976,7 @@ export class Orchestrator {
           set.add(key);
           this.allowAlways.set(run.id, set);
         }
-        this.log(run, d.allow ? L(`你允許了：${c.name} ${c.title}`, `You allowed: ${c.name} ${c.title}`) : L(`你拒絕了：${c.name} ${c.title}`, `You denied: ${c.name} ${c.title}`), d.allow ? 'info' : 'warn');
+        if (!d.gone) this.log(run, d.allow ? L(`你允許了：${c.name} ${c.title}`, `You allowed: ${c.name} ${c.title}`) : L(`你拒絕了：${c.name} ${c.title}`, `You denied: ${c.name} ${c.title}`), d.allow ? 'info' : 'warn');
         this.touch(run);
         resolve(d);
       };
@@ -1977,10 +2006,14 @@ export class Orchestrator {
     if (!['running', 'paused', 'waiting_human'].includes(run.status) || !['running', 'queued', 'paused'].includes(info.status)) throw new Error('This agent turn has ended; Aivenue tools are no longer available to it');
     if (!this.toolsFor(secret).some((t) => t.name === name)) throw new Error(`Tool ${name} is not available to the ${info.role} role`);
     const turn = this.agentAborts.get(info.id);
+    const since = now();
     let text = await this.runTool(run, info, name, args);
     // The turn that made this call was stopped meanwhile (a message from the user, a pause): nobody reads its result, so
     // what waits for the agent stays for the next one.
     if (turn?.signal.aborted) return text;
+    // Nor does the agent read an approval (Claude Code itself does, as JSON) or the result of a call its CLI gave up on
+    // (some do after 60 s, e.g. when the user took longer to allow it): the next result carries it.
+    if (name === 'approval_prompt' || now() - since > 58000) return text;
     // Notices about its sub-agents ride along with the parent's next tool result.
     const notes = this.inbox.get(info.id);
     if (notes?.length) {
@@ -2441,6 +2474,34 @@ export class Orchestrator {
     this.pool.closeAll();
   }
 
+  private startList = (run: WorkflowRun) => path.join(this.d.store.dirOf(run.id), 'start-files.json');
+
+  /**
+   * The working folder's files as the run found them, kept in the run's folder until it is over: one that goes on after
+   * a restart or a stop still lists what it had changed before.
+   */
+  private startFiles(run: WorkflowRun, goesOn: boolean): Snapshot {
+    const file = this.startList(run);
+    if (goesOn) {
+      try {
+        const kept = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (kept.cwd === run.config.cwd) return { ...kept, files: new Map(kept.files) };
+      } catch {
+        // Started by a version that kept none.
+      }
+    }
+    const files = snapshot(run.config.cwd);
+    // None kept, or another folder's (its isolated copy was applied): the files as they are, less what this run is known to have changed.
+    if (goesOn) for (const o of run.outputs ?? []) if (!o.count) o.status === 'added' ? files.files.delete(o.path) : files.files.set(o.path, { size: o.size, mtimeMs: 0 });
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ ...files, cwd: run.config.cwd, files: [...files.files] }));
+    } catch (e) {
+      this.log(run, L(`開始前的檔案清單沒有存下來（${(e as Error).message}）：重新啟動後接續時，只會列出接續之後改動的檔案`, `The list of files at the start was not saved (${(e as Error).message}): after a restart only later changes are listed`), 'warn');
+    }
+    return files;
+  }
+
   /** Recompute what changed in the working folder since the run started. */
   private updateOutputs(run: WorkflowRun) {
     const base = this.baselines.get(run.id);
@@ -2448,6 +2509,7 @@ export class Orchestrator {
     const now = snapshot(run.config.cwd);
     run.outputs = diffSnapshots(run.config.cwd, base, now);
     run.outputsTruncated = base.truncated || now.truncated;
+    run.outputsPartial = !!(base.unreadable || now.unreadable || now.leadsOut) || undefined;
     this.touch(run);
   }
 
@@ -2524,6 +2586,7 @@ export class Orchestrator {
   /** Text preview of a produced file (first 200 KB). */
   readOutput(abs: string): { text: string; truncated: boolean } {
     if (!this.isOutputFile(abs)) throw new Error('not an output of any run');
+    if (!fs.existsSync(abs)) throw new Error(L('這個檔案現在不在：還沒寫好，或已經移走、刪除。', 'This file is not there now: not written yet, or moved or deleted.'));
     const buf = fs.readFileSync(abs);
     const head = buf.subarray(0, 200 * 1024);
     if (head.includes(0)) throw new Error(L('這是二進位檔，無法預覽', 'Binary file, no preview'));
@@ -2544,6 +2607,7 @@ export class Orchestrator {
     run.worktree = { ...wt, state: action === 'apply' ? 'applied' : action === 'keep' ? 'kept' : 'discarded', note };
     // Follow-ups and "open folder" now point back at the user's project.
     run.config.cwd = wt.origCwd;
+    if (action === 'apply') for (const o of run.outputs ?? []) o.abs = path.join(wt.origCwd, o.path);
     this.log(run, note, 'info', true);
     this.touch(run);
     return note;
@@ -2570,7 +2634,7 @@ export class Orchestrator {
         return;
       }
     }
-    this.baselines.set(run.id, snapshot(run.config.cwd));
+    this.baselines.set(run.id, this.startFiles(run, !!from));
     try {
       if (run.config.attachments?.length && !from) {
         const { attachments, warnings } = await this.d.attachments.prepare(run.config.attachments);
@@ -2644,6 +2708,8 @@ export class Orchestrator {
       this.aborts.delete(run.id);
       this.touch(run);
       this.d.store.saveNow(run);
+      // Only a stopped one can go on from here (the list is up to 5 MB in a folder of many files).
+      if (run.status !== 'cancelled') fs.rm(this.startList(run), { force: true }, () => undefined);
       // Not a reason to keep the process alive (a hub that is stopping has nothing left to release).
       setTimeout(() => this.d.store.release(run.id), 60000).unref?.();
     }
@@ -3449,7 +3515,7 @@ export class Orchestrator {
     };
     const turn = async (prompt: string, resume?: string, seq?: number) => {
       const r = await this.invokePausable(run, info, prompt, o.mode, resume, seq);
-      return !handedIn() && !r.error ? this.continueAfterJobs(run, info, o.mode, r, handedIn, o.prompt) : r;
+      return !handedIn() && !r.error ? this.continueTurn(run, info, o.mode, r, handedIn, o.prompt) : r;
     };
     let res = await turn(o.prompt, o.resume);
     // A conversation carried over from the previous message that the CLI no longer has: start a fresh one.
@@ -3563,13 +3629,17 @@ export class Orchestrator {
     return { command: process.execPath, args: [this.d.bridgePath], env: { ...env, ELECTRON_RUN_AS_NODE: '1' } };
   }
 
-  private async invoke(run: WorkflowRun, info: AgentRunInfo, prompt: string, mode: 'write' | 'readonly', resume?: string, seqStart?: number): Promise<RunAgentResult> {
+  /** `goesOn`: this turn only continues what the agent was doing (after a pause, a message, an answer). */
+  private async invoke(run: WorkflowRun, info: AgentRunInfo, prompt: string, mode: 'write' | 'readonly', resume?: string, seqStart?: number, goesOn = false): Promise<RunAgentResult> {
     const spec = this.d.registry.get(info.provider);
     if (!spec) throw new Error(L(`未知的供應商：${info.provider}`, `Unknown provider: ${info.provider}`));
     // The compactor gets its prompt and nothing else; everyone else may first wait for a compaction.
     const plain = info.role === 'compactor';
     // One that answers a question has what it needs in its prompt: no shared context, skills, memory or extra servers.
     const lean = plain || !!info.answersAs;
+    // One that goes on in the middle of its work gets only what is new, not the plan and the state it works from again
+    // (unless its CLI compacted the conversation since: then what it did comes back with them).
+    const newOnly = lean || (goesOn && !!resume && !this.recapDue.has(resume));
     if (!lean) {
       await this.maybeAutoCompact(run);
       if (resume) await this.agentCompactions.get(resume);
@@ -3609,7 +3679,7 @@ export class Orchestrator {
       // Skills are announced once per conversation; a resumed session already has them.
       const skills = resume || lean ? '' : caps.skillsBlock(info.role, run.config.cwd);
       // A resumed conversation gets the names again: after a long run or a compaction the index is easy to lose.
-      const skillsAgain = resume && !lean ? skillsReminder(caps.skillsBlock(info.role, run.config.cwd)) : '';
+      const skillsAgain = resume && !newOnly ? skillsReminder(caps.skillsBlock(info.role, run.config.cwd)) : '';
       // Shown on the agent's header: skills it follows the whole time (they never show up as a file it reads).
       const always = [...skills.matchAll(/ALWAYS ON — (\S+) \(Ponytail, ([^)]*)\)/g)].map((m) => `${m[1]} · ${m[2].split(' — ')[0]}`);
       if (always.length) info.alwaysOn = always;
@@ -3621,7 +3691,7 @@ export class Orchestrator {
       // What the other agents did so far (empty in "summary" mode).
       // A resumed conversation already has what it was given before: only what is new, within this model's share.
       const seenKey = resume ? `${run.id}|${resume}` : undefined;
-      const window = lean ? undefined : await this.windowFor(run, info, resume);
+      const window = newOnly ? undefined : await this.windowFor(run, info, resume);
       const sharedAt = now();
       const share = run.config.context?.shareOfWindow ?? SHARE_OF_WINDOW;
       const usable = window ? this.usableWindow(info.provider, this.requestedModel.get(info.id) ?? info.model, window) : undefined;
@@ -3629,7 +3699,7 @@ export class Orchestrator {
       const recapIds = resume && this.recapDue.has(resume) ? this.conversationIds(run, resume) : undefined;
       const ev = (id: string) => this.events(run.id, id);
       const sharedParts = { kept: [] as { key: string; text: string }[], cut: [] as { key: string; chars: number }[] };
-      const shared = lean
+      const shared = newOnly
         ? ''
         : contextBlock(run, info, ev, {
             measure: sharedParts,
@@ -3665,7 +3735,7 @@ export class Orchestrator {
         userMessages: run.userMessages?.length ?? 0,
       };
       if (!plain) for (const m of run.userMessages ?? []) if (!(m.deliveredTo ??= []).includes(info.id)) m.deliveredTo.push(info.id);
-      const projectMemory = lean ? '' : this.memoryFor(run, info, resume, !!recapIds);
+      const projectMemory = newOnly ? '' : this.memoryFor(run, info, resume, !!recapIds);
       // The workflow's security check: only its code reviewer, once per conversation (docs/next-task-security-audit-skill.md).
       const securitySkill = !plain && !resume && info.role === 'code_reviewer' && run.config.securityReview ? this.d.securityAudit?.() : undefined;
       // A request about failing GitHub PR checks: the agents doing the work get Aivenue's CI diagnosis (gathered once,
@@ -3715,6 +3785,7 @@ export class Orchestrator {
         // Readable for CLIs that confine file access: the skills announced, and the security-audit skill (kept there too).
         skillsDir: (skills || securitySkill || ciText || reviewText) && !plain ? caps.skillsDir : undefined,
         permission: run.config.permission,
+        onlyAnswers: !!info.answersAs,
         attachDir: attached.length ? this.d.attachments.runDir(run.id) : undefined,
         // Media the model takes natively ride along as files (images; video and audio too when it reads them).
         images: attached.filter((a) => (isImage(a) && profile?.vision !== false) || (a.kind === 'video' && profile?.video) || (a.kind === 'audio' && profile?.audio)).map((a) => a.path),
@@ -3751,7 +3822,7 @@ export class Orchestrator {
       // The conversation holds what this turn sent once the model answered, also when the turn was stopped (the user
       // stepping in) or failed later: its next turn gets only what is new, not the shared context again.
       const delivered = !res.error || !!res.answered;
-      if (res.sessionId && !plain && delivered) this.sharedSeen.set(`${run.id}|${res.sessionId}`, sharedAt);
+      if (res.sessionId && !newOnly && delivered) this.sharedSeen.set(`${run.id}|${res.sessionId}`, sharedAt);
       // What this conversation now holds of the user's earlier words.
       const wordsSid = res.sessionId ?? resume;
       if (earlierWords && wordsSid && delivered) (run.wordsSeen ??= {})[wordsSid] = earlierIds;
@@ -3947,9 +4018,8 @@ export class Orchestrator {
     if (o.rerunOf) this.adoptWaitedJobs(run, child, o.rerunOf);
     const prompt = P.subagentPrompt(run.config.cwd, o.task, roleLabel(parent.role), this.subBlock(run, child.depth));
     const done = this.invokePausable(run, child, prompt, o.mode)
-      // A sub-agent that ends its turn while a job it waits for runs is continued when the job ends, before it counts as done.
-      .then((res) => this.continueAfterJobs(run, child, o.mode, res, () => false, prompt))
-      .then((res) => this.continueForMail(run, child, o.mode, res))
+      // A sub-agent that ends its turn while a job it waits for runs, or with mail that asks something of it, is continued before it counts as done.
+      .then((res) => this.continueTurn(run, child, o.mode, res, () => false, prompt))
       .then((res) => {
         // A failed turn counts as failed when it left nothing, or when it was the one handing over the results of jobs it
         // waits for (they are still not delivered): its text is kept to read, but the parent must be able to retry it.
@@ -3962,7 +4032,7 @@ export class Orchestrator {
         }
       })
       .catch((e) => {
-        child.status = 'failed';
+        child.status = this.aborted(run) ? 'cancelled' : 'failed';
         child.error = String(e?.message ?? e);
       })
       .finally(() => {
@@ -4141,6 +4211,8 @@ export class Orchestrator {
     // The planner or a reviewer, by role or by the id of its agent (which has ended): a turn in its place answers.
     const roles = askable(run, info);
     const role = roles.find((r) => r.role === to.toLowerCase().replace(/[\s-]+/g, '_') || r.role === (target?.answersAs ?? target?.role));
+    // A thank-you or a note would only start another turn there: nobody is working in that role to read it.
+    if (role && (args.kind === 'note' || (asked && args.kind !== 'question'))) throw new Error(`The ${roleName(role.role)} is not working now and reads nothing. To ask it something, send kind "question".`);
     if (role) return this.askRole(run, info, role, text, args.kind === 'task');
     const rel = target && relation(info, target);
     if (!target || !rel) {
@@ -4154,8 +4226,9 @@ export class Orchestrator {
           : `${describe(info, target)}, has ended (${target.status}) and reads nothing more. Go on without it, and put what matters in your report.`,
       );
     // An answer is no question, also when the agent calls it one: it would wait for an answer to its answer. A question
-    // that follows up on an answer is one.
-    const answers = asked?.kind === 'question' && asked.from === target.id ? asked : undefined;
+    // that follows up on an answer is one. Without reply_to, it answers the one question the other still has open here.
+    const open = (run.messages ?? []).filter((m) => m.kind === 'question' && m.from === target.id && m.to === info.id && m.readAt && !run.messages!.some((x) => x.replyTo === m.id));
+    const answers = asked ? (asked.kind === 'question' && asked.from === target.id ? asked : undefined) : !['question', 'task'].includes(String(args.kind)) && open.length === 1 ? open[0] : undefined;
     const kind = args.kind === 'task' || (args.kind === 'question' && !answers) ? args.kind : 'note';
     const msg = this.post(run, { from: info.id, to: target.id, kind, text, ...(answers ? { replyTo: answers.id } : {}) });
     // Work that moves between two sub-agents: the agent that divided it needs to know.
@@ -4175,11 +4248,13 @@ export class Orchestrator {
    * conversation, alone. The role's own conversation is left as it is (long, and its cache has gone cold).
    */
   private async askRole(run: WorkflowRun, info: AgentRunInfo, who: ReturnType<typeof askable>[number], question: string, isTask: boolean): Promise<string> {
+    const since = now();
     const name = roleName(who.role);
     const provider = who.cfg.provider;
     const answered = () => Object.values(run.agents).filter((a) => a.answersAs);
     const mine = () => answered().filter((a) => a.answersAs === who.role && a.parentId === info.id);
     const refuse = () => {
+      if (!['running', 'queued', 'paused'].includes(info.status) || !this.aborts.has(run.id) || this.aborted(run)) throw new Error('This agent turn has ended.');
       const busy = mine().find((a) => !a.endedAt);
       if (busy) throw new Error(`The ${name} is still answering your ${run.messages?.find((m) => m.to === busy.id)?.id}: wait for that first.`);
       if (answered().length >= ANSWERS_PER_RUN) throw new Error(`${ANSWERS_PER_RUN} questions to the planner and the reviewers were answered in this workflow, the limit. Decide yourself, and say in your summary what you assumed.`);
@@ -4187,15 +4262,17 @@ export class Orchestrator {
     if (isTask) throw new Error(`The ${name} only answers questions. Hand work out with spawn_subagent, or do it yourself.`);
     refuse();
     const hit = await this.capHit(provider);
-    if (hit) throw new Error(`The ${name} cannot answer now: ${this.providerName(provider)} is at the usage cap the user set (${Math.round(hit.used)}% used, cap ${hit.cap}%). Decide yourself, and say in your summary what you assumed.`);
+    if (hit) throw new Error(`The ${name} cannot answer now: ${this.capText(provider, hit)}. Decide yourself, and say in your summary what you assumed.`);
     if ((run.config.permission ?? 'auto') === 'ask') {
       const d = await this.requestApproval(run, info, 'ask_role', { to: `${roleLabel(who.role)} (${this.providerName(provider)})`, question });
       if (!d.allow) throw new Error(d.message ?? 'The user did not allow this question.');
     }
-    // Another call may have asked meanwhile.
+    // Another call may have asked meanwhile, or the user stopped it.
     refuse();
     const def = this.d.registry.defaults(provider);
-    const last = mine().filter((a) => a.status === 'completed' && a.sessionId && a.provider === provider).pop();
+    // That conversation holds the plan as it was then: an updated plan starts a new one.
+    const planned = Math.max(0, ...Object.values(run.agents).filter((a) => a.role === 'planner').map((a) => a.endedAt ?? 0));
+    const last = mine().filter((a) => a.status === 'completed' && a.sessionId && a.provider === provider && (a.startedAt ?? 0) >= planned).pop();
     const resume = last && this.resumes(provider) ? last.sessionId : undefined;
     const child = this.newAgent(run, {
       // The advisor's rights: it reads and answers, it submits nothing.
@@ -4210,26 +4287,29 @@ export class Orchestrator {
       stage: info.stage,
       round: info.round,
       task: question.slice(0, 400),
+      brief: question,
     });
     const q = this.post(run, { from: info.id, to: child.id, kind: 'question', text: question }, true);
     this.log(run, L(`${this.label(info)} 問 ${this.label(child)}：${oneLine(question, 200)}`, `${this.label(info)} asked ${this.label(child)}: ${oneLine(question, 200)}`));
-    const said = (run.userMessages ?? []).filter((m) => !resume || m.ts > (last!.startedAt ?? 0)).map((m) => oneLine(m.text, 1500));
+    const said = (after = 0) => (run.userMessages ?? []).filter((m) => m.ts > after).map((m) => oneLine(m.text, 1500));
     const stage = who.role === 'code_reviewer' ? run.stages.implement : run.stages.plan;
-    const prompt = resume
-      ? P.answerMorePrompt(info.role, question, said)
-      : P.answerPrompt(run.config, {
-          role: who.role,
-          asker: info.role,
-          question,
-          plan: run.plan,
-          review: who.role === 'planner' ? undefined : [...stage.rounds].reverse().find((r) => r.review)?.review,
-          userSaid: said,
-          earlier: sharingOf(run) === 'summary' ? undefined : Object.values(run.agents).filter((a) => a.role === who.role && !a.parentId).pop()?.id,
-        });
-    const done = this.invokePausable(run, child, prompt, 'readonly', resume)
+    const full = P.answerPrompt(run.config, {
+      role: who.role,
+      asker: info.role,
+      question,
+      plan: run.plan,
+      review: who.role === 'planner' ? undefined : [...stage.rounds].reverse().find((r) => r.review)?.review,
+      userSaid: said(),
+      earlier: sharingOf(run) === 'summary' ? undefined : Object.values(run.agents).filter((a) => a.role === who.role && !a.parentId).pop()?.id,
+    });
+    const done = this.invokePausable(run, child, resume ? P.answerMorePrompt(info.role, question, said(last!.startedAt)) : full, 'readonly', resume)
+      // The CLI no longer has that conversation: a new one.
+      .then((res) => (resume && sessionGone(res.error) ? this.invokePausable(run, child, full, 'readonly', undefined, res.lastSeq) : res))
       .then((res) => {
         const text = res.finalText.trim();
-        child.status = this.aborted(run) || this.stoppedByUser.has(child.id) ? 'cancelled' : res.error || !text ? 'failed' : 'completed';
+        // Stopped with the agent that asked (it went on without the answer and handed in): nothing failed.
+        const gone = this.aborted(run) || this.stoppedByUser.has(child.id) || !['running', 'queued', 'paused'].includes(info.status);
+        child.status = !res.error && text ? 'completed' : gone ? 'cancelled' : 'failed';
         child.error = res.error;
         if (child.status === 'completed') this.post(run, { from: child.id, to: info.id, kind: 'note', replyTo: q.id, text: text.length > MESSAGE_CHARS ? `${text.slice(0, MESSAGE_CHARS)}… (cut; all of it: read_context {agent_id: "${child.id}"})` : text });
       })
@@ -4245,18 +4325,21 @@ export class Orchestrator {
         this.touch(run);
       });
     this.agentDone.set(child.id, done);
-    return this.waitAnswer(run, info, q);
+    return this.waitAnswer(run, info, q, since);
   }
 
-  /** Wait (up to ~50 s) for the answer to a question; the answer itself comes as mail, with this result (callTool). */
-  private async waitAnswer(run: WorkflowRun, info: AgentRunInfo, q: AgentMessage): Promise<string> {
+  /**
+   * Wait for the answer to a question, up to ~50 s from `since` (the start of the call: some CLIs give up on one after
+   * 60 s); the answer itself comes as mail, with this result (callTool).
+   */
+  private async waitAnswer(run: WorkflowRun, info: AgentRunInfo, q: AgentMessage, since = now()): Promise<string> {
     const target = run.agents[q.to];
     const answer = () => run.messages?.find((m) => m.replyTo === q.id);
     if (!answer() && !target.endedAt) {
       info.waiting = target.title ? L(`等「${target.title}」回覆`, `Waiting for "${target.title}" to answer`) : L(`等 ${this.label(target)} 回覆`, `Waiting for ${this.label(target)} to answer`);
       this.touch(run);
       try {
-        await this.waitOrMail(run, info, 50000, { ready: () => !!answer() || !!target.endedAt });
+        await this.waitOrMail(run, info, Math.max(0, 50000 - (now() - since)), { ready: () => !!answer() || !!target.endedAt });
       } finally {
         info.waiting = undefined;
         this.touch(run);
@@ -4269,33 +4352,35 @@ export class Orchestrator {
     return JSON.stringify({ message_id: q.id, status: 'waiting', hint: `No answer yet. ${more}it also comes with any later tool result, so go on with what does not depend on it.` });
   }
 
-  /** An agent ended: whoever still waits for its answer, or sent it something it never read, is told. */
+  /**
+   * An agent ended: whoever still waits for its answer, or sent it something it never dealt with, is told. What it still
+   * asked the user to allow is withdrawn.
+   */
   private closeMail(run: WorkflowRun, info: AgentRunInfo) {
+    for (const a of run.approvals ?? []) if (a.agentId === info.id) this.approvalWaiters.get(a.id)?.({ allow: false, message: 'This agent turn has ended.', gone: true });
     const unread = this.mail.get(info.id) ?? [];
     this.mail.delete(info.id);
     for (const m of run.messages ?? []) {
       if (m.to !== info.id || !['running', 'queued', 'paused'].includes(run.agents[m.from]?.status)) continue;
       const open = m.kind === 'question' && !run.messages!.some((x) => x.replyTo === m.id);
-      if (open || unread.includes(m)) this.notify(m.from, `${describe(run.agents[m.from], info)}: ended ${open ? `without answering your ${m.id}` : `before it read your ${m.id}`} ("${oneLine(m.text, 160)}")${info.error ? `: ${oneLine(info.error, 200)}` : ''}`);
+      if (open || unread.includes(m)) this.notify(m.from, `${describe(run.agents[m.from], info)}: ended ${open ? `without answering your ${m.id}` : `without dealing with your ${m.id}`} ("${oneLine(m.text, 160)}")${info.error ? `: ${oneLine(info.error, 200)}` : ''}`);
     }
   }
 
   /**
-   * Mail that came in after a sub-agent's last tool call: its turn ended without it. When that mail asks for something
-   * (a question, work, anything from the agent that started it), it goes on in its own conversation with only the mail,
-   * and what it replies is added to its report.
+   * Mail for an agent whose turn ended: one turn in its own conversation with only that. What it replies there answers a
+   * question it did not answer with a message. When the turn fails, what it did not answer goes back into its mailbox.
    */
-  private async continueForMail(run: WorkflowRun, info: AgentRunInfo, mode: 'write' | 'readonly', res: RunAgentResult): Promise<RunAgentResult> {
-    if (!this.resumes(info.provider)) return res;
-    while (!res.error && res.sessionId && !this.aborted(run) && !this.stoppedByUser.has(info.id) && this.mail.get(info.id)?.some((m) => m.kind !== 'note' || m.from === info.parentId)) {
-      const more = await this.invokePausable(run, info, P.lateMailPrompt(this.takeMail(run, info)), mode, res.sessionId, res.lastSeq);
-      if (more.error) this.log(run, `${this.label(info)}: ${more.error.slice(0, 300)}`, 'warn');
-      // Its report is done: a failure here does not take it back.
-      const finalText = [res.finalText, more.finalText].filter((t) => t.trim()).join('\n\n');
-      info.finalText = finalText;
-      if (more.error) return { ...res, finalText, lastSeq: more.lastSeq };
-      res = { ...more, finalText };
-    }
+  private async readMail(run: WorkflowRun, info: AgentRunInfo, mode: 'write' | 'readonly', prev: RunAgentResult, task: string): Promise<RunAgentResult> {
+    const mail = this.mail.get(info.id) ?? [];
+    const open = () => mail.filter((m) => !run.messages!.some((x) => x.replyTo === m.id));
+    const prompt = P.lateMailPrompt(this.takeMail(run, info), this.waitedJobs(run, info).map((p) => `PID ${p.pid} (${p.purpose})`));
+    const res = await this.invokePausable(run, info, prompt, mode, prev.sessionId, prev.lastSeq, { goesOn: true, fresh: `${task}\n\nDONE SO FAR, as another agent reported it:\n${prev.finalText}\n\n${prompt}` });
+    const text = res.finalText.trim();
+    if (res.error) {
+      for (const m of open()) m.readAt = undefined;
+      this.mail.set(info.id, [...open(), ...(this.mail.get(info.id) ?? [])]);
+    } else if (text) for (const q of open()) if (q.kind === 'question') this.post(run, { from: info.id, to: q.from, kind: 'note', replyTo: q.id, text: text.slice(0, MESSAGE_CHARS) });
     return res;
   }
 
@@ -5256,6 +5341,7 @@ export class Orchestrator {
         if (child.status === 'running') child.status = 'cancelled';
         child.endedAt = now();
         child.activity = undefined;
+        this.closeMail(run, child);
         this.touch(run);
       });
     this.agentDone.set(child.id, done);
@@ -5363,6 +5449,7 @@ export class Orchestrator {
   private async waitFor(run: WorkflowRun, info: AgentRunInfo, args: Record<string, unknown>): Promise<string> {
     const wid = typeof args.wait_id === 'string' ? args.wait_id.trim() : '';
     const asked = wid ? run.messages?.find((m) => m.id === wid && m.from === info.id) : undefined;
+    if (asked && asked.kind !== 'question') return JSON.stringify({ message_id: asked.id, status: 'sent', hint: 'It was no question: no answer will come.' });
     if (asked) return this.waitAnswer(run, info, asked);
     let w = wid ? run.waits?.find((x) => x.id === wid) : undefined;
     if (wid && !w) throw new Error(`Unknown wait_id ${wid}`);
@@ -5452,6 +5539,23 @@ export class Orchestrator {
     }
   }
 
+  /** Processes of workflows that are over (one kept running, one just stopped): recorded as ended once they are gone. */
+  private checkLeftProcesses(atStart = false) {
+    for (const run of this.runs.values()) {
+      if (this.watchdogs.has(run.id)) continue;
+      // One that may go on where it was cut off: its agent still has to be told, so the end is recorded then (watch).
+      const goesOn = run.status === 'interrupted';
+      const gone = (run.processes ?? []).filter((p) => (goesOn ? p.alive !== false : !p.endedAt) && !pidAlive(p.pid));
+      if (!gone.length) continue;
+      for (const p of gone) {
+        // (Known before, or gone while Aivenue was closed: when it was last looked at, not now.)
+        if (!goesOn) p.endedAt = atStart || !p.alive ? (p.checkedAt ?? run.updatedAt) : now();
+        p.alive = false;
+      }
+      this.touch(run);
+    }
+  }
+
   /** The run ended: every lock goes, open waits are cancelled, processes Aivenue owns are stopped. */
   private endRunResources(run: WorkflowRun) {
     const t = this.watchdogs.get(run.id);
@@ -5468,6 +5572,8 @@ export class Orchestrator {
       }
       if (p.cleanup === 'aivenue' && pidAlive(p.pid)) {
         killPid(p.pid);
+        // (It takes a moment.)
+        setTimeout(() => this.checkLeftProcesses(), 2000).unref?.();
         this.log(run, L(`已停止背景程序 ${p.pid}（${p.purpose}）`, `Stopped background process ${p.pid} (${p.purpose})`));
       }
       p.alive = pidAlive(p.pid);
@@ -5604,16 +5710,16 @@ export class Orchestrator {
 
   /**
    * Between turns: waits until one of the jobs this agent waits for ends, and returns those that ended. They are not
-   * marked as told here: only a turn that received them without failing does that. Undefined when the workflow or
-   * the agent was stopped first.
+   * marked as told here: only a turn that received them without failing does that. None when mail calls the agent
+   * meanwhile; undefined when the workflow or the agent was stopped first.
    */
-  private async awaitJobs(run: WorkflowRun, info: AgentRunInfo): Promise<{ jobs: TrackedProcess[]; details: ProcessDetail[] } | undefined> {
+  private async awaitJobs(run: WorkflowRun, info: AgentRunInfo, called: () => boolean): Promise<{ jobs: TrackedProcess[]; details: ProcessDetail[] } | undefined> {
     const stopped = () => this.aborted(run) || this.stoppedByUser.has(info.id) || !!this.agentAborts.get(info.id)?.signal.aborted;
     this.jobWaits.add(info.id);
     try {
       for (;;) {
         const jobs = this.waitedJobs(run, info);
-        if (!jobs.length || stopped()) return stopped() ? undefined : { jobs: [], details: [] };
+        if (!jobs.length || called() || stopped()) return stopped() ? undefined : { jobs: [], details: [] };
         const ended = jobs.filter((p) => !pidAlive(p.pid));
         if (ended.length) {
           const details = ended.map((p) => {
@@ -5647,20 +5753,42 @@ export class Orchestrator {
    * prompt) and what ended, and takes over. Repeats while the agent ends its turn again waiting. Called only for a turn
    * that handed in nothing; `done` says whether a continued turn handed in what its role must (always false for a
    * sub-agent, whose reply is its result).
+   * Mail that asks something of it (a question, work, an answer, anything from the agent that started it) reaches it
+   * while it waits, and a sub-agent also after its last tool call: what that one replies is added to its report.
    */
-  private async continueAfterJobs(run: WorkflowRun, info: AgentRunInfo, mode: 'write' | 'readonly', res: RunAgentResult, done: (r: RunAgentResult) => boolean, task: string): Promise<RunAgentResult> {
-    while (!res.error && this.waitedJobs(run, info).length) {
-      const ended = await this.awaitJobs(run, info);
-      if (!ended?.jobs.length) break;
-      res = await this.deliverJobs(run, info, mode, res, ended, task);
-      // Told only once a turn received them without failing; after a failure they stay to be delivered again.
-      if (res.error) break;
-      for (const p of ended.jobs) p.announced = true;
-      for (const p of ended.jobs) this.jobNotices.get(info.id)?.delete(p.pid);
-      this.touch(run);
+  private async continueTurn(run: WorkflowRun, info: AgentRunInfo, mode: 'write' | 'readonly', res: RunAgentResult, done: (r: RunAgentResult) => boolean, task: string): Promise<RunAgentResult> {
+    const report: string[] = [];
+    let failed = false;
+    const called = () => !failed && this.resumes(info.provider) && !!res.sessionId && !this.stoppedByUser.has(info.id) && !!this.mail.get(info.id)?.some((m) => m.kind !== 'note' || !!m.replyTo || m.from === info.parentId);
+    while (!res.error && !this.aborted(run)) {
+      const waits = this.waitedJobs(run, info).length > 0;
+      if (called() && (waits || info.role === 'subagent')) {
+        const more = await this.readMail(run, info, mode, res, task);
+        if (more.error) {
+          // What it did stands, and so do the jobs it waits for: its mail comes with its next turn, or the sender is told.
+          this.log(run, `${this.label(info)}: ${more.error.slice(0, 300)}`, 'warn');
+          failed = true;
+          res = { ...res, lastSeq: more.lastSeq };
+          continue;
+        }
+        if (!waits) report.push(res.finalText);
+        res = more;
+      } else if (waits) {
+        const ended = await this.awaitJobs(run, info, called);
+        if (!ended) break;
+        if (!ended.jobs.length) continue;
+        res = await this.deliverJobs(run, info, mode, res, ended, task);
+        // Told only once a turn received them without failing; after a failure they stay to be delivered again.
+        if (res.error) break;
+        for (const p of ended.jobs) p.announced = true;
+        for (const p of ended.jobs) this.jobNotices.get(info.id)?.delete(p.pid);
+        this.touch(run);
+      } else break;
       if (done(res)) break;
     }
-    return res;
+    if (!report.length && !failed) return res;
+    info.finalText = [...report, res.finalText].filter((t) => t.trim()).join('\n\n');
+    return { ...res, finalText: info.finalText };
   }
 
   /**
@@ -5683,7 +5811,8 @@ export class Orchestrator {
     };
     if (!sid) takeover(resumable ? '沒有對話 ID' : '這個 CLI 不支援接續', resumable ? 'no session id' : 'this CLI cannot resume');
     for (let attempt = 1; ; attempt++) {
-      const r = sid ? await this.invokePausable(run, info, P.jobsEndedPrompt(ended.details, still()), mode, sid, seq) : await this.invokePausable(run, info, `${task}\n\n${P.jobsEndedTakeover(ended.details, still())}`, mode, undefined, seq);
+      const fresh = `${task}\n\n${P.jobsEndedTakeover(ended.details, still())}`;
+      const r = await this.invokePausable(run, info, sid ? P.jobsEndedPrompt(ended.details, still()) : fresh, mode, sid, seq, { fresh });
       seq = r.lastSeq;
       if (!r.error || this.aborted(run) || this.stoppedByUser.has(info.id)) return r;
       const kind = classifyFailure(r.error);

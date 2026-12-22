@@ -17,12 +17,11 @@ export function Talk({ run, messages, limit = 6 }: { run: WorkflowRun; messages:
   const [all, setAll] = useState(false);
   if (!messages.length) return null;
   const shown = all ? messages : messages.slice(-limit);
-  const earlier = messages.length - shown.length;
   return (
     <div className="talk">
-      {earlier > 0 && (
-        <button type="button" className="link small" onClick={() => setAll(true)}>
-          {t(`顯示較早的 ${earlier} 則`, `Show ${earlier} earlier`)}
+      {messages.length > limit && (
+        <button type="button" className="link small" aria-expanded={all} onClick={() => setAll(!all)}>
+          {all ? t('收起較早的', 'Hide the earlier ones') : t(`顯示較早的 ${messages.length - limit} 則`, `Show ${messages.length - limit} earlier`)}
         </button>
       )}
       {shown.map((m) => {

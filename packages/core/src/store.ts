@@ -64,6 +64,8 @@ export class RunStore {
         // The folder name is the id: an id inside the file must not point anywhere else.
         run.id = id;
         if (run.worktree && !isInside(path.join(path.dirname(this.runsDir), 'worktrees'), run.worktree.path)) run.worktree = undefined;
+        // An applied isolated copy is gone: its files are in the project (older versions left the copy's paths).
+        if (run.worktree?.state === 'applied') for (const o of run.outputs ?? []) o.abs = path.join(run.config.cwd, o.path);
         for (const o of run.ops ?? []) if (Date.now() - o.at < OP_KEEP_MS) this.opIndex.set(o.op, o);
         if (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human') {
           // Kept so it can be resumed where it stopped (by itself, or when the user continues a paused one).
@@ -71,7 +73,7 @@ export class RunStore {
           run.interruptedAt = Date.now();
           run.status = 'interrupted';
           run.pending = undefined;
-          for (const a of Object.values(run.agents)) if (a.status === 'running' || a.status === 'paused' || a.status === 'queued') a.status = 'cancelled';
+          for (const a of Object.values(run.agents)) if (a.status === 'running' || a.status === 'paused' || a.status === 'queued') Object.assign(a, { status: 'cancelled', waiting: undefined, activity: undefined, endedAt: a.endedAt ?? run.updatedAt });
           this.saveNow(run);
         }
         out.push(run);

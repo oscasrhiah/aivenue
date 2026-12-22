@@ -58,6 +58,8 @@ export interface RunAgentOptions {
   keepAlive?: { pool: CliPool; secret: string; onReuse: (secret: string) => void; onClose: (secret: string) => void; /** The workflow using it (kept while it runs). */ owner?: string };
   /** A text-only call (the context compactor): no built-in tools, where the CLI can turn them off (spec.run.noTools). */
   noTools?: boolean;
+  /** It only answers a question, beside the agent that asked: it must not edit (answerLevel). */
+  onlyAnswers?: boolean;
   /** The CLI's own advisor model ({advisorModel}, spec.run.advisor), e.g. Claude Code's --advisor. */
   advisorModel?: string;
 }
@@ -85,6 +87,15 @@ const FALLBACK: Record<ModeKey, ModeKey[]> = {
 function pickMode<T>(table: Partial<Record<ModeKey, T>> | undefined, key: ModeKey): T | undefined {
   for (const k of FALLBACK[key]) if (table?.[k] !== undefined) return table[k];
   return undefined;
+}
+
+/**
+ * The level for a turn that only answers a question, beside the agent that asked: the CLI's plan mode where it would
+ * otherwise run with the flags of a writing agent (most have no read-only mode of their own, and most cannot ask).
+ */
+function answerLevel(spec: ProviderSpec, level: PermissionLevel | undefined): PermissionLevel | undefined {
+  const writes = JSON.stringify(pickMode(spec.modes, 'readonly')) === JSON.stringify(pickMode(spec.modes, 'write'));
+  return writes || (level === 'ask' && spec.approvals?.type !== 'prompt-tool') ? 'plan' : level;
 }
 
 export interface RunAgentResult {
@@ -341,7 +352,7 @@ export async function runAgent(o: RunAgentOptions): Promise<RunAgentResult> {
   }
   tokens.skillsDir = o.skillsDir;
   tokens.attachDir = o.attachDir;
-  const modeKey = modeKeyFor(o.permission, o.mode);
+  const modeKey = modeKeyFor(o.onlyAnswers ? answerLevel(spec, o.permission) : o.permission, o.mode);
   // The approval tool only exists when the bridge is attached.
   tokens.approvalTool = modeKey === 'ask' && o.bridge && spec.capabilities?.mcp !== false ? 'mcp__aivenue__approval_prompt' : undefined;
   if (spec.run.prompt === 'arg') tokens.prompt = prompt;

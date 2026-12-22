@@ -7292,7 +7292,8 @@ label > input[type="radio"] {
   gap: var(--sp-2);
   align-items: center;
 }
-.batch-next {
+.batch-next,
+.batch > .approvals {
   margin-left: calc(14px + var(--sp-2));
 }
 .batch-attempts {
@@ -9620,13 +9621,21 @@ label > input[type="radio"] {
   }
 }
 
+/* (Below the dialogs, windows and pictures that open over the page.) */
 @media (max-width: 1100px) {
   .work-panel {
     position: absolute;
-    z-index: 40;
+    z-index: 19;
     inset: 0 0 0 auto;
     width: min(320px, 86vw);
     box-shadow: var(--shadow-dialog);
+  }
+
+  .panel-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 18;
+    background: var(--scrim);
   }
 }
 
@@ -9653,10 +9662,15 @@ label > input[type="radio"] {
 }
 
 .work-panel > p,
+.wp-section > p,
 .wp-section > .link,
 .wp-section > .talk {
   margin: 0;
   padding: 0 var(--sp-2);
+}
+
+.wp-section > p {
+  padding-top: var(--sp-1);
 }
 
 .wp-section {

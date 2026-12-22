@@ -255,10 +255,18 @@ export function posixInstallLine(cmd: string, run: string, isNpm: boolean, intro
   return `${head}; ${ifElse(absent('npm'), noNpm, `${findFolder}; ${ifElse('[ ! -w "$AIV_W" ]', needsSudo, attempt(eaccesAfter))}`)}`;
 }
 
-/** A saved provider that runs a built-in tool (an API through OpenCode) keeps the places known when it was saved: a tool that moved since is also looked for where the built-in one is. */
+/**
+ * A saved provider that runs a built-in tool (an API through OpenCode) keeps the places known when it was saved: a tool
+ * that moved since is also looked for where the built-in one is, after the places the user chose. An emptied list stays
+ * empty (PATH).
+ */
 function located(p: ProviderSpec): ProviderSpec {
   const known = BUILTIN_PROVIDERS.find((b) => b.command === p.command && b.commandPaths)?.commandPaths;
-  return known && p.commandPaths && known.some((x) => !p.commandPaths!.includes(x)) ? { ...p, commandPaths: [...new Set([...p.commandPaths, ...known])] } : p;
+  const saved = p.commandPaths;
+  if (!known || !saved?.length) return p;
+  // The built-in list as an earlier version saved it, not the user's choice: today's list, in today's order.
+  const shipped = saved.every((x) => known.includes(x)) && saved.some((x) => x.includes('@opencodedesktop'));
+  return { ...p, commandPaths: shipped ? known : [...new Set([...saved, ...known])] };
 }
 
 export class ProviderRegistry {

@@ -176,9 +176,10 @@ if (vscodeApi)
   });
 
 /** URL that serves an attachment from the hub (same token as the socket). */
-export function fileUrl(filePath: string): string {
+/** `version`: when it was written, so one changed since is not shown from the page's memory. */
+export function fileUrl(filePath: string, version?: number): string {
   const u = new URL(socketUrl().replace(/^ws/, 'http'));
-  return `${u.origin}/file?token=${u.searchParams.get('token') ?? ''}&path=${encodeURIComponent(filePath)}`;
+  return `${u.origin}/file?token=${u.searchParams.get('token') ?? ''}&path=${encodeURIComponent(filePath)}${version ? `&v=${version}` : ''}`;
 }
 
 export function useConnection() {

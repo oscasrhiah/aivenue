@@ -571,7 +571,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
         const ext = path.extname(p).toLowerCase();
         const type = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.bmp': 'image/bmp' }[ext];
         // Only images render inline; everything else downloads (never served as active content).
-        res.writeHead(200, { 'content-type': type ?? 'application/octet-stream', 'content-disposition': type ? 'inline' : `attachment; filename="${encodeURIComponent(path.basename(p))}"`, 'x-content-type-options': 'nosniff', 'cache-control': 'private, max-age=3600' });
+        res.writeHead(200, { 'content-type': type ?? 'application/octet-stream', 'content-disposition': type ? 'inline' : `attachment; filename="${encodeURIComponent(path.basename(p))}"`, 'x-content-type-options': 'nosniff', 'cache-control': attachments.servable(p) ? 'private, max-age=3600' : 'no-store' });
         res.end(data);
       });
     }

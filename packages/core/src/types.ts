@@ -1159,6 +1159,8 @@ export interface OutputFile {
   size: number;
   /** A folder standing for this many files that changed the same way (a dataset, a cache), instead of one row each. */
   count?: number;
+  /** When it was last written, as compared: a picture drawn again is loaded again. */
+  mtime?: number;
 }
 
 export type AttachmentKind = 'text' | 'image' | 'image-other' | 'pdf' | 'office' | 'legacy-office' | 'notebook' | 'archive' | 'audio' | 'video' | 'binary';
@@ -1588,6 +1590,8 @@ export interface WorkflowRun {
   /** Files created / modified / deleted in the working folder during this run. */
   outputs?: OutputFile[];
   outputsTruncated?: boolean;
+  /** Some of the folder was not compared (it could not be read, or lies behind a link that leads out of it). */
+  outputsPartial?: boolean;
   /** Shared notes board (`post_note`), visible to every later agent and in the conversation. */
   notes?: SharedNote[];
   /** The compacted shared memory: what notes and agent results up to `upto` were condensed into. */

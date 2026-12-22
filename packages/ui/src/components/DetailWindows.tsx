@@ -111,7 +111,7 @@ export function AgentWindow({ run, agentId, providers, onClose, onGo }: { run: W
         {a.model ? modelLabel(a.model) : t('預設模型', 'default model')}
         {a.effort ? ` · ${t('推理強度', 'effort')} ${a.effort}` : ''}
       </Row>
-      <Row label={t('任務', 'Task')}>{a.task}</Row>
+      <Row label={t('任務', 'Task')}>{a.brief ?? a.task}</Row>
       {(a.waiting || a.activity) && <Row label={t('現在', 'Now')}>{a.waiting ?? a.activity?.replace(/^\S+\s/, '')}</Row>}
       {a.failure && <Row label={t('狀況', 'Issue')}>{a.failure.action}</Row>}
       <Row label={t('統計', 'Stats')}>

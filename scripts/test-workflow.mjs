@@ -28,6 +28,7 @@ const bundled = await build({
       export { createParser, classifyTool, HUB_TITLES } from './packages/core/src/providers/parsers';
       export { capture, cliEnv, consoleCodePage, decodeShellOutput } from './packages/core/src/proc';
       export { runAgent } from './packages/core/src/agentRunner';
+      export { BUILTIN_PROVIDERS } from './packages/core/src/providers/builtin';
       export { applyReview, applyStandard, flowModeOf, keepFlowMark, leaveReview, matchesStandard, STANDARD_ROUNDS } from './packages/core/src/flowMode';
       export { normalizeReview, workspaceChanges, workspaceState, workspaceUnknown } from './packages/core/src/reviewTarget';
       export { DECIDE_ITEM_MAX, DECIDE_MAX, decideItems, decideProblemText, decideProblems } from './packages/core/src/reviewDecide';
@@ -37,6 +38,7 @@ const bundled = await build({
       export { msgTime, duration, waitKind, waitWord, askerOf, attention, attentionLabel, wfStatus, summaryWait, recentFolders, folderName, RECENT_FAILURE_MS } from './packages/ui/src/util';
       export { parseMarkdown, plain as mdPlain } from './packages/ui/src/markdown';
       export { resolveTarget as shotTarget, readPort, Cdp } from './packages/core/src/screenshot';
+      export { doingNow } from './packages/ui/src/timeline';
       export { feed, preview as feedPreview, liveLine, turnSummary, reworkLine, plainPreview, stepState, isSubmissionText, groupLabel, groupCount, groupNames, checkRow, fullPath, errorPreview, isInternal, deliverableRows, batchesOf, batchCounts, runOverview, byFolder, shortTitle, deliverables, verificationStates, resultText, activityCounts, activityLabel, chatLines, issueCounts, verdictWords, reviseReason, talkOf, talkHead, talkState, workItems } from './packages/ui/src/timeline';
       export { actionsLink, ciDiagnosisBlock, diagnoseCi, failureSnippet, failureFocus, wantsCiDiagnosis } from './packages/core/src/ciDiagnose';
       export { storeCiLogs, ciLogPage, searchCiLogs } from './packages/core/src/ciLogs';
@@ -1388,6 +1390,25 @@ test('解碼：CLI 的 JSON 輸出把多位元字元切在 chunk 中間，保存
   assert.match(text, /FILES OTHER AGENTS ALREADY READ[\s\S]*known\.txt/);
   assert.ok(text.includes(KNOWN.slice(0, 4)) && text.split(KNOWN).length >= 3, '共享上下文中的讀檔內容與訊息都和原文相同');
   assert.ok(!/�/.test(text));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('只回答別的 agent 問題的那一輪不能改檔案：唯讀旗標和寫入相同的 CLI 改用計畫模式；不能逐項核准的也一樣', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-answer-'));
+  const script = path.join(dir, 'cli.js');
+  fs.writeFileSync(script, "console.log(JSON.stringify({ type: 'item.completed', item: { id: 'm', type: 'agent_message', text: process.argv.slice(2).join(' ') } }));");
+  const flags = async (id, permission) => {
+    const { modes, modeEnv, approvals } = W.BUILTIN_PROVIDERS.find((p) => p.id === id);
+    const spec = { id: `fake-${id}`, name: id, command: process.execPath, modes, modeEnv, approvals, run: { fresh: [[script]], common: [], prompt: 'stdin' }, output: 'codex-jsonl' };
+    const texts = [];
+    await W.runAgent({ spec, prompt: 'q', cwd: dir, mode: 'readonly', permission, onlyAnswers: true, tmpDir: dir, signal: new AbortController().signal, onEvent: (e) => e.kind === 'message' && texts.push(e.text) });
+    return texts.join('\n');
+  };
+  const ids = ['codex', 'antigravity', 'opencode', 'qwen', 'copilot', 'claude'];
+  const at = async (level) => Object.fromEntries(await Promise.all(ids.map(async (id) => [id, await flags(id, level)])));
+  const plan = { codex: '-c sandbox_mode="read-only" -c approval_policy="never"', antigravity: '--mode plan', opencode: '--agent plan', qwen: '--approval-mode plan' };
+  assert.deepEqual(await at('auto'), { ...plan, copilot: '--allow-all-tools --deny-tool write', claude: '--dangerously-skip-permissions --disallowed-tools Edit,Write,NotebookEdit' });
+  assert.deepEqual(await at('ask'), { ...plan, copilot: '--allow-all-tools --deny-tool write --deny-tool shell', claude: '--permission-mode default' });
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -3421,7 +3442,7 @@ test('時間線的一行結果與返工原因：只用紀錄裡的事實；送�
   // A question only answered, no file changed in the run: not "implemented", and no check to miss.
   const asked = { agents: {}, outputs: [], stages: { implement: { status: 'approved', rounds: [{ n: 1, authorAgentId: 'a', submission: { summary: 'I am X', checks: [] } }] } } };
   const quiet = agent({ stats: { events: 1, tools: 1, commands: 0, filesChanged: [] } });
-  assert.deepEqual(W.turnSummary((zh) => zh, asked, quiet), ['已回覆', '沒有檔案改動']);
+  assert.deepEqual(W.turnSummary((zh) => zh, asked, quiet), ['已回覆', '資料夾沒有改動']);
   assert.deepEqual(W.turnSummary((zh) => zh, { ...asked, outputs: [{ path: 'a.js', status: 'added' }] }, quiet), ['實作完成', '尚未執行檢查']);
   assert.deepEqual(W.turnSummary(tr, run, agent({ status: 'running' })), []);
   assert.deepEqual(W.turnSummary(tr, run, agent({ status: 'failed', round: 2, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] } })), ['Failed']);
@@ -3827,10 +3848,12 @@ test('最終結果附上交付物與驗證範圍：只用 Aivenue 的紀錄；�
   // Nothing changed in the whole run (a question answered): the same state, as a plain fact instead of a warning.
   const idle = { ...none, outputs: [], agents: { a: { stats: { filesChanged: [] } } } };
   assert.deepEqual(states(idle).map((x) => x.slice(0, 3)), [['not_run', 'muted', 'No check run']]);
-  assert.match(states(idle)[0][3], /No file changed/);
+  assert.match(states(idle)[0][3], /Nothing changed in the working folder, and no check was seen running/);
   // Anything that says otherwise, or leaves it open, keeps the warning.
-  for (const o of [{ outputs: [{ path: 'a.js', status: 'added' }] }, { outputs: undefined }, { outputsTruncated: true }, { outsideChanges: ['/tmp/x'] }, { agents: { a: { stats: { filesChanged: ['a.js'] } } } }, { agents: { a: { stats: { filesChanged: [], filesMaybeChanged: ['a.js'] } } } }])
+  for (const o of [{ outputs: [{ path: 'a.js', status: 'added' }] }, { outputs: undefined }, { outputsTruncated: true }, { outsideChanges: ['/tmp/x'] }, { agents: { a: { stats: { filesChanged: ['a.js'] } } } }, { agents: { a: { stats: { filesChanged: [], filesMaybeChanged: ['a.js'] } } } }, { outputsPartial: true }, { resumes: 1 }, { sideEffects: [{ agentId: 'a', kind: 'push' }] }, { processes: [{ pid: 1, alive: false }] }])
     assert.equal(states({ ...idle, ...o })[0][1], 'warn', JSON.stringify(o));
+  // An action a run before this one did leaves it as it is.
+  assert.equal(states({ ...idle, sideEffects: [{ agentId: 'earlier', kind: 'push' }] })[0][1], 'muted');
   // Each kind apart: a failure (one changed after it), not known whether it ran, its result only in a longer command's
   // output, a failed edit after a pass; and an unmet goal.
   const mixed = {
@@ -4868,6 +4891,35 @@ test('工作面板：整個對話的檔案各列一次（新增後又改仍是�
   assert.equal(w.files[1].abs, 'C:\\p/sub/b.js');
   assert.deepEqual(w.procs.map((p) => p.workflowId), ['r2', 'r1']);
   assert.deepEqual([w.waits.map((x) => x.id), w.agents.map((a) => a.id), w.any], [['w1'], ['ex', 's1'], true]);
+  assert.deepEqual([w.outside, w.cut], [2, false], 'files changed outside are counted, not listed');
   const alone = W.workItems([{ id: 'r3', status: 'running', config: { cwd: '/p' }, agents: Object.fromEntries([agent('ex', 'executor', 'running', 1)]) }]);
   assert.deepEqual([alone.agents.length, alone.any], [1, false]);
+  assert.deepEqual([W.workItems([{ ...first, outputsTruncated: true, outsideChanges: ['D:/x/y.txt', 'D:\\x\\y.txt'] }]).cut, W.workItems([{ ...first, outsideChanges: ['D:/x/y.txt', 'D:\\x\\y.txt'] }]).outside], [true, 1]);
+});
+
+test('工作面板的檔案：整個資料夾一列的不會互相抵消或蓋掉；原本就有的檔案刪了又寫、再刪仍列為刪除；後續訊息正在改的檔案標正在編輯；隔離副本捨棄的或只剩分支的不列；別的工作資料夾註明是哪個', () => {
+  const file = (path, status, o = {}) => ({ path, abs: `/p/${path}`, status, size: 1, ...o });
+  const run = (outputs, o = {}) => ({ id: 'r', status: 'completed', config: { cwd: '/p' }, agents: {}, outputs, ...o });
+  const files = (...runs) => W.workItems(runs).files.map((f) => [f.path, f.status, f.count ?? 1]);
+  const dir = (status, count) => file('data/', status, { abs: '/p/data', count, size: count });
+  assert.deepEqual(files(run([dir('added', 1000), dir('modified', 300), dir('deleted', 250)])), [['data/', 'added', 1000], ['data/', 'modified', 300], ['data/', 'deleted', 250]]);
+  assert.deepEqual(files(run([dir('added', 250)]), run([dir('added', 400)]), run([dir('deleted', 250)])), [['data/', 'added', 650], ['data/', 'deleted', 250]]);
+  assert.deepEqual(files(run([file('old.ts', 'deleted')]), run([file('old.ts', 'added')])), [['old.ts', 'modified', 1]]);
+  assert.deepEqual(files(run([file('old.ts', 'deleted')]), run([file('old.ts', 'added')]), run([file('old.ts', 'deleted')])), [['old.ts', 'deleted', 1]]);
+  const working = { agents: { a: { id: 'a', role: 'executor', status: 'running', stats: { filesChanged: ['a.ts', 'c.ts'] } } } };
+  assert.deepEqual(files(run([file('a.ts', 'added'), file('b.ts', 'added')]), run(undefined, working)), [['a.ts', 'edited', 1], ['c.ts', 'edited', 1], ['b.ts', 'added', 1]]);
+  const copy = (path, state) => run([file(path, 'added')], { worktree: { state } });
+  assert.deepEqual(files(copy('app.ts', 'applied'), run([file('app.ts', 'modified')]), copy('idea.ts', 'discarded'), copy('branch.ts', 'kept')), [['app.ts', 'added', 1]]);
+  const two = W.workItems([{ ...run([{ path: 'README.md', abs: '/other/README.md', status: 'added', size: 1 }]), config: { cwd: '/other' } }, run([file('README.md', 'added')])]).files;
+  assert.deepEqual(two.map((f) => [f.abs, f.folder]).sort(), [['/other/README.md', '/other'], ['/p/README.md', undefined]]);
+});
+
+test('工作面板的 agent：卡在你這邊時說明在等什麼，不寫正在處理', () => {
+  const tr = (zh) => zh;
+  const a = { id: 'a', status: 'running', activity: '讀取 src/a.ts' };
+  assert.equal(W.doingNow(tr, { status: 'running' }, a), 'src/a.ts');
+  assert.equal(W.doingNow(tr, { status: 'running', approvals: [{ agentId: 'b' }, { agentId: 'a' }] }, a), '等你核准');
+  assert.equal(W.doingNow(tr, { status: 'waiting_human', pending: { question: true } }, { ...a, status: 'paused' }), '等你回答');
+  assert.equal(W.doingNow(tr, { status: 'waiting_human', pending: {} }, { ...a, status: 'paused' }), '已暫停');
+  assert.equal(W.doingNow(tr, { status: 'paused' }, a), '已暫停');
 });

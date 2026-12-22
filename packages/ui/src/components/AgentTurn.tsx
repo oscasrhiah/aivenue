@@ -4,7 +4,7 @@ import { Ico } from '../icons';
 import type { AgentRunInfo, FailureKind, Handoff, IssueResponse, ObservedCheck, ProviderInfo, ReviewIssue, Round, WorkflowRun } from '../../../core/src/types';
 import { fileUrl, hub, useAgentEvents } from '../api';
 import { useT } from '../i18n';
-import { agentRole, cx, duration, firstLine, fullTime, saidOwner, modelLabel, providerName, similar, subTitle, waitWord } from '../util';
+import { agentRole, cx, duration, firstLine, fullTime, saidOwner, modelLabel, providerName, similar, subTitle, turnEnd, waitWord } from '../util';
 import { Clamp } from './Clamp';
 import { SwitchProvider } from './RunTools';
 import { LiveFeed, Transcript, visible } from './Transcript';
@@ -438,12 +438,6 @@ function CopyRow({ text, label, children }: { text: string | (() => string); lab
     </div>
   );
 }
-
-/**
- * Where a turn's time runs to: now while it works or waits; else when it ended — or, when that was not recorded (a run
- * interrupted by a restart), when the workflow did. A turn that is over never keeps counting.
- */
-const turnEnd = (run: WorkflowRun, a: AgentRunInfo) => (a.status === 'running' || a.status === 'queued' || a.status === 'paused' ? undefined : (a.endedAt ?? run.endedAt ?? run.updatedAt));
 
 /**
  * When the turn ran and on what, in its activity log (the head keeps only how long it took): its start and end, the
@@ -939,7 +933,13 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
           {taskOpen && <div className="turn-brief">{agent.brief ?? agent.task}</div>}
         </div>
       )}
-      {agent.role === 'advisor' && <div className="turn-task"><Ico i={CircleHelp} size={14} /> {agent.task}</div>}
+      {agent.role === 'advisor' && (
+        <div className="turn-task">
+          <Clamp height={84}>
+            <Ico i={CircleHelp} size={14} /> {agent.brief ?? agent.task}
+          </Clamp>
+        </div>
+      )}
 
       <div className="turn-body">
         {/* Why the work came back here when nothing else says it (a goal verification's reason; a review's is the round's heading). */}
@@ -982,7 +982,7 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
           </div>
         )}
         {/* An approval this agent waits for: beside its work, not at the bottom of the page. */}
-        {mine.length > 0 && <Approvals run={run} providers={providers} agentId={agent.id} />}
+        {mine.length > 0 && <Approvals run={run} providers={providers} from={(id) => id === agent.id} />}
         {agent.role !== 'compactor' && <Outcome run={run} agent={agent} />}
         {agent.status === 'failed' && agent.error && <div className="tx-err"><Ico i={CircleX} size={14} /> {agent.error}</div>}
         {agent.failure && agent.status === 'failed' && agent.failure.action && <div className="turn-note muted"><Ico i={CornerDownRight} size={14} /> {agent.failure.action}</div>}
@@ -1107,6 +1107,7 @@ function BatchRow({ run, b, providers, open, onToggle, parentLive }: { run: Work
           ? turnSummary(t, run, a).join(' · ')
           : t('已停止', 'stopped');
   const rerun = () => hub.call('agents.rerun', { workflowId: run.id, agentId: a.id }).catch((e) => alert((e as Error).message));
+  const within = (id: string | undefined): boolean => !!id && (b.attempts.some((x) => x.id === id) || within(run.agents[id]?.parentId));
   return (
     <div className={cx('batch', b.state)} data-batch={b.attempts.map((x) => x.id).join(' ')}>
       <div className="batch-row">
@@ -1128,6 +1129,8 @@ function BatchRow({ run, b, providers, open, onToggle, parentLive }: { run: Work
       </div>
       {/* What to do about it, while something still can be done here; once the work has ended, it is history. */}
       {b.state === 'blocked' && parentLive && a.failure?.action && <div className="batch-next muted small"><Ico i={CornerDownRight} size={14} /> {a.failure.action}</div>}
+      {/* What waits for the user's OK is never behind the folded row: its own, and that of the agents it started. */}
+      {!open && <Approvals run={run} providers={providers} from={within} />}
       {open && (
         <div className="batch-attempts">
           {b.attempts.map((x) => (

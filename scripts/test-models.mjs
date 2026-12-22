@@ -32,11 +32,20 @@ function registry() {
 const spec = (src) => ({ id: 'fake-oc', name: 'Fake', command: node, run: { common: [], prompt: 'stdin' }, output: 'text', modelSource: src, models: ['opencode/builtin-free'] });
 const ids = (list) => list.map((m) => m.id);
 
-test('工具換了安裝位置：先前存下的供應商（經 OpenCode 接的 API）也會到內建的新位置找，自己加的位置仍排在前面', () => {
+test('工具換了安裝位置：先前存下的供應商（經 OpenCode 接的 API）也會到內建的新位置找，新舊都在時和內建的用同一個；自己選的位置仍排在前面，清空的不補', () => {
   const r = registry();
   const { commandPaths } = r.get('opencode');
   r.upsert({ ...spec(undefined), id: 'my-api', command: 'opencode', commandPaths: ['~/mine/opencode', commandPaths[1]] });
-  assert.deepEqual(r.get('my-api').commandPaths, ['~/mine/opencode', commandPaths[1], commandPaths[0], ...commandPaths.slice(2)]);
+  assert.deepEqual(r.get('my-api').commandPaths, ['~/mine/opencode', commandPaths[1], ...commandPaths.filter((_, i) => i !== 1)]);
+  // The list as 0.4.x saved it: the old place before the new one.
+  r.upsert({ ...spec(undefined), id: 'older', command: 'opencode', commandPaths: commandPaths.filter((x) => x.includes('opencodedesktop')) });
+  assert.deepEqual(r.get('older').commandPaths, commandPaths);
+  // One of the built-in places, chosen by the user.
+  const own = commandPaths.find((x) => x.includes('.opencode/bin'));
+  r.upsert({ ...spec(undefined), id: 'chosen', command: 'opencode', commandPaths: [own] });
+  assert.equal(r.get('chosen').commandPaths[0], own);
+  r.upsert({ ...spec(undefined), id: 'from-path', command: 'opencode', commandPaths: [] });
+  assert.deepEqual(r.get('from-path').commandPaths, []);
   r.upsert({ ...spec(undefined), id: 'other', commandPaths: ['~/other'] });
   assert.deepEqual(r.get('other').commandPaths, ['~/other']);
 });

@@ -12,6 +12,17 @@ export interface Snapshot {
   truncated: boolean;
   /** Folders or files that could not be read (not ones that vanished while scanning): the listing misses them. */
   unreadable: number;
+  /** Links that lead out of the folder: they are not followed, so the listing misses what is behind them. */
+  leadsOut: number;
+}
+
+function leadsOut(root: string, link: string): boolean {
+  try {
+    const rel = path.relative(fs.realpathSync(root), fs.realpathSync(link));
+    return rel.startsWith('..') || path.isAbsolute(rel);
+  } catch {
+    return false;
+  }
 }
 
 /** Gone between listing and reading it (a change, not a gap in what was seen). */
@@ -22,6 +33,7 @@ export function snapshot(root: string, maxFiles = MAX_FILES): Snapshot {
   const files = new Map<string, { size: number; mtimeMs: number }>();
   let truncated = false;
   let unreadable = 0;
+  let out = 0;
   const walk = (dir: string) => {
     let entries: fs.Dirent[];
     try {
@@ -45,11 +57,11 @@ export function snapshot(root: string, maxFiles = MAX_FILES): Snapshot {
         } catch (err) {
           if (!vanished(err)) unreadable++;
         }
-      }
+      } else if (e.isSymbolicLink() && !SKIP.has(e.name) && leadsOut(root, abs)) out++;
     }
   };
   walk(root);
-  return { files, truncated, unreadable };
+  return { files, truncated, unreadable, leadsOut: out };
 }
 
 /** What changed between two snapshots of the same folder. */
@@ -57,8 +69,8 @@ export function diffSnapshots(root: string, before: Snapshot, after: Snapshot): 
   const out: OutputFile[] = [];
   for (const [rel, f] of after.files) {
     const old = before.files.get(rel);
-    if (!old) out.push({ path: rel, abs: path.join(root, rel), status: 'added', size: f.size });
-    else if (old.size !== f.size || old.mtimeMs !== f.mtimeMs) out.push({ path: rel, abs: path.join(root, rel), status: 'modified', size: f.size });
+    if (!old) out.push({ path: rel, abs: path.join(root, rel), status: 'added', size: f.size, mtime: f.mtimeMs });
+    else if (old.size !== f.size || old.mtimeMs !== f.mtimeMs) out.push({ path: rel, abs: path.join(root, rel), status: 'modified', size: f.size, mtime: f.mtimeMs });
   }
   for (const [rel, f] of before.files) if (!after.files.has(rel)) out.push({ path: rel, abs: path.join(root, rel), status: 'deleted', size: f.size });
   const order = { added: 0, modified: 1, deleted: 2 };

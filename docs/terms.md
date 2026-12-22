@@ -64,7 +64,7 @@
 | 訊息沒有下文 | 等待回覆／沒有回覆／對方沒有讀到 | waiting for an answer / no answer / never read | 未讀 | agent 訊息 |
 | 角色停下後替它回答問題的回合 | 計畫者回答、程式碼審查者回答…（人＋回答） | Answering as the planner / … | 顧問（指這種回合時） | 卡片、分工圖、成本 |
 | 對話右側的面板（桌面版） | 工作面板（各區：檔案、背景程序、agent、agent 訊息） | Work panel | 側欄（指左邊的對話清單） | 對話標題列、README |
-| 沒有改動檔案的工作流 | 已回覆 · 沒有檔案改動 | Answered · no file changed | 已實作，但沒有執行任何檢查（指這種情況時） | 卡片的一行結果 |
+| 沒有改動檔案的工作流 | 已回覆 · 資料夾沒有改動 | Answered · nothing changed in the working folder | 實作完成 · 尚未執行檢查（指這種情況時） | 卡片的一行結果 |
 | 立刻套用新設定 | 立即重新派發（按鈕名） | Re-dispatch now | 立即套用（重新派發） | 工作流設定、卡片提醒 |
 | GitHub 的合併請求 | PR | PR | Pull Request（中文介面） | GitHub 卡片 |
 | VS Code 的外掛 | 擴充功能 | extension | 插件 | 供應商、README |

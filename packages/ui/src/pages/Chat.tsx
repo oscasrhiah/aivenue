@@ -8,7 +8,7 @@ import { profileForInputs, readability, type Reason } from '../../../core/src/re
 import { decideProblemText, decideProblems } from '../../../core/src/reviewDecide';
 import { navigate, useWide } from '../App';
 import { AgentMap } from '../components/AgentMap';
-import { WorkPanel } from '../components/WorkPanel';
+import { WorkDetailWindow, WorkPanel, type WorkDetail } from '../components/WorkPanel';
 import { GraphWindow, useGraphViews } from '../components/GraphWindow';
 import { DeniedActions } from '../components/DeniedActions';
 import { AgentTurn } from '../components/AgentTurn';
@@ -1136,8 +1136,9 @@ function Lightbox({ src, onClose }: { src: string; onClose: () => void }) {
       autoFocus
       onClick={close}
       onKeyDown={(e) => {
+        // (Esc closes only this, not what it was opened from.)
+        if (e.key === 'Escape' || e.key === 'Tab') e.preventDefault();
         if (e.key === 'Escape') close();
-        else if (e.key === 'Tab') e.preventDefault();
       }}
       aria-label={t(`關閉放大的圖片：${name}`, `Close the enlarged image: ${name}`)}
     >
@@ -1145,6 +1146,9 @@ function Lightbox({ src, onClose }: { src: string; onClose: () => void }) {
     </button>
   );
 }
+
+/** Whether the work panel was shown last: until the next message's conversation is loaded, it stays as it was. */
+let panelWas = false;
 
 export function Chat({ id }: { id?: string }) {
   const t = useT();
@@ -1178,14 +1182,17 @@ export function Chat({ id }: { id?: string }) {
         .sort((a, b) => a.createdAt - b.createdAt)
         .map((s) => s.id)
     : [];
-  const [earlier, setEarlier] = useState<WorkflowRun[]>([]);
+  const earlierKey = earlierIds.join(',');
+  const [{ key: loadedKey, runs: earlier }, setEarlier] = useState<{ key: string; runs: WorkflowRun[] }>({ key: '', runs: [] });
   useEffect(() => {
     let live = true;
-    Promise.all(earlierIds.map((eid) => hub.call<WorkflowRun>('workflows.get', { id: eid }).catch(() => null))).then((list) => live && setEarlier(list.filter((r): r is WorkflowRun => !!r)));
+    Promise.all(earlierIds.map((eid) => hub.call<WorkflowRun>('workflows.get', { id: eid }).catch(() => null))).then((list) => live && setEarlier({ key: earlierKey, runs: list.filter((r): r is WorkflowRun => !!r) }));
     return () => {
       live = false;
     };
-  }, [earlierIds.join(',')]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [earlierKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  // One that is over can still change: a process it left running ends.
+  useEffect(() => hub.on('workflow', (d: WorkflowRun) => setEarlier((e) => (e.runs.some((r) => r.id === d?.id) ? { ...e, runs: e.runs.map((r) => (r.id === d.id ? d : r)) } : e))), []);
   const [draft, setDraft] = useState<RoleDraft | null>(null);
   const [rolesOpen, setRolesOpen] = useState(false);
   const [error, setError] = useState<string>();
@@ -1240,7 +1247,16 @@ export function Chat({ id }: { id?: string }) {
   const [panelOver, setPanelOver] = useState(false);
   const panelBtn = useRef<HTMLButtonElement>(null);
   const hasPanel = !!work && !!host && host.host !== 'vscode';
-  const panel = hasPanel && (isWide ? (settings.workPanel ?? work.any) : panelOver);
+  const allLoaded = !!run && loadedKey === earlierKey && summaries.some((s) => s.id === run.id);
+  const panel = hasPanel && (isWide ? (settings.workPanel ?? (allLoaded ? work.any : panelWas)) : panelOver);
+  useEffect(() => {
+    if (allLoaded && isWide) panelWas = panel;
+  }, [allLoaded, isWide, panel]);
+  // Over the chat only while asked for there: not again when the window gets narrow the next time.
+  useEffect(() => {
+    if (isWide) setPanelOver(false);
+  }, [isWide]);
+  const [detail, setDetail] = useState<WorkDetail>();
   const showPanel = (v: boolean) => {
     if (!v) panelBtn.current?.focus();
     if (!isWide) return setPanelOver(v);
@@ -1252,9 +1268,10 @@ export function Chat({ id }: { id?: string }) {
     const el = scroller.current;
     if (!el) return;
     follow.current = false;
-    // A sub-agent's card may be folded in its batch's row, and that row with the finished ones: then its parent's.
-    const card = (id?: string) => (id ? el.querySelector(`[data-agent-id="${id}"], [data-batch~="${id}"]`) : null);
-    (card(a.id) ?? card(a.parentId))?.scrollIntoView({ block: 'start' });
+    // A sub-agent's card may be folded in its batch's row, and that row with the finished ones: then that of the agent above it.
+    let card: Element | null = null;
+    for (let x: AgentRunInfo | undefined = a; x && !card; x = run?.agents[x.parentId ?? '']) card = el.querySelector(`[data-agent-id="${x.id}"], [data-batch~="${x.id}"]`);
+    card?.scrollIntoView({ block: 'start' });
     follow.current = atEnd(el);
     setAway(!follow.current);
   };
@@ -1594,7 +1611,7 @@ export function Chat({ id }: { id?: string }) {
               </button>
             )}
             {hasPanel && (
-              <button ref={panelBtn} type="button" className={cx('icon-btn', panel && 'on')} aria-expanded={panel} aria-controls="work-panel" aria-label={t('工作面板', 'Work panel')} title={t('工作面板：產出的檔案、背景程序、正在工作的 agent', 'Work panel: the files made, background processes, agents at work')} onClick={() => showPanel(!panel)}>
+              <button ref={panelBtn} type="button" className={cx('icon-btn', panel && 'on')} aria-expanded={panel} aria-controls={panel ? 'work-panel' : undefined} aria-label={t('工作面板', 'Work panel')} title={t('工作面板：產出的檔案、背景程序、正在工作的 agent', 'Work panel: the files made, background processes, agents at work')} onClick={() => showPanel(!panel)}>
                 <Ico i={PanelRight} size={16} />
               </button>
             )}
@@ -1714,7 +1731,8 @@ export function Chat({ id }: { id?: string }) {
               <Outputs run={run} onImage={setLightbox} />
               <DeniedActions run={run} providers={providers} />
               <OutsideChanges run={run} />
-              <Approvals run={run} providers={providers} unclaimed />
+              {/* Those no card of this message shows (an agent of another message, or one not listed). */}
+              <Approvals run={run} providers={providers} from={(id) => !run.agents[id]} />
               <WorktreeCard run={run} />
               <ContextAsk run={run} providers={providers} />
               <CompactFailedAsk run={run} providers={providers} />
@@ -1782,8 +1800,9 @@ export function Chat({ id }: { id?: string }) {
               {composer}
             </div>
           </div>
-          {panel && !isWide && <div className="side-scrim" onClick={() => showPanel(false)} />}
-          {panel && <WorkPanel run={run} items={work} providers={providers} onImage={setLightbox} onGo={showCard} onClose={() => showPanel(false)} over={!isWide} />}
+          {panel && !isWide && <div className="panel-scrim" onClick={() => showPanel(false)} />}
+          {panel && <WorkPanel run={run} items={work} providers={providers} onImage={setLightbox} onOpen={setDetail} onClose={() => showPanel(false)} over={!isWide} />}
+          {detail && <WorkDetailWindow detail={detail} runs={[...earlier, run]} providers={providers} onGo={showCard} onClose={() => setDetail(undefined)} />}
         </>
       )}
 

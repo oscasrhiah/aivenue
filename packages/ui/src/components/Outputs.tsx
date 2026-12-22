@@ -65,8 +65,8 @@ function Row({ f, onImage }: { f: OutputFile; onImage: (src: string) => void }) 
       <div className="out-head">
         <span className={cx('out-status', f.status)}>{label}</span>
         {isImg && !gone ? (
-          <button type="button" className="out-thumb-btn" onClick={() => onImage(fileUrl(f.abs))} aria-label={t(`放大 ${f.path}`, `Enlarge ${f.path}`)}>
-            <img className="out-thumb" src={fileUrl(f.abs)} alt="" />
+          <button type="button" className="out-thumb-btn" onClick={() => onImage(fileUrl(f.abs, f.mtime))} aria-label={t(`放大 ${f.path}`, `Enlarge ${f.path}`)}>
+            <img className="out-thumb" src={fileUrl(f.abs, f.mtime)} alt="" />
           </button>
         ) : null}
         <span className={cx('out-path', gone && 'gone')}>

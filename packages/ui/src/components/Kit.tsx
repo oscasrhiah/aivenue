@@ -42,6 +42,18 @@ export function tabStops(root: HTMLElement): HTMLElement[] {
   return skip.size ? stops.filter((el) => !skip.has(el)) : stops;
 }
 
+/** Tab (or Shift+Tab) moves the focus among the stops inside `el`, wherever it is now. */
+export function tabInside(el: HTMLElement, e: KeyboardEvent) {
+  e.preventDefault();
+  const list = tabStops(el);
+  const a = document.activeElement;
+  const inside = !!a && el.contains(a);
+  const at = a ? list.indexOf(a as HTMLElement) : -1;
+  const before = inside && at < 0 ? list.filter((s) => s.compareDocumentPosition(a!) & Node.DOCUMENT_POSITION_FOLLOWING).length : 0;
+  const next = tabStep(list.length, at, before, e.shiftKey, inside);
+  (next >= 0 ? list[next] : el).focus();
+}
+
 /**
  * A dialog's keyboard: the focus moves into it (onto the dialog itself, which a screen reader announces by its title,
  * or, with focus 'first', its first control after the close button; a field that focuses itself keeps it), Tab and
@@ -81,16 +93,8 @@ export function useDialogKeys(box: React.RefObject<HTMLElement | null>, onEscape
     // dialog then moves the focus itself, among the stops Tab really reaches, so it never leaves the dialog (a control
     // the browser skips is never taken for the last one).
     const onTab = (e: KeyboardEvent) => {
-      const el = box.current;
-      if (e.key !== 'Tab' || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || !el || !onTop()) return;
-      e.preventDefault();
-      const list = tabStops(el);
-      const a = document.activeElement;
-      const inside = !!a && el.contains(a);
-      const at = a ? list.indexOf(a as HTMLElement) : -1;
-      const before = inside && at < 0 ? list.filter((s) => s.compareDocumentPosition(a!) & Node.DOCUMENT_POSITION_FOLLOWING).length : 0;
-      const next = tabStep(list.length, at, before, e.shiftKey, inside);
-      (next >= 0 ? list[next] : el).focus();
+      if (e.key !== 'Tab' || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || !box.current || !onTop()) return;
+      tabInside(box.current, e);
     };
     document.addEventListener('keydown', onEsc, true);
     window.addEventListener('keydown', onTab);

@@ -164,13 +164,15 @@ export function searchRecords(run: WorkflowRun, eventsOf: (agentId: string) => A
     const n = score(text);
     if (n) found.push({ hit: { ...hit, text: snippet(text, words.find((w) => text.toLowerCase().includes(w)) ?? needle) }, words: n, boost, ts });
   };
-  const agentOk = (a: AgentRunInfo) => (!q.role || a.role === q.role) && (!q.agentId || a.id === q.agentId) && (!q.stage || a.stage === q.stage) && (!q.round || a.round === q.round);
+  // One that answered in a role's place counts as that role.
+  const roleOf = (a: AgentRunInfo) => a.answersAs ?? a.role;
+  const agentOk = (a: AgentRunInfo) => (!q.role || roleOf(a) === q.role) && (!q.agentId || a.id === q.agentId) && (!q.stage || a.stage === q.stage) && (!q.round || a.round === q.round);
   for (const a of Object.values(run.agents)) {
     if (!agentOk(a)) continue;
     for (const e of eventsOf(a.id)) {
       if (!['tool', 'message', 'error', 'info'].includes(e.kind)) continue;
       const text = e.kind === 'tool' ? `${e.tool?.name ?? ''} ${e.tool?.title ?? ''}\n${e.tool?.input ?? ''}\n${e.tool?.output ?? ''}` : (e.text ?? '');
-      if (text) add({ agentId: a.id, role: a.role, stage: a.stage, round: a.round, seq: e.seq, kind: e.kind === 'tool' ? `tool:${e.tool?.name ?? ''}` : e.kind }, text, e.kind === 'message' ? 1 : 0, e.ts);
+      if (text) add({ agentId: a.id, role: roleOf(a), stage: a.stage, round: a.round, seq: e.seq, kind: e.kind === 'tool' ? `tool:${e.tool?.name ?? ''}` : e.kind }, text, e.kind === 'message' ? 1 : 0, e.ts);
     }
   }
   for (const n of run.notes ?? []) {
@@ -180,7 +182,7 @@ export function searchRecords(run: WorkflowRun, eventsOf: (agentId: string) => A
   }
   for (const m of run.messages ?? []) {
     const a = run.agents[m.from];
-    if (a && agentOk(a)) add({ agentId: m.from, role: a.answersAs ?? a.role, stage: a.stage, round: a.round, kind: `message:${m.replyTo ? 'answer' : m.kind}` }, m.text, 2, m.ts);
+    if (a && agentOk(a)) add({ agentId: m.from, role: roleOf(a), stage: a.stage, round: a.round, kind: `message:${m.replyTo ? 'answer' : m.kind}` }, m.text, 2, m.ts);
   }
   for (const [key, st] of Object.entries(run.stages)) {
     if (!st || (q.stage && q.stage !== key)) continue;

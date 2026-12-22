@@ -326,15 +326,11 @@ export function SafetySection({ permission, isolation, providers, roleProviders,
   );
 }
 
-/** Pending approvals ("ask" level) for a run. */
-/**
- * Actions waiting for the user's approval. With `agentId`: that agent's, shown in its card beside its work; with
- * `unclaimed`: those no card of this message shows (an agent of another message, or one not listed).
- */
-export function Approvals({ run, providers, agentId, unclaimed }: { run: WorkflowRun; providers: ProviderInfo[]; agentId?: string; unclaimed?: boolean }) {
+/** Actions waiting for the user's approval ("ask" level), those of the agents `from` accepts. */
+export function Approvals({ run, providers, from }: { run: WorkflowRun; providers: ProviderInfo[]; from: (agentId: string) => boolean }) {
   const t = useT();
   const [open, setOpen] = useState<string>();
-  const list = (run.approvals ?? []).filter((a) => (agentId ? a.agentId === agentId : unclaimed ? !run.agents[a.agentId] : true));
+  const list = (run.approvals ?? []).filter((a) => from(a.agentId));
   if (!list.length) return null;
   const decide = (approvalId: string, decision: 'allow' | 'always' | 'deny') => hub.call('workflows.approve', { id: run.id, approvalId, decision }).catch(() => undefined);
   return (

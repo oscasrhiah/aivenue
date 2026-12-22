@@ -49,6 +49,31 @@ test('匯出頁：你的訊息、agent 的角色與模型、說的話、工具�
   assert.ok(masked >= 3);
 });
 
+test('匯出頁：agent 收到的訊息全文放在它讀到的地方（金鑰遮罩），沒讀到的會註明；代為回答的回合列出完整問題', () => {
+  const long = `${'背景說明。'.repeat(200)}真正的問題在這裡`;
+  const { html: h } = runReportHtml(
+    {
+      ...run,
+      agents: {
+        a1: run.agents.a1,
+        s1: { id: 's1', role: 'subagent', provider: 'codex', status: 'completed', depth: 1, task: '寫 API', startedAt: 2, endedAt: 9, finalText: '好了' },
+        q1: { id: 'q1', role: 'advisor', answersAs: 'planner', provider: 'codex', status: 'completed', depth: 1, task: long.slice(0, 400), brief: long, startedAt: 3, endedAt: 9, finalText: '3001' },
+      },
+      messages: [
+        { id: 'm1', from: 'a1', to: 's1', kind: 'task', text: `${'x'.repeat(700)} 只改 API，不要動 UI，金鑰 sk-abcdefghijklmnopqrstuv`, ts: 2, readAt: 3 },
+        { id: 'm2', from: 'a1', to: 's1', kind: 'note', text: '太晚了', ts: 9 },
+        { id: 'm3', from: 'a1', to: 'q1', kind: 'question', text: long, ts: 3, readAt: 3 },
+      ],
+    },
+    (id) => (id === 's1' ? [{ seq: 1, ts: 2, kind: 'message', text: '先看路由' }, { seq: 2, ts: 4, kind: 'message', text: '改完了' }] : []),
+  );
+  assert.ok(!h.includes('sk-abcdefghijklmnopqrstuv'));
+  const at = ['先看路由', '只改 API，不要動 UI', '改完了', '太晚了'].map((s) => h.indexOf(s));
+  assert.ok(at[0] > 0 && at.every((x, i) => !i || x > at[i - 1]), at.join());
+  assert.equal(h.match(/沒有讀到|never read/g).length, 1);
+  assert.equal(h.split('真正的問題在這裡').length, 2);
+});
+
 test('匯出成 PDF：用無頭瀏覽器印出，金鑰遮罩，暫存的 HTML 會刪掉', { skip: !findBrowser() && 'no Chromium-based browser' }, async () => {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-pdf-'));
   const r = await exportRunPdf(data, run, (id) => events[id] ?? []);

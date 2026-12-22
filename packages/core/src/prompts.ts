@@ -7,7 +7,7 @@ import { flowModeOf } from './flowMode';
 const LANG = 'Write all human-readable text (plans, summaries, issue descriptions) in the same language as the GOAL.';
 /** The result card shows the summary or the last reply as it is: one written for the workflow is noise to the user. */
 const FOR_USER =
-  'WRITE FOR THE USER: they read your summary and your last reply as the result. Start with the answer, or with what is different for them now, in plain words; then what you checked, and anything that failed or is unfinished. If the GOAL only asks something, just answer it: do not explain that there was nothing to implement. Leave out workflow terms (GOAL, plan state, shared notes, names of roles, skills or levels).';
+  'WRITE FOR THE USER: they read your summary and your last reply as the result. Start with the answer, or with what is different for them now, in plain words; then what you checked, and anything that failed or is unfinished. Leave out workflow terms (GOAL, plan state, shared notes, names of roles, skills or levels).';
 const SHOT = 'If the work has a visible UI (web page, HTML file, app screen), check it with the Aivenue tool `capture_screenshot` {target: URL or HTML file path, width? (390 = phone), full_page?}; the user sees the screenshot in the conversation.';
 
 const FALLBACK = (tool: string, shape: string) =>
@@ -187,7 +187,7 @@ export function implementPrompt(cfg: WorkflowConfig, plan: PlanDoc | undefined, 
     goalBlock(plan?.goal),
     plan?.goal ? 'Measure the metrics yourself before you submit, and say in your summary what you measured.' : '',
     '',
-    'When finished, call the Aivenue tool `submit_work` with a summary: what you changed and how you verified it, or the answer if the GOAL only asked something.',
+    'When finished, call the Aivenue tool `submit_work` with a summary: what you changed and how you verified it, or, if the GOAL only asked something, just the answer (do not explain that there was nothing to implement).',
     FALLBACK('submit_work', WORK_SHAPE),
   ].join('\n');
 }
@@ -790,9 +790,12 @@ export function answerMorePrompt(asker: AgentRole, question: string, userSaid: s
   return `${userSaid.length ? `THE USER SAID SINCE:\n${userSaid.map((t) => `- ${t}`).join('\n')}\n\n` : ''}ANOTHER QUESTION from the ${roleName(asker).toUpperCase()}, to answer the same way:\n${question}`;
 }
 
-/** Messages that reached a sub-agent after its last tool call: it goes on in its own conversation with only these. */
-export function lateMailPrompt(mail: string): string {
-  return `${mail}\n\nThey came after you had finished. Deal with them now; your report stands, so reply only with what is new, to be added to it.`;
+/** Messages that reached an agent whose turn had ended (it finished, or waits for `jobs`): it goes on in its own conversation with only these. */
+export function lateMailPrompt(mail: string, jobs: string[] = []): string {
+  const what = jobs.length
+    ? `They came while you wait for ${jobs.join(', ')}. Deal with them now. If you still need that job, end your turn again without submitting: this conversation goes on when it ends.`
+    : 'They came after you had finished. Deal with them now; your report stands, so reply only with what is new, to be added to it.';
+  return `${mail}\n\n${what} Your reply also goes to whoever asked, for a question you did not answer with a message.`;
 }
 
 export function nudgePrompt(tool: 'submit_plan' | 'submit_review' | 'submit_work' | 'submit_verification' | 'submit_ruling'): string {

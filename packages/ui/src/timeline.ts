@@ -355,14 +355,19 @@ export function roundOf(run: WorkflowRun, a: AgentRunInfo): Round | undefined {
 
 /**
  * No file change was seen in the whole run: a question answered, something looked up. False when that is not known (the
- * folder was not compared, or the comparison was cut short).
+ * folder was not compared, or only in part; a run that went on after a stop may list only what came after it), and when
+ * it did something else: an action outside, a process it started.
  */
 export function nothingChanged(run: WorkflowRun): boolean {
   return (
     !!run.outputs &&
     !run.outputs.length &&
     !run.outputsTruncated &&
+    !run.outputsPartial &&
+    !run.resumes &&
     !run.outsideChanges?.length &&
+    !run.sideEffects?.some((e) => run.agents[e.agentId]) &&
+    !run.processes?.length &&
     Object.values(run.agents).every((a) => !a.stats.filesChanged.length && !a.stats.filesMaybeChanged?.length)
   );
 }
@@ -415,7 +420,7 @@ export function turnSummary(t: Tr, run: WorkflowRun, a: AgentRunInfo): string[] 
       head = round?.submission ? (idle ? t('已回覆', 'Answered') : t('實作完成', 'Implemented')) : '';
       const c = checkCounts(round);
       // Every check once: passed and failed side by side (a pass is not hidden behind a failure, nor the reverse).
-      if (c) extra.push(c.passed || c.failed ? [c.passed ? t(`檢查通過 ${c.passed} 項`, `${c.passed} check(s) passed`) : '', c.failed ? t(`檢查失敗 ${c.failed} 項`, `${c.failed} check(s) failed`) : ''].filter(Boolean).join(t('、', ', ')) : c.all ? t('檢查要看輸出', 'checks: read the output') : idle ? t('沒有檔案改動', 'no file changed') : t('尚未執行檢查', 'no check run'));
+      if (c) extra.push(c.passed || c.failed ? [c.passed ? t(`檢查通過 ${c.passed} 項`, `${c.passed} check(s) passed`) : '', c.failed ? t(`檢查失敗 ${c.failed} 項`, `${c.failed} check(s) failed`) : ''].filter(Boolean).join(t('、', ', ')) : c.all ? t('檢查要看輸出', 'checks: read the output') : idle ? t('資料夾沒有改動', 'nothing changed in the working folder') : t('尚未執行檢查', 'no check run'));
       break;
     }
     case 'verifier': {
@@ -584,7 +589,7 @@ export interface VerificationState {
 export function noCheckRun(t: Tr, run: WorkflowRun): VerificationState {
   const label = t('尚未執行檢查', 'No check run');
   return nothingChanged(run)
-    ? { kind: 'not_run', cls: 'muted', label, detail: t('沒有檔案改動，內容是 agent 自述', "No file changed; the content is the agent's own account") }
+    ? { kind: 'not_run', cls: 'muted', label, detail: t('工作資料夾沒有改動，也沒看到任何檢查執行；內容是 agent 自述', "Nothing changed in the working folder, and no check was seen running; the content is the agent's own account") }
     : { kind: 'not_run', cls: 'warn', label, detail: t('沒看到任何檢查執行，結果裡的「通過」是 agent 自述', 'No check was seen running; any "passed" in the result is the agent\'s own account') };
 }
 
@@ -736,37 +741,55 @@ export function errorPreview(out: string | undefined, max = 3): string[] {
 
 export const isLive = (a: AgentRunInfo) => a.status === 'running' || a.status === 'queued' || a.status === 'paused';
 
-/** What a working agent does now, in a line: what it waits for, else its latest action. */
+/** What a working agent does now, in a line: what it waits for (your OK first), else its latest action. */
 export const doingNow = (t: Tr, run: WorkflowRun, a: AgentRunInfo): string =>
-  run.status === 'paused' ? t('已暫停', 'paused') : (a.waiting ?? a.activity?.replace(/^\S+\s/, '') ?? t('正在處理', 'working')).slice(0, 160);
+  a.status === 'paused' && run.pending?.question ? waitWord(t, 'question') : run.status === 'paused' || a.status === 'paused' ? t('已暫停', 'paused') : run.approvals?.some((x) => x.agentId === a.id) ? waitWord(t, 'approval') : (a.waiting ?? a.activity?.replace(/^\S+\s/, '') ?? t('正在處理', 'working')).slice(0, 160);
 
 export const procAlive = (p: TrackedProcess) => p.alive !== false && !p.endedAt;
 
-/** A file of the work panel. `edited`: an agent still at work changed it; the folder is compared when its turn ends. */
-export type WorkFile = Omit<OutputFile, 'status' | 'size'> & { status: OutputFile['status'] | 'edited'; size?: number };
+/**
+ * A file of the work panel. `edited`: an agent still at work changed it; the folder is compared when its turn ends.
+ * `folder`: the working folder it is in, when that is not the last message's.
+ */
+export type WorkFile = Omit<OutputFile, 'status' | 'size'> & { status: OutputFile['status'] | 'edited'; size?: number; folder?: string };
 
 /**
  * The files a conversation made (its messages oldest first), each once as it is now: one made in a message and changed
- * in a later one is still new, one made and deleted again is gone. First those an agent is changing right now.
+ * in a later one is still new, one made and deleted again is gone. First those an agent is changing right now. A row for
+ * many files of a folder stands for itself: which files they are is not known, so it cancels no other.
  */
 export function workFiles(runs: WorkflowRun[]): WorkFile[] {
   const files = new Map<string, WorkFile>();
+  // Files that were not there before the conversation.
+  const made = new Set<string>();
+  const last = fullPath('.', runs[runs.length - 1].config.cwd);
   for (const run of runs) {
+    // An isolated copy that was discarded, or lives on only as a branch: its files are nowhere to open.
+    if (run.worktree?.state === 'discarded' || run.worktree?.state === 'kept') continue;
     const cwd = run.config.cwd;
+    const folder = fullPath('.', cwd) === last ? undefined : cwd;
+    const own = new Set<string>();
     for (const o of run.outputs ?? []) {
-      const key = fullPath(o.abs, cwd)!;
-      const isNew = files.get(key)?.status === 'added';
-      if (isNew && o.status === 'deleted') files.delete(key);
-      else files.set(key, isNew ? { ...o, status: 'added' } : o);
+      const key = `${o.count ? `${o.status} ` : ''}${fullPath(o.abs, cwd)}`;
+      const before = files.get(key);
+      own.add(key);
+      if (o.count) {
+        const more = o.status === 'added' ? before : undefined;
+        files.set(key, { ...o, folder, count: o.count + (more?.count ?? 0), size: o.size + (more?.size ?? 0) });
+        continue;
+      }
+      if (o.status === 'added' && !before) made.add(key);
+      if (o.status === 'deleted' && made.has(key)) files.delete(key);
+      else files.set(key, { ...o, folder, status: made.has(key) ? 'added' : o.status === 'added' ? 'modified' : o.status });
     }
     const root = `${fullPath('.', cwd)}/`;
     for (const a of Object.values(run.agents).filter(isLive))
       for (const f of a.stats.filesChanged) {
         const key = fullPath(f, cwd);
         // Only in the working folder: what the comparison covers.
-        if (!key?.startsWith(root) || files.has(key)) continue;
+        if (!key?.startsWith(root) || own.has(key)) continue;
         const rel = fullPath(f, undefined) ? f.replace(/\\/g, '/').slice(root.length) : f;
-        files.set(key, { path: rel, abs: `${cwd.replace(/[\\/]+$/, '')}/${rel}`, status: 'edited' });
+        files.set(key, { path: rel, abs: `${cwd.replace(/[\\/]+$/, '')}/${rel}`, folder, status: 'edited' });
       }
   }
   const order = { edited: 0, added: 1, modified: 2, deleted: 3 };
@@ -775,7 +798,8 @@ export function workFiles(runs: WorkflowRun[]): WorkFile[] {
 
 /**
  * What the work panel lists for a conversation (its messages oldest first). `any`: there is more to see than the main
- * agent at work, which the chat itself shows.
+ * agent at work, which the chat itself shows. `outside`: files agents changed outside the working folder, which the
+ * list does not have; `cut`: a folder had more files than were compared.
  */
 export function workItems(runs: WorkflowRun[]) {
   const run = runs[runs.length - 1];
@@ -786,7 +810,15 @@ export function workItems(runs: WorkflowRun[]) {
   const agents = Object.values(run.agents)
     .filter((a) => a.role !== 'test' && !a.closed && (isLive(a) || a.parentId))
     .sort((a, b) => Number(isLive(b)) - Number(isLive(a)) || (a.startedAt ?? 0) - (b.startedAt ?? 0));
-  return { files, procs, waits, agents, any: files.length + procs.length + waits.length > 0 || agents.some((a) => a.parentId) };
+  const outside = new Set<string>();
+  for (const r of runs) {
+    const root = `${fullPath('.', r.config.cwd)}/`;
+    for (const f of [...(r.outsideChanges ?? []), ...Object.values(r.agents).flatMap((a) => a.stats.filesChanged)]) {
+      const p = fullPath(f, r.config.cwd)!;
+      if (!p.startsWith(root)) outside.add(p);
+    }
+  }
+  return { files, procs, waits, agents, outside: outside.size, cut: runs.some((r) => r.outputsTruncated), any: files.length + procs.length + waits.length > 0 || agents.some((a) => a.parentId) };
 }
 
 /**

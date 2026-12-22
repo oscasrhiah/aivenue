@@ -162,6 +162,12 @@ export function duration(t: T, from?: number, to?: number, min = 10): string {
   return m % 60 ? t(`${h} 小時 ${m % 60} 分`, `${h}h ${m % 60}m`) : t(`${h} 小時`, `${h}h`);
 }
 
+/**
+ * Where a turn's time runs to: now while it works or waits; else when it ended — or, when that was not recorded (a run
+ * interrupted by a restart), when the workflow did. A turn that is over never keeps counting.
+ */
+export const turnEnd = (run: WorkflowRun, a: AgentRunInfo) => (a.status === 'running' || a.status === 'queued' || a.status === 'paused' ? undefined : (a.endedAt ?? run.endedAt ?? run.updatedAt));
+
 /** Compact elapsed time like 1:05 or 12s. */
 export function elapsed(from?: number, to?: number): string {
   if (!from) return '';

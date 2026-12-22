@@ -188,13 +188,15 @@ export function Status({ t, agent, small }: { t: T; agent: AgentRunInfo; small?:
   );
 }
 
+/** What a helper came back with, in one line (or why it failed). A stopped agent's error is only the abort marker (已停止 / older 已取消), which the status already says. */
+export const cameBack = (a: AgentRunInfo, max = 80) =>
+  a.status === 'failed' || a.status === 'cancelled' ? (a.error && !(a.status === 'cancelled' && ABORT_MARK.test(a.error)) ? firstLine(a.error, max) : '') : firstLine(a.finalText, max);
+
 function Node({ t, agent, providers, onOpen }: { t: T; agent: AgentRunInfo; providers: ProviderInfo[]; onOpen: () => void }) {
   const tokens = tokensOf(agent);
   const main = agent.role !== 'subagent' && agent.role !== 'advisor';
   const files = agent.stats.filesChanged.length;
-  // What a helper came back with, in one line (or why it failed).
-  // A stopped agent's error is only the abort marker (已停止 / older 已取消), which the status already says.
-  const outcome = main || isLive(agent) ? '' : agent.status === 'failed' || agent.status === 'cancelled' ? (agent.error && !(agent.status === 'cancelled' && ABORT_MARK.test(agent.error)) ? firstLine(agent.error, 80) : '') : firstLine(agent.finalText, 80);
+  const outcome = main || isLive(agent) ? '' : cameBack(agent);
   return (
     <button className={cx('am-node', roleTone(agent.role), main && 'am-root', isLive(agent) && 'live')} data-am-id={agent.id} onClick={onOpen} title={agent.brief ?? agent.task}>
       <div className="am-node-title">
