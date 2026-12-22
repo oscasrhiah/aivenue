@@ -532,6 +532,22 @@ const provider = (id, name, spec) => ({ spec: { id, name, ...spec }, installed: 
 const PROVIDERS = [provider('claude', 'Claude Code'), provider('codex', 'Codex', { approvals: { type: 'fallback', zh: 'Codex 無法逐項詢問', en: '' } })];
 /** The folded sections: name, value (as read out), and + when open. */
 const ROWS = "[...document.querySelectorAll('.wf-modal .sect-toggle')].map((b) => (b.getAttribute('aria-expanded') === 'true' ? '+' : '') + b.querySelector('span').textContent + '：' + b.querySelector('.sect-value').textContent)";
+test('計畫寫到一半選了不寫計畫的流程：還在寫的那一列留在進度面板，寫完後是完成；沒有開始過的審查計畫不列；沒有跑過的計畫也不列', onPage, async () => {
+  const planner = { id: 'p1', workflowId: 'a', role: 'planner', provider: 'codex', stage: 'plan', round: 1, depth: 0, status: 'running', task: '', startedAt: NOW, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] } };
+  const run = chat('a', 'a', { run: { ...LIVE, agents: { p1: planner }, stages: { plan: { status: 'running', rounds: [{ n: 1, authorAgentId: 'p1' }] }, implement: { status: 'pending', rounds: [] } } } });
+  Object.assign(run.config, { plan: { ...stage, enabled: false, reviewer: { provider: 'claude' } }, implement: { ...stage, reviewer: { provider: 'claude' } }, flow: 'standard' });
+  const p = await open({ runs: [run], providers: PROVIDERS }, { hash: '#/run/a' });
+  const rows = "[...document.querySelectorAll('.pp-item')].map((e) => e.classList[1] + ' ' + e.querySelector('.pp-label').textContent).join()";
+  assert.equal(await p.until(rows), 'active 撰寫計畫,pending 實作,pending 審查程式碼');
+  await p.at("window.show('a', { agents: { p1: { ...window.hub.runs[0].agents.p1, status: 'completed' } }, stages: { plan: { status: 'approved', rounds: [{ n: 1, authorAgentId: 'p1', submission: { summary: 'x' } }] }, implement: { status: 'running', rounds: [] } } })");
+  await p.until(`${rows} === 'done 撰寫計畫,pending 實作,pending 審查程式碼'`);
+  // Its review was at work when the flow was changed: that row stays too.
+  await p.at("window.show('a', { agents: { r1: { ...window.hub.runs[0].agents.p1, id: 'r1', role: 'plan_reviewer', status: 'running' } }, stages: { plan: { status: 'running', rounds: [{ n: 1, authorAgentId: 'p1', submission: { summary: 'x' } }] }, implement: { status: 'pending', rounds: [] } } })");
+  await p.until(`${rows} === 'done 撰寫計畫,active 審查計畫,pending 實作,pending 審查程式碼'`);
+  await p.at("window.show('a', { agents: {}, stages: { plan: { status: 'pending', rounds: [] }, implement: { status: 'running', rounds: [] } } })");
+  await p.until(`${rows} === 'pending 實作,pending 審查程式碼'`);
+});
+
 const row = (name) => `[...document.querySelectorAll('.wf-modal .sect-fold')].find((s) => s.querySelector('.sect-toggle span').textContent === '${name}')`;
 
 test('工作流設定有八段先收成一行，寫出目前的值，和預設不同的有標示；用鍵盤展開；子 agent 的開關收著也能用；打開過的下次還開著；其他段照舊攤開', onPage, async () => {

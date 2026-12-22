@@ -28,7 +28,8 @@ function buildItems(run: WorkflowRun, providers: ProviderInfo[], t: ReturnType<t
   for (const key of ['plan', 'implement'] as StageKey[]) {
     const cfg = run.config[key];
     const st = run.stages[key];
-    if (!cfg.enabled || st.status === 'skipped') continue;
+    // (Switched off while it ran, 「標準」 picked meanwhile: what ran stays in the list.)
+    if (st.status === 'skipped' || (!cfg.enabled && !st.rounds.length)) continue;
     const [authorRole, reviewerRole] = STAGE_ROLES[key];
     const round = st.rounds[st.rounds.length - 1];
     const roundMeta = st.rounds.length > 1 ? t(`第 ${st.rounds.length} 輪`, `round ${st.rounds.length}`) : undefined;
@@ -82,7 +83,7 @@ function buildItems(run: WorkflowRun, providers: ProviderInfo[], t: ReturnType<t
           sub: true,
           state: stepState(s, st.status, ended),
         });
-    if (cfg.reviewer)
+    if (cfg.reviewer && (cfg.enabled || agents.some((a) => a.stage === key && a.role === reviewerRole)))
       items.push({
         key: `${key}-review`,
         label: key === 'plan' ? t('審查計畫', 'Review the plan') : t('審查程式碼', 'Review the code'),
