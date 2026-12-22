@@ -60,6 +60,11 @@
 | 可安裝的能力包 | Skill | skill(s) | 技能 | 能力頁、卡片、活動紀錄 |
 | 一次工作的回合 | 回合（agent 跑一次）；輪（審查來回、階段輪次） | turn / round | 用「輪」指 agent 的一次回合 | 卡片、活動紀錄 |
 | 花的時間 | 耗時 | took / time | 用時 | 活動紀錄、分工圖、成本 |
+| agent 之間用 send_message 說的話 | agent 訊息（誰對誰：問、回答、告訴、交接給） | Agent messages | agent 對話、agent 聊天 | 卡片、工作面板 |
+| 訊息沒有下文 | 等待回覆／沒有回覆／對方沒有讀到 | waiting for an answer / no answer / never read | 未讀 | agent 訊息 |
+| 角色停下後替它回答問題的回合 | 計畫者回答、程式碼審查者回答…（人＋回答） | Answering as the planner / … | 顧問（指這種回合時） | 卡片、分工圖、成本 |
+| 對話右側的面板（桌面版） | 工作面板（各區：檔案、背景程序、agent、agent 訊息） | Work panel | 側欄（指左邊的對話清單） | 對話標題列、README |
+| 沒有改動檔案的工作流 | 已回覆 · 沒有檔案改動 | Answered · no file changed | 已實作，但沒有執行任何檢查（指這種情況時） | 卡片的一行結果 |
 | 立刻套用新設定 | 立即重新派發（按鈕名） | Re-dispatch now | 立即套用（重新派發） | 工作流設定、卡片提醒 |
 | GitHub 的合併請求 | PR | PR | Pull Request（中文介面） | GitHub 卡片 |
 | VS Code 的外掛 | 擴充功能 | extension | 插件 | 供應商、README |

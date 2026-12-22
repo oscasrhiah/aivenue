@@ -455,7 +455,27 @@ Aivenue 會把它實際看到 agent 執行的檢查（測試、建置、型別�
   重跑和換一家都會通知上層 agent 改收新的結果，新的嘗試接在原批次下。主要角色也能 ↻ 重新派發。
 - **看得懂的子 agent**：每個子 agent 都有簡短標題（派出時給的，或從任務中自動抓出真正的指令）。分工圖 卡片顯示唯讀或可寫入、改了幾個檔、一行結果摘要；任務全文完整保存，可以展開。
 - **失敗與停滯會通知上層**：子 agent 失敗、被停止或 10 分鐘沒有動靜時，上層 agent 在下一次工具結果收到通知，自己決定重試（帶 `retry_of`）、調整任務或換一家；上層交出結果之前，每個子 agent 都必須已完成、已停止或已交接（`stop_subagent {handoff}`）。這些通知記在工作流紀錄，不會在對話裡另外印一行。
+- **agent 之間的訊息**：每個 agent 都能用 `list_agents` 看到其他 agent 是誰、誰派出的、現在在做什麼，並用 `send_message` 提問、告知或交接工作。只有工作上有關係的才能互傳：
+
+  | 誰 | 可以找誰 | 怎麼送達 |
+  |---|---|---|
+  | 實作者 | 計畫者、計畫審查者、程式碼審查者（只能提問） | 這些角色當時沒有在工作，Aivenue 用它原本的供應商和模型開一個簡短的唯讀回合回答（卡片標題「計畫者回答」），一個工作流最多 10 次 |
+  | 派出子 agent 的 agent | 自己派出的子 agent | 對方在下一次工具結果裡收到 |
+  | 子 agent | 派出它的 agent、同一個 agent 派出的其他子 agent | 同上；子 agent 之間還能交接自己的一部分工作 |
+
+  只送新訊息，不重送前面的內容。訊息只是資訊，不能核准動作或放寬權限。卡片上的「agent 訊息」列出誰對誰說了什麼，並標出沒有回覆、對方沒有讀到的訊息。
 - **分工圖**：標題列的「分工圖」按鈕會開啟所有 agent 的樹狀圖：誰派出誰、哪一家哪個模型、花了多久、用了多少 token、現在正在做什麼。點任何一個 agent 可看任務、token 明細（輸入／快取／輸出）、結果全文、改動的檔案與完整處理過程。
+
+### 工作面板（桌面版）
+
+對話右側的面板，隨時看這段對話產出了什麼、後面還有什麼在跑：
+
+- **檔案**：新增、修改、刪除的檔案，和 agent 正在編輯的檔案。點一下預覽內容，也可以開啟檔案或所在資料夾；圖片直接放大。
+- **背景程序**：執行中的程序（進度、花了多久）、等待中的條件，以及已經結束的程序。
+- **agent**：正在工作的 agent 各自在做什麼，和這則訊息派出的子 agent 帶回什麼。
+- **agent 訊息**：誰對誰說了什麼。
+
+有東西可看時會自己出現；用標題列右邊的按鈕開關過之後，就照你的選擇。視窗較窄（1100px 以下）時不會自己出現，按了才從右側蓋在對話上，按 Esc 收起。VS Code 擴充功能沒有這個面板。
 
 ### 顧問模式
 
@@ -777,8 +797,8 @@ packages/
   core/     引擎：供應商 adapter、事件解析、撰寫↔審查迴圈、子 agent、用量統計、GitHub 整合、
             Hub（HTTP + WebSocket，只在 127.0.0.1）
   bridge/   MCP 橋接程式（stdio）：每個 agent CLI 啟動時都會掛上，提供 submit_plan / submit_review /
-            submit_work / report_progress / spawn_subagent / wait_subagent / list_providers /
-            capture_screenshot / read_context / post_note / ask_advisor / confirm_external_action
+            submit_work / report_progress / spawn_subagent / wait_subagent / list_agents /
+            send_message / list_providers / capture_screenshot / read_context / post_note / ask_advisor / confirm_external_action
   ui/       React 介面（聊天式對話、角色設定、設定頁），Vite 建置
   desktop/  Electron 外殼（Windows 與 Linux），linux/ 內有 install.sh / uninstall.sh
   vscode/   VS Code 擴充功能外殼（Webview），自帶完整引擎
