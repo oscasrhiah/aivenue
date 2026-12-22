@@ -3929,7 +3929,7 @@ export class Orchestrator {
       this.aborts.delete(run.id);
       this.touch(run);
       // (Also while Aivenue closes, unless that stopped it: it goes on after the next start.)
-      this.saveNow(run, !run.stoppedAt);
+      this.saveNow(run, this.closing && !run.stoppedAt);
       this.quotaAtEnd(run);
       // Only a stopped one can go on from here (the list is up to 5 MB in a folder of many files).
       if (run.status !== 'cancelled') fs.rm(this.startList(run), { force: true }, () => undefined);
