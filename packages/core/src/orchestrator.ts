@@ -2098,36 +2098,59 @@ export class Orchestrator {
     this.decisionWaiters.get(id)?.({ optionId, text: text?.trim() || undefined });
   }
 
-  async delete(id: string): Promise<void> {
-    const run = this.runs.get(id);
-    if (!run && !this.d.store.damaged.has(id)) return;
-    if (run && (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human')) throw new Error(L('請先停止這個工作流', 'Stop this workflow first'));
-    this.assertCopyFree(id);
-    this.runs.delete(id);
-    // An isolated copy never applied, kept or discarded goes with it: nothing else would lead to it any more. (The run
-    // is out of the list by now: nobody can go on with it, or apply the copy, while it is being removed.)
-    const wt = run?.worktree;
-    if (run && wt?.state === 'active') {
-      try {
-        // Stopped just now: its last steps still save it.
-        await this.executions.get(id);
-        await this.closeClis(run);
-        await removeWorktree(wt);
-      } catch (e) {
-        this.runs.set(id, run);
-        this.d.push({ topic: 'workflows', data: this.summaries() });
-        const why = (e as NodeJS.ErrnoException).code ?? (e as Error).message;
-        throw new Error(L(`它的隔離副本刪不掉（${why}），可能有程式還在使用。關閉那個程式，或自己刪除這個資料夾，再刪除一次對話：${wt.path}`, `Its isolated copy could not be removed (${why}); a program may still be using it. Close that program, or delete this folder yourself, then delete the chat again: ${wt.path}`));
+  /**
+   * Deletes a conversation: all these messages of it, or none. First what can refuse is checked, then what can fail is
+   * removed (the isolated copies), and only then the records. When something fails, every message is still there.
+   */
+  async delete(ids: string | string[]): Promise<void> {
+    const all = [ids].flat().filter((id) => this.runs.has(id) || this.d.store.damaged.has(id));
+    if (!all.length) return;
+    const runs = all.flatMap((id) => this.runs.get(id) ?? []);
+    if (runs.some((r) => LIVE.has(r.status))) throw new Error(L('請先停止這個工作流', 'Stop this workflow first'));
+    for (const id of all) this.assertCopyFree(id);
+    // Out of the list from here on: nobody can go on with them, or apply a copy that is being removed. Their background
+    // processes stay registered: a CLI that served them leaves those alone when it is closed.
+    for (const r of runs) this.runs.delete(r.id);
+    const processes = runs.flatMap(unended);
+    this.keptRunning.push(...processes);
+    try {
+      // Stopped just now, they still finish up (what they changed is being kept), and save themselves.
+      await Promise.allSettled(runs.map((r) => this.executions.get(r.id)));
+      for (const r of runs) await this.removeCopy(r);
+      await this.d.store.delete(all).catch((e: NodeJS.ErrnoException) => {
+        const dir = e.path ?? this.d.store.dirOf(all[0]);
+        throw new Error(L(`紀錄刪不掉，可能有檔案正被其他程式開著。紀錄都還在；關閉那個程式，再刪除一次對話：${dir}`, `The records could not be deleted: another program may have a file of them open. They are all still there; close that program, then delete the chat again: ${dir}`));
+      });
+    } catch (e) {
+      this.keptRunning = this.keptRunning.filter((pid) => !processes.includes(pid));
+      for (const r of runs) {
+        this.runs.set(r.id, r);
+        this.touch(r, r.updatedAt);
       }
+      this.d.push({ topic: 'workflows', data: this.summaries() });
+      throw e;
     }
-    if (run) this.keptRunning.push(...unended(run));
-    // Stopped just now, it still finishes up (what it changed is being kept): its records go after that.
-    const ending = this.executions.get(id);
-    if (ending) await ending.catch(() => undefined);
-    this.d.store.delete(id);
-    // Every window: the list, and a page open on this workflow (it shows it was deleted).
-    this.d.push({ topic: 'deleted', data: { id } });
+    // Every window: the list, and a page open on one of them (it shows it was deleted).
+    for (const id of all) this.d.push({ topic: 'deleted', data: { id } });
     this.d.push({ topic: 'workflows', data: this.summaries() });
+  }
+
+  /** An isolated copy never applied, kept or discarded goes with its conversation: nothing else would lead to it any more. */
+  private async removeCopy(run: WorkflowRun) {
+    const wt = run.worktree;
+    if (wt?.state !== 'active') return;
+    try {
+      await this.closeClis(run);
+      await removeWorktree(wt);
+    } catch (e) {
+      const why = (e as NodeJS.ErrnoException).code ?? (e as Error).message;
+      throw new Error(L(`它的隔離副本刪不掉（${why}），可能有程式還在使用。關閉那個程式，或自己刪除這個資料夾，再刪除一次對話：${wt.path}`, `Its isolated copy could not be removed (${why}); a program may still be using it. Close that program, or delete this folder yourself, then delete the chat again: ${wt.path}`));
+    }
+    // (Seen only when the deletion fails after this.)
+    const note = L('已捨棄隔離副本', 'Isolated copy discarded');
+    run.worktree = { ...wt, state: 'discarded', note };
+    run.config.cwd = wt.origCwd;
+    this.log(run, note, 'info', true);
   }
 
   /**

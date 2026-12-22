@@ -21,6 +21,9 @@ const OP_RESULT_MAX = 16 * 1024;
 /** Run and agent ids are used as folder and file names. */
 const SAFE_ID = /^[A-Za-z0-9][\w-]{0,79}$/;
 
+/** A record's folder on its way out (delete): no valid id, so it is never opened as a workflow. */
+const GONE = '.deleted-';
+
 const isInside = (parent: string, child: string) => {
   const rel = path.relative(path.resolve(parent), path.resolve(child));
   return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);
@@ -164,6 +167,8 @@ export class RunStore {
     const out: WorkflowRun[] = [];
     for (const id of fs.readdirSync(this.runsDir)) {
       try {
+        // (What a deletion could not remove any more.)
+        if (id.startsWith(GONE)) fs.rmSync(path.join(this.runsDir, id), { recursive: true, force: true });
         if (!SAFE_ID.test(id)) continue;
         const run = this.load(id);
         if (run === 'damaged') this.listDamaged(id);
@@ -429,19 +434,49 @@ export class RunStore {
     for (const k of [...this.events.keys()]) if (k.startsWith(runId + '/')) this.events.delete(k);
   }
 
-  delete(runId: string): void {
-    this.release(runId);
-    // A save still waiting would write the run back after it was deleted.
-    const t = this.saveTimers.get(runId);
-    if (t) clearTimeout(t);
-    this.saveTimers.delete(runId);
-    this.waiting.delete(runId);
-    this.unsaved.delete(runId);
-    // The copy first: should the rest fail half way (a file in use), what is left does not open as this workflow again.
-    fs.rmSync(path.join(this.runDir(runId), 'run.prev.json'), { force: true });
-    fs.rmSync(this.runDir(runId), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
-    this.lastStage.delete(runId);
-    this.damaged.delete(runId);
+  /**
+   * Deletes the records of these runs: all of them, or none. Their folders are renamed first, which Windows refuses
+   * while another program has a file in one of them open (tried for a second, then it throws).
+   */
+  async delete(ids: string[]): Promise<void> {
+    for (const until = Date.now() + 1000; ; await new Promise((r) => setTimeout(r, 100))) {
+      try {
+        this.putAway(ids);
+        break;
+      } catch (e) {
+        if (Date.now() > until) throw e;
+      }
+    }
+    for (const id of ids) {
+      this.release(id);
+      // A save still waiting would write the run back after it was deleted.
+      clearTimeout(this.saveTimers.get(id));
+      this.saveTimers.delete(id);
+      this.waiting.delete(id);
+      this.unsaved.delete(id);
+      this.lastStage.delete(id);
+      this.damaged.delete(id);
+      try {
+        fs.rmSync(path.join(this.runsDir, GONE + id), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+      } catch {
+        // no longer listed; the rest goes at the next start (loadAll)
+      }
+    }
+  }
+
+  /** Renames these runs' folders, or none of them. (A run may have none: it was never saved.) */
+  private putAway(ids: string[]) {
+    const moved: string[] = [];
+    try {
+      for (const id of ids) {
+        if (!fs.existsSync(this.runDir(id))) continue;
+        fs.renameSync(this.runDir(id), path.join(this.runsDir, GONE + id));
+        moved.push(id);
+      }
+    } catch (e) {
+      for (const id of moved) fs.renameSync(path.join(this.runsDir, GONE + id), this.runDir(id));
+      throw e;
+    }
   }
 
   static summary(run: WorkflowRun): WorkflowSummary {
