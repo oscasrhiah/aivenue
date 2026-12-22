@@ -1601,6 +1601,8 @@ export class Orchestrator {
       cwd: old.worktree?.origCwd ?? base.cwd,
       title: goal.trim().split('\n')[0].slice(0, 60),
       goal: goal.trim() + context,
+      // What the messages after it are told the user said is this text, not the one before the edit.
+      ...(goal.trim() === base.userText?.trim() ? {} : { userText: goal.trim(), userTextNote: undefined }),
       replaces: id,
     });
     return next.id;

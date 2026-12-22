@@ -3375,6 +3375,32 @@ test('使用者原文跨對話（替身流程）：三段續接、兩次壓縮�
   assert.match(all, /TAILRULE keep the CLI flag --legacy working\./);
 });
 
+test('編輯後重新送出的訊息，之後的訊息讀到的是改過的那一句；照原樣重新送出的，仍寫明是誰寫的', async () => {
+  const { orch, cwd } = setup();
+  const prompts = [];
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => {
+        prompts.push(a.prompt);
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const cfg = (goal, extra = {}) => config(cwd, { goal, userText: goal, verify: undefined, plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false }, ...extra });
+  const old = await settle(orch, orch.start(cfg('Use a RED table')).id);
+  // As the page does it: the edited text, with the settings the message was sent with.
+  const edited = await settle(orch, await orch.editAndResend(old.id, 'Use a BLUE table', old.config));
+  await settle(orch, orch.start(cfg('Now the footer', { continueFrom: edited.id })).id);
+  assert.match(prompts.at(-1), /THE USER'S EARLIER MESSAGES[\s\S]*Use a BLUE table/);
+  assert.doesNotMatch(prompts.at(-1), /a RED table/);
+  // Words Aivenue wrote for the user ("allow and continue"): sent again as they are, they still are; edited, the user's own.
+  const byAivenue = await settle(orch, orch.start(cfg('I now allow the push', { userTextNote: 'written by Aivenue' })).id);
+  const again = await settle(orch, await orch.editAndResend(byAivenue.id, 'I now allow the push', byAivenue.config));
+  assert.deepEqual([again.config.userText, again.config.userTextNote], ['I now allow the push', 'written by Aivenue']);
+  const changed = await settle(orch, await orch.editAndResend(again.id, 'Push to the fork', again.config));
+  assert.deepEqual([changed.config.userText, changed.config.userTextNote], ['Push to the fork', undefined]);
+});
+
 test('使用者原文超出預算：明確標示續接資訊不完整、列出省略的訊息與讀取方式；壓縮者不會被告知未放入的內容已逐字保留', async () => {
   const { orch, cwd } = setup();
   const prompts = [];
