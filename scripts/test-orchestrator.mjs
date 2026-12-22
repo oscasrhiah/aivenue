@@ -6008,6 +6008,58 @@ test('run.json 壞掉：改用換階段時留下的那一份，對話裡寫明�
   assert.equal(fs.readdirSync(folder).filter((f) => f.startsWith('run.json.broken-')).length, 1);
 });
 
+test('換階段之後才改的事，斷電後也在：權限、你說的話、關掉的專案記憶、做過和拒絕的對外動作；用備份開的對話不會自己接續，寫明原因，等你按「接續」', async () => {
+  const first = setup();
+  const COMMENT = { kind: 'comment', target: 'o/r#1', details: 'Done' };
+  let idle;
+  const quiet = new Promise((r) => (idle = r));
+  fakeAgents(first.orch, {
+    executor: [
+      async (o, secret, a) => {
+        await o.callTool(secret, 'confirm_external_action', PUSH);
+        await o.callTool(secret, 'confirm_external_action', COMMENT);
+        idle();
+        await new Promise((res) => a.signal.addEventListener('abort', res));
+        return { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: 'Cancelled' };
+      },
+    ],
+  });
+  const id = first.orch.start(config(first.cwd, noPlan)).id;
+  const run = first.orch.runs.get(id);
+  for (const answer of ['allow', 'deny']) {
+    await until(() => run.approvals?.length);
+    first.orch.approve(id, run.approvals[0].id, answer);
+    await until(() => !run.approvals?.length);
+  }
+  await quiet;
+  first.orch.updateConfig(id, { permission: 'ask' });
+  await first.orch.setMemoryMode(id, 'off');
+  run.userMessages = [{ ts: Date.now(), text: 'do not touch the production database' }];
+  first.orch.touch(run);
+  first.orch.d.store.flush();
+  // The power goes: what was written without waiting for the disk is not there.
+  const folder = first.orch.d.store.dirOf(id);
+  fs.writeFileSync(path.join(folder, 'run.json'), '\0'.repeat(500));
+  const known = (r) => [r.config.permission, r.projectMemory.mode, r.userMessages?.map((m) => m.text), r.sideEffects?.map((e) => e.kind), r.deniedActions?.map((e) => e.kind)];
+  const all = ['ask', 'off', ['do not touch the production database'], ['push'], ['comment']];
+
+  // (The second time from a record that is whole again.)
+  for (let start = 1; start <= 2; start++) {
+    const { orch } = setup({ dir: first.dir });
+    const back = orch.runs.get(id);
+    assert.deepEqual(known(back), all);
+    assert.deepEqual([back.status, back.interruptedFrom, orch.autoResume()], ['interrupted', 'running', []]);
+    assert.equal(back.log.filter((l) => l.chat && /不會自己接續|does not go on by itself/.test(l.text)).length, 1);
+  }
+  const { orch } = setup({ dir: first.dir });
+  let told;
+  fakeAgents(orch, { executor: [async (o, secret) => ((told = await orSoon(o.callTool(secret, 'confirm_external_action', PUSH))), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))] });
+  orch.resumeInterrupted(id);
+  assert.equal((await settle(orch, id)).status, 'completed');
+  assert.match(told, /already done/);
+  assert.equal(orch.runs.get(id).fromCopy, undefined, 'the next interruption is one like any other');
+});
+
 test('存檔失敗也不會弄丟對話：run.json 不見了但備份還在，照樣用備份開；開啟時硬碟寫不進去，對話仍在清單上；刪除時先刪備份，刪一半不會又冒出來', async () => {
   const nfs = createRequire(import.meta.url)('node:fs');
   const { renameSync, rmSync } = nfs;

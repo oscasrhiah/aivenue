@@ -44,6 +44,13 @@ const readText = (file: string) => {
   }
 };
 
+/**
+ * What renews the copy of a run besides its stages (write): what the user decided and said, what was done outside this
+ * computer, and where the result is. Older than any of these, the copy would work against the user's last word, do a
+ * thing twice, or lose a result that was kept.
+ */
+const KEPT = (run: WorkflowRun) => [run.config, run.projectMemory?.mode, run.worktree?.state, run.sideEffects?.length, run.deniedActions, run.userMessages?.length];
+
 /** A date and time as the page writes them: "2026/12/22 23:15". */
 const when = (ts: number) => {
   const d = new Date(ts);
@@ -59,8 +66,8 @@ const startOf = (id: string) => {
 
 /**
  * Persists workflow runs (run.json) and per-agent event logs (events/<agentId>.jsonl). Beside run.json, run.prev.json is
- * the run as it was at its last change of stage or at its end: put onto the disk there and then, for when a crash or a
- * power loss leaves run.json damaged.
+ * the run as it was at its last change of stage, at its end, or when something changed that must not be lost (KEPT): put
+ * onto the disk there and then, for when a crash or a power loss leaves run.json damaged.
  */
 export class RunStore {
   /** Workflows whose record cannot be read, nor the copy beside it: listed as damaged. There is no run of them to save, so nothing is ever written over their files. */
@@ -119,7 +126,10 @@ export class RunStore {
       }
     }
     const until = when(copy.updatedAt);
-    (copy.log ??= []).push({ ts: Date.now(), level: 'warn', chat: true, text: L(`這段對話的紀錄檔讀不出來，已改用備份，內容到 ${until} 為止；讀不出來的檔案改名留在紀錄資料夾`, `This chat's record could not be read; its backup is used instead, which goes up to ${until}. The unreadable file was renamed and kept in the records folder`) });
+    // Not over yet: what happened after the copy was made is not known, so it goes on only when the user says so.
+    if (!copy.endedAt) copy.fromCopy = true;
+    const [zh, en] = copy.fromCopy ? ['。備份是上次換階段或改設定時留下的，之後做了什麼不知道，所以不會自己接續：看過之後按「接續」', '. The backup is from the last change of stage or settings and does not know what was done after it, so the workflow does not go on by itself: look it over, then press Resume'] : ['', ''];
+    (copy.log ??= []).push({ ts: Date.now(), level: 'warn', chat: true, text: L(`這段對話的紀錄檔讀不出來，已改用備份，內容到 ${until} 為止；讀不出來的檔案改名留在紀錄資料夾${zh}`, `This chat's record could not be read; its backup is used instead, which goes up to ${until}. The unreadable file was renamed and kept in the records folder${en}`) });
     this.saveLoaded(copy);
     return copy;
   }
@@ -325,13 +335,13 @@ export class RunStore {
     fs.mkdirSync(this.runDir(run.id), { recursive: true });
     const file = path.join(this.runDir(run.id), 'run.json');
     const text = JSON.stringify(run);
-    const stage = JSON.stringify([run.status, run.endedAt, ...Object.values(run.stages ?? {}).map((st) => [st?.status, st?.rounds?.length])]);
+    const stage = JSON.stringify([run.status, run.endedAt, ...Object.values(run.stages ?? {}).map((st) => [st?.status, st?.rounds?.length]), KEPT(run)]);
     if (this.lastStage.get(run.id) === stage) {
       fs.writeFileSync(file + '.tmp', text);
       fs.renameSync(file + '.tmp', file);
       return;
     }
-    // Another stage, round or state, or the end: onto the disk now, with a copy that the saves until the next one leave alone.
+    // Another stage, round or state, the end, or what must not be lost: onto the disk now, with a copy that the saves until the next one leave alone.
     try {
       writeAtomic(path.join(this.runDir(run.id), 'run.prev.json'), text);
     } catch {
@@ -341,7 +351,7 @@ export class RunStore {
     this.lastStage.set(run.id, stage);
   }
 
-  /** Each run's stages, rounds and state as last put onto the disk with its copy. */
+  /** Each run's stages, rounds, state and KEPT as last put onto the disk with its copy. */
   private lastStage = new Map<string, string>();
 
   /** App shutdown: write what is waiting to be saved, then keep the files as they are. */

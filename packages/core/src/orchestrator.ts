@@ -849,6 +849,7 @@ export class Orchestrator {
       true,
     );
     run.interruptedFrom = undefined;
+    run.fromCopy = undefined;
     this.touch(run);
     const execution = this.execute(run, from, held).finally(() => this.executions.delete(id));
     this.executions.set(id, execution);
@@ -859,6 +860,7 @@ export class Orchestrator {
    * At startup: workflows that were running (or waiting for an answer) when Aivenue closed go on by themselves; paused
    * ones wait for the user. Only recent interruptions (a day), the newest message of each conversation, at most three
    * resumes each, so a crash does not loop. One the user let wait for a quota reset goes on however long ago that was.
+   * One opened from the older copy of its record waits for the user: what it did after that is not known.
    */
   autoResume(): string[] {
     const latest = new Map<string, WorkflowRun>();
@@ -868,7 +870,7 @@ export class Orchestrator {
     }
     const resumed: string[] = [];
     for (const r of latest.values()) {
-      if (r.status !== 'interrupted' || !r.interruptedFrom || r.interruptedFrom === 'paused') continue;
+      if (r.status !== 'interrupted' || !r.interruptedFrom || r.interruptedFrom === 'paused' || r.fromCopy) continue;
       if (!r.resets && (now() - (r.interruptedAt ?? 0) > 24 * 3600000 || (r.resumes ?? 0) >= 3)) continue;
       try {
         this.resumeInterrupted(r.id);
