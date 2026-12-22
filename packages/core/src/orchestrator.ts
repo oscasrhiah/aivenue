@@ -826,6 +826,7 @@ export class Orchestrator {
     run.timing = { ...(run.timing ?? { waitingMs: 0 }), idleMs: (run.timing?.idleMs ?? 0) + idle };
     run.lastProgressAt = now();
     run.stoppedAt = undefined;
+    run.stopAsked = undefined;
     if (stopped) this.reopenApprovals(run);
     // What a sub-agent waited for counts until then only: the agent that started it goes on now.
     if (!held && !Object.values(run.resets ?? {}).some((r) => r.at > now())) run.resets = undefined;
@@ -2073,6 +2074,12 @@ export class Orchestrator {
   cancel(id: string): void {
     const run = this.runs.get(id);
     if (!run) throw new Error(L('找不到工作流', 'Workflow not found'));
+    // Its agents take a while to end: closed before they have, it must not go on by itself. (Not what stops here because
+    // Aivenue closes, or at a limit, which says so at the next start again.)
+    if (this.aborts.has(id) && !this.closing && !this.incompleteWhy.has(id)) {
+      run.stopAsked = true;
+      this.saveNow(run);
+    }
     this.aborts.get(id)?.abort();
     for (const a of Object.values(run.agents)) if (a.status === 'running') this.agentAborts.get(a.id)?.abort();
     // A paused workflow's agents are waiting to resume: let them go so they see the cancel.
@@ -3535,7 +3542,7 @@ export class Orchestrator {
     if (!run.changes || run.changes.why) return { none: true, note: run.changes?.why ?? L('這則訊息的工作流沒有留下開始時的內容，所以沒有比較。', "This message's workflow kept no content from its start, so there is no comparison.") };
     const cwd = run.config.cwd;
     // (One that was cut off is looked at as it is now until its end is recorded, see endCutOff.)
-    const cut = run.status === 'interrupted' && !run.outputs?.some((o) => o.restore);
+    const cut = this.isCutOff(run) && !run.outputs?.some((o) => o.restore);
     const base = this.baselines.get(id) ?? (cut ? this.startFiles(run, true) : undefined);
     const abs = path.resolve(cwd, file);
     if (!base) return (await savedChange(this.changesDir(run), cwd, file)) ?? { none: true, note: L('這個檔案在這則訊息裡沒有改動。', 'This message did not change this file.') };
@@ -3561,6 +3568,9 @@ export class Orchestrator {
     return run;
   }
 
+  /** Aivenue closed before its end was recorded: it was at work, or being stopped. */
+  private isCutOff = (run: WorkflowRun) => run.status === 'interrupted' || (run.status === 'cancelled' && !!run.stopAsked && !this.executions.has(run.id));
+
   /**
    * A workflow Aivenue's closing cut off lists only what earlier turns changed, and has no recorded end: its files as
    * they are now stand for it (whoever changed them last is not known). Without `only`: every such workflow that does
@@ -3569,13 +3579,13 @@ export class Orchestrator {
   private async endCutOff(only?: WorkflowRun): Promise<void> {
     for (const run of only ? [only] : [...this.runs.values()]) {
       const dir = this.changesDir(run);
-      if (run.status !== 'interrupted' || !run.changes || run.changes.why || run.outputs?.some((o) => o.restore) || !fs.existsSync(run.config.cwd)) continue;
+      if (!this.isCutOff(run) || !run.changes || run.changes.why || run.outputs?.some((o) => o.restore) || !fs.existsSync(run.config.cwd)) continue;
       const base = this.startFiles(run, true);
       const files = snapshot(run.config.cwd);
       const outputs = diffSnapshots(run.config.cwd, base, files);
       const why = await recordEnd(dir, run.config.cwd, base, files, outputs, { goesOn: true }).catch((e) => (e as Error).message);
       // (It may have been resumed, or deleted, meanwhile.)
-      if (run.status !== 'interrupted' || this.runs.get(run.id) !== run) continue;
+      if (!this.isCutOff(run) || this.runs.get(run.id) !== run) continue;
       run.outputs = outputs;
       if (why) run.changes = { why };
       this.touch(run, run.updatedAt);
@@ -3586,7 +3596,7 @@ export class Orchestrator {
   async restorePlan(id: string, row?: RestoreRow): Promise<RestorePlan> {
     const run = this.restorable(id);
     const dir = this.changesDir(run);
-    const cut = run.status === 'interrupted';
+    const cut = this.isCutOff(run);
     await this.endCutOff(run);
     const plan = await planRestore(dir, run.config.cwd, row);
     // A workflow of another conversation that changed files in this folder in the same span: they cannot be told apart.
@@ -3793,6 +3803,7 @@ export class Orchestrator {
       for (const w of [...this.waits.values()]) if (w.run === run) this.stopWaiting(w.info);
       run.resets = undefined;
       run.pending = undefined;
+      run.stopAsked = undefined;
       run.endedAt = now();
       this.aborts.delete(run.id);
       this.touch(run);

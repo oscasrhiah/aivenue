@@ -183,11 +183,11 @@ export class RunStore {
         for (const o of run.ops ?? []) if (Date.now() - o.at < OP_KEEP_MS) this.opIndex.set(o.op, o);
         if (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human') {
           // Kept so it can be resumed where it stopped (by itself, or when the user continues a paused one).
-          run.interruptedFrom = run.status;
+          run.interruptedFrom = run.stopAsked ? undefined : run.status;
           // When Aivenue closed; after a crash, its last save is the nearest there is.
           run.interruptedAt = run.stoppedAt ?? run.updatedAt;
           run.stoppedAt = undefined;
-          run.status = 'interrupted';
+          run.status = run.stopAsked ? 'cancelled' : 'interrupted';
           run.pending = undefined;
           // What it waited for from the user until then counts as waiting; the time it was closed does not.
           trackWaiting({ ...run, approvals: undefined }, run.interruptedAt);
@@ -196,6 +196,13 @@ export class RunStore {
             // (That the workflow waits for a quota reset is kept in run.resets.)
             a.resetsAt = undefined;
             if (a.idle?.since) a.idle = { ms: a.idle.ms + Math.max(0, run.interruptedAt - a.idle.since) };
+          }
+          // Stopped by the user just before: as the workflow's own end would have left it.
+          if (run.stopAsked) {
+            run.endedAt = run.interruptedAt;
+            run.resets = undefined;
+            for (const st of Object.values(run.stages)) if (st && (st.status === 'running' || st.status === 'pending')) st.status = 'cancelled';
+            (run.log ??= []).push({ ts: run.endedAt, level: 'warn', chat: true, text: L('工作流已停止', 'Workflow stopped') });
           }
           this.saveLoaded(run);
         }

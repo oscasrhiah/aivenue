@@ -1765,6 +1765,8 @@ export interface WorkflowRun {
   /** What it was doing when Aivenue closed (it is `interrupted` now), and when. */
   interruptedFrom?: 'running' | 'paused' | 'waiting_human';
   interruptedAt?: number;
+  /** The user pressed 停止 and its agents are still ending: loaded like this (Aivenue was closed meanwhile), it was stopped. */
+  stopAsked?: boolean;
   /** Opened from the older copy of its record (store.ts): it goes on only when the user resumes it. */
   fromCopy?: boolean;
   /** Saved as Aivenue closed while it was still going: when that was. The next start makes it interruptedAt. */

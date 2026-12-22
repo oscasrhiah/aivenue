@@ -2037,6 +2037,54 @@ async function working(o = {}, over = {}) {
 }
 const HOUR = 3600000;
 
+test('按了「停止」、agent 還沒停好就關閉 Aivenue：重新開啟後是已停止，不會自己接續；改過的檔案列得出來，也能從停下的階段接續', async () => {
+  for (const how of ['closed', 'killed']) {
+    const first = setup();
+    gitProject(first.cwd);
+    let started;
+    const going = new Promise((r) => (started = r));
+    let ended;
+    // The CLI takes its time to end.
+    const slow = new Promise((r) => (ended = r));
+    fakeAgents(first.orch, {
+      executor: [
+        async (_o, _s, a) => {
+          fs.writeFileSync(path.join(a.cwd, 'half.txt'), 'half');
+          started();
+          await slow;
+          return { lastSeq: 1, exitCode: 1, resumed: false, finalText: '', error: 'Cancelled' };
+        },
+      ],
+    });
+    const id = first.orch.start(config(first.cwd, noPlan)).id;
+    await going;
+    // (How the folder was at the start is on record.)
+    await until(() => first.orch.runs.get(id).changes);
+    first.orch.cancel(id);
+    assert.equal(first.orch.runs.get(id).status, 'running');
+    if (how === 'closed') first.orch.suspendAll();
+    else first.orch.d.store.frozen = true;
+    const { orch } = setup({ dir: first.dir });
+    ended();
+    await first.orch.executions.get(id);
+    const run = orch.runs.get(id);
+    assert.deepEqual([run.status, run.stages.implement.status, Object.values(run.agents)[0].status, orch.autoResume()], ['cancelled', 'cancelled', 'cancelled', []], how);
+    assert.ok(run.endedAt);
+    assert.equal(run.log.filter((l) => l.chat && /工作流已停止|Workflow stopped/.test(l.text)).length, 1);
+    await orch.endCutOff();
+    assert.deepEqual(run.outputs.map((o) => [o.path, o.status]), [['half.txt', 'added']]);
+    fakeAgents(orch, {});
+    orch.resumeInterrupted(id);
+    assert.equal((await settle(orch, id)).status, 'completed');
+    await orch.executions.get(id);
+    assert.equal(run.stopAsked, undefined);
+  }
+  // Closed while it works, not stopped: it goes on by itself as before.
+  const left = await working();
+  left.orch.suspendAll();
+  assert.deepEqual(setup({ dir: left.dir }).orch.autoResume(), [left.id]);
+});
+
 test('隔幾天重開：三天前中斷的工作流不會自己接續，兩小時前中斷的會；中斷時間是真的中斷的時候，不是重新開啟的時候', async () => {
   // A crash: the last save is all there is.
   const old = await working();
