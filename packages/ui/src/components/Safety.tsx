@@ -406,7 +406,11 @@ export function WorktreeCard({ run }: { run: WorkflowRun }) {
   const wt = run.worktree;
   if (!wt) return null;
   const finished = run.status !== 'running' && run.status !== 'waiting_human';
-  if (wt.state !== 'active') return <div className="note"><Ico i={GitBranch} /> {wt.note}</div>;
+  if (wt.state !== 'active') {
+    // (Applied, and every file taken back with 還原 since: until that is undone, nothing of it is in the project.)
+    const back = wt.state === 'applied' && !!run.outputs?.length && run.outputs.every((o) => o.restore === 'done');
+    return <div className="note"><Ico i={GitBranch} /> {back ? t('已套用，之後全部還原了', 'Applied, then everything was restored') : wt.note}</div>;
+  }
   if (!finished) return null;
   const act = async (action: 'apply' | 'keep' | 'discard') => {
     if (action === 'discard' && !(await ask(t('捨棄隔離副本中的所有變更？', 'Discard all changes in the isolated copy?'), { danger: true }))) return;
