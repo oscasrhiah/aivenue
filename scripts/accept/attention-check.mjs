@@ -1,5 +1,5 @@
 // Acceptance on X11, in the packaged app: it says outside its window that something waits for the user or is done, and it
-// asks before it closes while a workflow is at work.
+// asks before it closes while a workflow is at work, but not when the system ends it.
 //   node attention-check.mjs <unpacked app folder> <out dir>
 // In a terminal of the desktop session, with Aivenue closed. The app gets a data folder of its own under <out dir>; its
 // only agent is the stand-in (stand-in.cjs): no CLI, no model. Windows are moved and keys are pressed for about a
@@ -158,6 +158,22 @@ try {
     await sleep(1000);
     x11('close', app.win);
     say(await ended(10_000), 'with nothing at work it closes without a question');
+  });
+  // Ctrl+C in its terminal, a kill, a logout: Electron closes the window itself, and nobody is there to answer a question.
+  await part('5. Ended by a signal while a workflow is at work', async () => {
+    if (alive(app.pid)) throw new Error('it was not closed before');
+    await open();
+    const w = await begin('驗收：被要求結束', [['say', '開始'], ['hold', 900]]);
+    const { pid } = await until(() => notes(w.dir).find((n) => n.turn));
+    const keys = path.join(HOME, 'tmp-app');
+    say(fs.readdirSync(keys).some((f) => f.startsWith('mcp-')), 'while the agent works its file with keys is there (else this shows nothing)');
+    const at = Date.now();
+    process.kill(app.pid, 'SIGTERM');
+    say(await ended(15_000), 'the app ends without a question', `${((Date.now() - at) / 1000).toFixed(1)} s`);
+    say(!alive(pid), 'its agent ended');
+    say(!fs.readdirSync(keys).length, 'no file with keys is left');
+    const saved = JSON.parse(fs.readFileSync(path.join(HOME, 'runs', w.id, 'run.json'), 'utf8'));
+    say(saved.status === 'running' && saved.stoppedAt >= at, 'the workflow is saved as one that goes on, with the time it was stopped', saved.status);
   });
 } catch (e) {
   say(false, 'the app started', e.message);
