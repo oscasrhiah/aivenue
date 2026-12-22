@@ -5076,6 +5076,34 @@ test('同一張圖重畫後，下一則訊息的檔案清單記下新的寫入�
   assert.deepEqual([first, again].map((r) => r.outputs.map((f) => [f.path, f.status, f.mtime])), [[['chart.png', 'added', 1000000]], [['chart.png', 'modified', 2000000]]]);
 });
 
+test('刪掉一個資料夾裡的很多檔案：檔案清單的那一列註明裡面還有沒有檔案', async () => {
+  const { orch, cwd } = setup();
+  const tmp = path.join(cwd, 'tmp');
+  const step = (work) => async (o, secret) => {
+    work();
+    await o.callTool(secret, 'submit_work', { summary: 'done' });
+  };
+  fakeAgents(orch, {
+    executor: [
+      step(() => {
+        fs.mkdirSync(tmp);
+        for (let i = 0; i < 401; i++) fs.writeFileSync(path.join(tmp, `${i}.txt`), 'x');
+      }),
+      step(() => {
+        for (let i = 0; i < 200; i++) fs.rmSync(path.join(tmp, `${i}.txt`));
+      }),
+      step(() => fs.rmSync(tmp, { recursive: true })),
+    ],
+  });
+  const rows = [];
+  let last;
+  for (let i = 0; i < 3; i++) {
+    last = await settle(orch, orch.start(config(cwd, last && { continueFrom: last.id })).id);
+    rows.push(last.outputs.map((f) => [f.path, f.status, f.count, f.emptied]));
+  }
+  assert.deepEqual(rows, [[['tmp/', 'added', 401, undefined]], [['tmp/', 'deleted', 200, undefined]], [['tmp/', 'deleted', 201, true]]]);
+});
+
 test('隔離副本套用後：檔案清單指向專案裡的檔案；停止後再接續，清單仍只有它改過的檔案，不把整個專案列成修改', async () => {
   const { orch, cwd, dir } = setup();
   const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@localhost', ...args], { cwd, encoding: 'utf8' });

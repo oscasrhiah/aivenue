@@ -756,7 +756,8 @@ export type WorkFile = Omit<OutputFile, 'status' | 'size'> & { status: OutputFil
 /**
  * The files a conversation made (its messages oldest first), each once as it is now: one made in a message and changed
  * in a later one is still new, one made and deleted again is gone. First those an agent is changing right now. A row for
- * many files of a folder stands for itself: which files they are is not known, so it cancels no other.
+ * many files of a folder stands for itself (which files they are is not known), unless it is plain: as many changed as
+ * were made there before, or nothing left in the folder.
  */
 export function workFiles(runs: WorkflowRun[]): WorkFile[] {
   const files = new Map<string, WorkFile>();
@@ -769,14 +770,31 @@ export function workFiles(runs: WorkflowRun[]): WorkFile[] {
     const cwd = run.config.cwd;
     const folder = fullPath('.', cwd) === last ? undefined : cwd;
     const own = new Set<string>();
-    for (const o of run.outputs ?? []) {
+    // Of the folders with nothing left in them the inner ones first: the outer one stands for them too.
+    const outputs = [...(run.outputs ?? [])].sort((a, b) => Number(!!a.emptied) - Number(!!b.emptied) || (a.emptied ? b.path.length - a.path.length : 0));
+    for (const o of outputs) {
       const key = `${o.count ? `${o.status} ` : ''}${fullPath(o.abs, cwd)}`;
       const before = files.get(key);
       own.add(key);
       if (o.count) {
+        const at = fullPath(o.abs, cwd)!;
+        const madeHere = `added ${at}`;
+        if (o.status === 'modified' && !own.has(madeHere) && files.get(madeHere)?.count === o.count) {
+          files.set(madeHere, { ...files.get(madeHere)!, size: o.size });
+          continue;
+        }
         // Changed files may be the same ones again; added or deleted ones are not.
         const more = o.status === 'modified' ? undefined : before;
-        files.set(key, { ...o, folder, count: o.count + (more?.count ?? 0), size: o.size + (more?.size ?? 0) });
+        let count = o.count + (more?.count ?? 0);
+        // It stands for all that was listed below it, and what the conversation had made there is no loss.
+        if (o.emptied)
+          for (const [k, f] of files) {
+            if (k === key || !`${fullPath(f.abs, undefined)}/`.startsWith(`${at}/`)) continue;
+            count += (f.count ?? 1) * (f.status === 'deleted' ? 1 : f.status === 'added' ? -1 : 0);
+            files.delete(k);
+          }
+        if (count > 0) files.set(key, { ...o, folder, count, size: o.size + (more?.size ?? 0) });
+        else files.delete(key);
         continue;
       }
       if (o.status === 'added' && !before) made.add(key);

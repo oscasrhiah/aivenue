@@ -1147,8 +1147,8 @@ function Lightbox({ src, onClose }: { src: string; onClose: () => void }) {
   );
 }
 
-/** Whether the work panel was shown last: until the next message's conversation is loaded, it stays as it was. */
-let panelWas = false;
+/** The conversation shown last and whether the work panel was there: its next message starts with it, until its earlier ones are loaded. */
+let panelWas = { thread: '', panel: false };
 
 export function Chat({ id }: { id?: string }) {
   const t = useT();
@@ -1248,10 +1248,10 @@ export function Chat({ id }: { id?: string }) {
   const panelBtn = useRef<HTMLButtonElement>(null);
   const hasPanel = !!work && !!host && host.host !== 'vscode';
   const allLoaded = !!run && loadedKey === earlierKey && summaries.some((s) => s.id === run.id);
-  const panel = hasPanel && (isWide ? (settings.workPanel ?? (allLoaded ? work.any : panelWas)) : panelOver);
+  const panel = hasPanel && (isWide ? (settings.workPanel ?? (work.any || (!allLoaded && panelWas.thread === threadKey && panelWas.panel))) : panelOver);
   useEffect(() => {
-    if (allLoaded && isWide) panelWas = panel;
-  }, [allLoaded, isWide, panel]);
+    if (allLoaded && isWide) panelWas = { thread: threadKey, panel };
+  }, [allLoaded, isWide, panel, threadKey]);
   // Over the chat only while asked for there: not again when the window gets narrow the next time.
   useEffect(() => {
     if (isWide) setPanelOver(false);

@@ -73,8 +73,14 @@ export function diffSnapshots(root: string, before: Snapshot, after: Snapshot): 
     else if (old.size !== f.size || old.mtimeMs !== f.mtimeMs) out.push({ path: rel, abs: path.join(root, rel), status: 'modified', size: f.size, mtime: f.mtimeMs });
   }
   for (const [rel, f] of before.files) if (!after.files.has(rel)) out.push({ path: rel, abs: path.join(root, rel), status: 'deleted', size: f.size });
+  const rows = groupFolders(root, out);
+  const cleared = rows.filter((r) => r.count && r.status === 'deleted');
+  if (cleared.length && !after.truncated && !after.unreadable) {
+    const left = [...after.files.keys()].map((f) => f.replace(/\\/g, '/'));
+    for (const r of cleared) if (!left.some((f) => f.startsWith(r.path))) r.emptied = true;
+  }
   const order = { added: 0, modified: 1, deleted: 2 };
-  return groupFolders(root, out).sort((a, b) => order[a.status] - order[b.status] || a.path.localeCompare(b.path));
+  return rows.sort((a, b) => order[a.status] - order[b.status] || a.path.localeCompare(b.path));
 }
 
 /** Files changed the same way in one folder from this many on are one row for the folder (a dataset, a cache, a build). */

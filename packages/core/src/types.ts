@@ -1159,6 +1159,8 @@ export interface OutputFile {
   size: number;
   /** A folder standing for this many files that changed the same way (a dataset, a cache), instead of one row each. */
   count?: number;
+  /** Such a folder of deleted files with none left in it. */
+  emptied?: boolean;
   /** When it was last written, as compared: a picture drawn again is loaded again. */
   mtime?: number;
 }

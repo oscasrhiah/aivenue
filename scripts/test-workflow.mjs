@@ -4901,9 +4901,20 @@ test('工作面板的檔案：整個資料夾一列的不會互相抵消或蓋�
   const file = (path, status, o = {}) => ({ path, abs: `/p/${path}`, status, size: 1, ...o });
   const run = (outputs, o = {}) => ({ id: 'r', status: 'completed', config: { cwd: '/p' }, agents: {}, outputs, ...o });
   const files = (...runs) => W.workItems(runs).files.map((f) => [f.path, f.status, f.count ?? 1]);
-  const dir = (status, count) => file('data/', status, { abs: '/p/data', count, size: count });
+  const dir = (status, count, o) => file('data/', status, { abs: '/p/data', count, size: count, ...o });
   assert.deepEqual(files(run([dir('added', 1000), dir('modified', 300), dir('deleted', 250)])), [['data/', 'added', 1000], ['data/', 'modified', 300], ['data/', 'deleted', 250]]);
   assert.deepEqual(files(run([dir('added', 250)]), run([dir('added', 400)]), run([dir('deleted', 250)]), run([dir('deleted', 300)])), [['data/', 'added', 650], ['data/', 'deleted', 550]]);
+  // All that was made there written again: one row, not two. In one message they are other files.
+  assert.deepEqual(files(run([dir('added', 250)]), run([dir('modified', 250)])), [['data/', 'added', 250]]);
+  assert.deepEqual(files(run([dir('added', 250), dir('modified', 250)])), [['data/', 'added', 250], ['data/', 'modified', 250]]);
+  // Nothing left in the folder: what was made there is not listed any more, only what had been there before.
+  const all = { emptied: true };
+  assert.deepEqual(files(run([file('data/a.txt', 'added')]), run([dir('added', 250)]), run([dir('deleted', 200)]), run([dir('deleted', 51, all)])), []);
+  assert.deepEqual(files(run([file('data/a.txt', 'added'), file('data/old.txt', 'modified'), file('database.txt', 'added')]), run([dir('deleted', 301, all)])), [['database.txt', 'added', 1], ['data/', 'deleted', 300]]);
+  // Its folders too, however their files had been grouped before: the outer one stands for all of them.
+  const sub = (name, status, count, o) => file(`data/${name}/`, status, { abs: `/p/data/${name}`, count, size: count, ...o });
+  assert.deepEqual(files(run([dir('added', 1), sub('train', 'added', 250), sub('val', 'added', 250)]), run([dir('deleted', 1, all), sub('train', 'deleted', 250, all), sub('val', 'deleted', 250, all)])), []);
+  assert.deepEqual(files(run([dir('added', 300)]), run([file('data/a/x.txt', 'added')]), run([file('data/b/y.txt', 'deleted')]), run([dir('deleted', 150, all), sub('a', 'deleted', 250, all)])), [['data/', 'deleted', 100]]);
   assert.deepEqual(files(run([file('old.ts', 'deleted')]), run([file('old.ts', 'added')])), [['old.ts', 'modified', 1]]);
   assert.deepEqual(files(run([file('old.ts', 'deleted')]), run([file('old.ts', 'added')]), run([file('old.ts', 'deleted')])), [['old.ts', 'deleted', 1]]);
   const working = { agents: { a: { id: 'a', role: 'executor', status: 'running', stats: { filesChanged: ['a.ts', 'c.ts'] } } } };
