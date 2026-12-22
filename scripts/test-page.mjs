@@ -1067,8 +1067,8 @@ test('同一段對話裡較早的訊息，隔離副本還沒處理的也有看�
   assert.equal(await p.at(`!!${later}`), false);
 });
 
+const held = { damaged: '/data/runs/a', held: true, title: '現在讀不出來 12/23 05:00' };
 test('紀錄讀不出來的對話，頁面上可以再讀一次：還是讀不出來就說一聲；讀得出來就直接顯示，不必先去別的頁面，焦點到標題', onPage, async () => {
-  const held = { damaged: '/data/runs/a', held: true, title: '現在讀不出來 12/23 05:00' };
   const p = await open({ runs: [chat('a', 'a', { run: { summary: held } })], providers: PROVIDERS });
   await p.at("location.hash = '#/run/a'");
   const button = "[...document.querySelectorAll('.chat-deleted .btn')].find((b) => b.textContent.trim() === '再讀一次')";
@@ -1083,6 +1083,20 @@ test('紀錄讀不出來的對話，頁面上可以再讀一次：還是讀不�
   await p.at("window.show('a'); window.relist()");
   await p.until("document.querySelector('.title-text')?.textContent === 'a' && document.activeElement.className === 'title-text'");
   await p.until("!/讀不出來/.test(document.getElementById('root').textContent)");
+});
+
+test('對話的第一則訊息讀不出來時，在對話裡再讀一次：讀得出來就排在最前面，不必離開再回來', onPage, async () => {
+  const second = chat('b', 'b');
+  second.config.threadId = 'a';
+  const p = await open({ runs: [chat('a', 'a', { daysAgo: 1, run: { summary: held } }), second], providers: PROVIDERS }, { hash: '#/run/b', rows: 1 });
+  const button = "[...document.querySelectorAll('.damaged-path ~ .btn')].find((b) => b.textContent.trim() === '再讀一次')";
+  const messages = "[...document.querySelectorAll('.user-msg')].map((e) => e.textContent).join()";
+  await p.until(`!!${button}`);
+  assert.equal(await p.at(messages), 'b');
+  await p.at(`delete window.hub.runs[0].summary; ${button}.focus()`);
+  await p.press('Enter');
+  await p.at("window.show('a'); window.relist()");
+  await p.until(`${messages} === 'a,b' && !document.querySelector('.damaged-path')`);
 });
 
 test('對話載入時寫「載入中…」，找不到的寫明並可以開新對話，都不是新對話的首頁：那裡打的字不會變成新的任務', onPage, async () => {
