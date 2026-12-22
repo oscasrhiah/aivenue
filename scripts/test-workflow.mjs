@@ -505,9 +505,14 @@ test('讀 ps 的清單：欄位照順序，已結束只等收回的（Z）不算
   ]);
 });
 
-/** A stand-in CLI that runs `code` (its first argument: the folder it may write to). */
+/** A folder for a test's programs, removed after the tests (when they have really ended). */
+const programDirs = [];
+const programDir = () => programDirs[programDirs.push(fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-stop-'))) - 1];
+test.after(() => programDirs.forEach((d) => fs.rmSync(d, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })));
+
+/** A stand-in CLI that runs `code`; `pid(name)`: the PID it noted under that name. */
 function standIn(code) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-stop-'));
+  const dir = programDir();
   const cli = path.join(dir, 'cli.js');
   fs.writeFileSync(cli, `const fs = require('fs'); const path = require('path'); const { spawn } = require('child_process');
 const note = (name, pid) => fs.writeFileSync(path.join(__dirname, name), String(pid));
@@ -639,8 +644,7 @@ setInterval(() => {}, 1000);`);
 });
 
 test('關閉 Aivenue（Linux）：不管怎麼結束，它開的 CLI 都跟著結束，登記過的背景程序留著', { skip: POSIX_ONLY }, async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-close-'));
-  const core = path.join(dir, 'core.cjs');
+  const core = path.join(programDir(), 'core.cjs');
   fs.writeFileSync(core, bundled.outputFiles[0].text);
   // A CLI that ignores SIGTERM and started a job; then the process ends without stopping anything.
   const cli = "process.on('SIGTERM', () => {}); const c = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); console.log(c.pid); setInterval(() => {}, 1000);";
