@@ -4903,7 +4903,7 @@ test('工作面板的檔案：整個資料夾一列的不會互相抵消或蓋�
   const files = (...runs) => W.workItems(runs).files.map((f) => [f.path, f.status, f.count ?? 1]);
   const dir = (status, count) => file('data/', status, { abs: '/p/data', count, size: count });
   assert.deepEqual(files(run([dir('added', 1000), dir('modified', 300), dir('deleted', 250)])), [['data/', 'added', 1000], ['data/', 'modified', 300], ['data/', 'deleted', 250]]);
-  assert.deepEqual(files(run([dir('added', 250)]), run([dir('added', 400)]), run([dir('deleted', 250)])), [['data/', 'added', 650], ['data/', 'deleted', 250]]);
+  assert.deepEqual(files(run([dir('added', 250)]), run([dir('added', 400)]), run([dir('deleted', 250)]), run([dir('deleted', 300)])), [['data/', 'added', 650], ['data/', 'deleted', 550]]);
   assert.deepEqual(files(run([file('old.ts', 'deleted')]), run([file('old.ts', 'added')])), [['old.ts', 'modified', 1]]);
   assert.deepEqual(files(run([file('old.ts', 'deleted')]), run([file('old.ts', 'added')]), run([file('old.ts', 'deleted')])), [['old.ts', 'deleted', 1]]);
   const working = { agents: { a: { id: 'a', role: 'executor', status: 'running', stats: { filesChanged: ['a.ts', 'c.ts'] } } } };

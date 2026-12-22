@@ -774,7 +774,8 @@ export function workFiles(runs: WorkflowRun[]): WorkFile[] {
       const before = files.get(key);
       own.add(key);
       if (o.count) {
-        const more = o.status === 'added' ? before : undefined;
+        // Changed files may be the same ones again; added or deleted ones are not.
+        const more = o.status === 'modified' ? undefined : before;
         files.set(key, { ...o, folder, count: o.count + (more?.count ?? 0), size: o.size + (more?.size ?? 0) });
         continue;
       }
