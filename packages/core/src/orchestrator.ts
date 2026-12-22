@@ -244,8 +244,8 @@ const afterRestart = (o: { sentBack?: string; revise?: string; submitted?: strin
   sentBack: o.sentBack,
   prompt: (alone = true) => (alone ? P.resumeAfterRestartPrompt(o) : [o.sentBack, P.resumeAfterRestartPrompt({ submitted: o.submitted })].filter(Boolean).join('\n\n')),
 });
-/** Where a resumed workflow starts: the stage, and what its first agent is told. */
-type ResumeFrom = { stage: StageKey | 'verify'; entry?: Entry };
+/** Where a resumed workflow starts: the stage, and what its first agent is told. 'done': every stage that is on is over. */
+type ResumeFrom = { stage: StageKey | 'verify' | 'done'; entry?: Entry };
 
 /** A process that runs what a background launch started counts as it only when it started at most this long before it. */
 const LAUNCH_WINDOW_MS = 10 * 60000;
@@ -749,17 +749,23 @@ export class Orchestrator {
   /**
    * Where an interrupted workflow goes on: the stage that was running, without the round that was cut off. A round the
    * reviewer sent back keeps its review, so the author goes straight to fixing it; a submitted round without a review
-   * is handed back to the author to confirm. Goal verification measures again.
+   * is handed back to the author to confirm. Goal verification measures again. Undefined: it cannot go on (an independent
+   * review whose report is in but was no result).
    */
   private resumePoint(run: WorkflowRun): ResumeFrom | undefined {
     // Independent review: a finished review is the result; one cut off starts again, still as the reviewer.
     if (run.config.review) {
       const st = run.stages.implement;
-      if (st.rounds.at(-1)?.review) return undefined;
+      if (st.rounds.at(-1)?.review) return st.status === 'approved' ? { stage: 'done' } : undefined;
       if (st.rounds.length) st.rounds.pop();
       return { stage: 'implement', entry: { resumed: true, prompt: () => P.resumeAfterRestartPrompt({}) } };
     }
     const order = (['plan', 'implement', 'verify'] as const).filter((k) => (k === 'verify' ? run.config.verify?.enabled : run.config[k].enabled));
+    // Switched off since: it is over, as runStage and runVerify leave it.
+    for (const k of ['plan', 'verify'] as const) {
+      const st = run.stages[k];
+      if (st && !order.includes(k) && (st.status === 'running' || st.status === 'pending')) st.status = k === 'plan' && run.plan ? 'approved' : 'skipped';
+    }
     const running = order.filter((k) => run.stages[k]?.status === 'running');
     // Several "running" (a re-plan after an earlier implementation): the one whose newest round started last.
     let stage = running.sort((a, b) => this.lastStart(run, b) - this.lastStart(run, a))[0] ?? order.find((k) => run.stages[k]?.status === 'pending');
@@ -768,7 +774,7 @@ export class Orchestrator {
       if (!run.stages.implement.rounds.at(-1)!.review) run.stages.implement.rounds.pop();
       return { stage: 'implement', entry: afterRestart({}) };
     }
-    if (!stage) return order.includes('verify') ? { stage: 'verify' } : undefined;
+    if (!stage) return { stage: order.includes('verify') ? 'verify' : 'done' };
     if (stage === 'verify') {
       const st = run.stages.verify!;
       if (st.rounds.length && !st.rounds[st.rounds.length - 1].verification) st.rounds.pop();
@@ -784,7 +790,7 @@ export class Orchestrator {
       // It was approved: go on with the next stage.
       st.status = 'approved';
       const next = order[order.indexOf(stage) + 1];
-      if (!next) return undefined;
+      if (!next) return { stage: 'done' };
       stage = next;
       // It had been implemented before: this plan is a revised one, to be done on top of the code that is there.
       const revised = next === 'implement' && run.stages.implement.rounds.some((r) => r.submission);
@@ -852,7 +858,7 @@ export class Orchestrator {
     run.error = undefined;
     for (const q of Object.values(run.quota ?? {})) delete q.after;
     if (!held) run.resumes = (run.resumes ?? 0) + 1;
-    const stage = from && run.stages[from.stage];
+    const stage = from && from.stage !== 'done' && run.stages[from.stage];
     if (stage) stage.status = 'running';
     this.aborts.set(id, new AbortController());
     const name = !from ? '' : from.stage === 'plan' ? L('計畫階段', 'planning') : from.stage === 'implement' ? L('實作階段', 'implementation') : L('目標驗收', 'goal verification');
@@ -860,6 +866,8 @@ export class Orchestrator {
       run,
       held
         ? L(`Aivenue 重新啟動後，繼續等 ${this.providerName(held.account)} 的額度重置（${resetTime(held.at)}）`, `After Aivenue restarted: still waiting for ${this.providerName(held.account)}'s quota to reset (${resetTime(held.at)})`)
+        : from!.stage === 'done'
+        ? L('開啟的階段都已經做完，沒有要接續的', 'Every stage that is on is done: there is nothing left to resume')
         : wasStopped
         ? L(`從停止的地方接續：${name}`, `Resumed from where it was stopped: ${name}`)
         : L(`Aivenue 重新啟動後，從${name}接續（${run.interruptedFrom === 'paused' ? '原本已暫停' : '原本執行中'}）`, `Resumed after Aivenue restarted, from ${name} (it was ${run.interruptedFrom === 'paused' ? 'paused' : 'running'})`),
@@ -1927,7 +1935,7 @@ export class Orchestrator {
     if (dec.optionId.startsWith('switch:')) this.moveRole(run, info, dec.optionId.slice(7));
     const from = this.resumePoint(run);
     if (!from) throw new Error(L('這個工作流沒有可以接續的階段，請送出新訊息接著做', 'There is no stage to resume; send a new message to go on'));
-    const stage = run.stages[from.stage];
+    const stage = from.stage !== 'done' && run.stages[from.stage];
     if (stage) stage.status = 'running';
     // The folder may have changed since.
     this.gitStamps.set(run.id, gitStamp(run.config.cwd));
@@ -3850,7 +3858,7 @@ export class Orchestrator {
     // Resumed after its copy was discarded or kept: it goes on in a new one, not straight in the project.
     const left = run.worktree?.state === 'discarded' || run.worktree?.state === 'kept' ? run.worktree : undefined;
     const lost = left?.state === 'discarded';
-    if (run.config.isolation === 'worktree' && (!run.worktree || left)) {
+    if (run.config.isolation === 'worktree' && (!run.worktree || left) && from?.stage !== 'done') {
       try {
         // Closed while it was being made: anew, what is there of it goes first.
         if ((from ?? held) && copyUnfinished(run)) await removeLeftCopy(this.d.dataDir, run.id, run.config.cwd);
@@ -3901,13 +3909,15 @@ export class Orchestrator {
         if (prev) this.carrySessions(prev, run);
         this.touch(run);
       }
-      run.preflight = await this.preflight(run.config, run);
-      for (const p of run.preflight.filter((x) => x.level !== 'ok')) this.log(run, `${L('預檢', 'Preflight')}：${p.message}`, p.level === 'error' ? 'error' : 'warn', true);
+      // Nothing is left to do: nothing is prepared for an agent either.
+      const over = from?.stage === 'done';
+      if (!over) run.preflight = await this.preflight(run.config, run);
+      for (const p of over ? [] : run.preflight!.filter((x) => x.level !== 'ok')) this.log(run, `${L('預檢', 'Preflight')}：${p.message}`, p.level === 'error' ? 'error' : 'warn', true);
       if (run.config.dryRun && !from) {
         this.dryRun(run);
         return;
       }
-      await this.graphifyStart(run);
+      if (!over) await this.graphifyStart(run);
       await this.memoryStart(run, !from);
       if (recorded && !this.aborted(run)) await Promise.race([recorded, new Promise((r) => this.aborts.get(run.id)?.signal.addEventListener('abort', r, { once: true }))]);
       this.startWatchdog(run);
@@ -4044,6 +4054,7 @@ export class Orchestrator {
    * surviving several fixes) back to the planner. Without goal verification it is plan → implement, as before.
    */
   private async cycle(run: WorkflowRun, from?: ResumeFrom) {
+    if (from?.stage === 'done') return;
     if (run.config.review) return this.runReview(run, from);
     let planEntry: Entry | undefined = from?.stage === 'plan' ? from.entry : undefined;
     let implEntry: Entry | undefined = from?.stage === 'implement' ? from.entry : undefined;

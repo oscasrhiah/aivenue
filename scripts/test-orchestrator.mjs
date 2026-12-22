@@ -3354,6 +3354,52 @@ test('等重置的時候重新啟動：不管隔幾天、接續過幾次都自�
   still.orch.cancel(still.id);
 });
 
+test('開啟的階段都做完、只剩關掉的驗收：重新啟動後、按「接續」或停止後接續時就是完成，不等重置、不啟動 agent，也不會變成失敗', async () => {
+  const off = (orch, r) => orch.updateConfig(r.id, { verify: { ...r.config.verify, enabled: false } });
+  /** The check fails for a reason that offers no wait, and is asked about. */
+  const asked = async () => {
+    const s = setup();
+    fakeAgents(s.orch, { verifier: [{ error: 'boom' }] });
+    const id = s.orch.start(config(s.cwd, { ...noPlan, implement: { enabled: true, author: { provider: 'fake2' }, reviewer: null, maxRounds: 3, humanGate: false }, verify: { enabled: true, by: 'independent', verifier: { provider: 'fake' } } })).id;
+    return { ...s, id, r: await waitPending(s.orch, id) };
+  };
+  for (const [how, made] of [
+    ['switched off in a pause of the wait, then a restart', async () => {
+      const s = await checkWaits('cli', 'independent');
+      s.orch.pause(s.id);
+      off(s.orch, s.r);
+      const n = reopen(s, { ids: ['fake', 'fake2', 'fake3'] });
+      return { ...n, go: () => n.orch.resumeInterrupted(n.id) };
+    }],
+    ['switched off after the restart', async () => {
+      const n = reopen(await asked());
+      off(n.orch, n.r);
+      return { ...n, go: () => n.orch.resumeInterrupted(n.id) };
+    }],
+    ['stopped, then switched off', async () => {
+      const s = await asked();
+      s.orch.cancel(s.id);
+      await finished(s.orch, s.id);
+      off(s.orch, s.r);
+      return { ...s, go: () => s.orch.resumeInterrupted(s.id) };
+    }],
+    ['a crash between the last approval and the end', async () => {
+      const s = await asked();
+      s.orch.decide(s.id, s.r.pending.id, 'incomplete');
+      await finished(s.orch, s.id);
+      const n = reopen(s, {}, { crash: true, put: (d) => ({ status: 'running', endedAt: undefined, incompleteReason: undefined, config: { ...d.config, verify: undefined }, stages: { plan: d.stages.plan, implement: d.stages.implement } }) });
+      return { ...n, go: () => assert.deepEqual(n.orch.autoResume(), [n.id]) };
+    }],
+  ]) {
+    const s = await made();
+    const calls = fakeAgents(s.orch, {});
+    s.go();
+    const r = await finished(s.orch, s.id);
+    assert.deepEqual([r.status, r.error, calls.length, r.stages.verify?.status ?? 'skipped', !!r.endedAt], ['completed', undefined, 0, 'skipped', true], how);
+    assert.match(r.log.filter((l) => l.chat).map((l) => l.text).join('\n'), /本輪工作流完成 ✅/, how);
+  }
+});
+
 test('重新啟動時在等的是審查者的帳號：先等完，作者不會先開始；兩次重新啟動後，作者照樣知道自己交過什麼；卡片上能換審查者、調整上限；暫停過的等你按繼續', async () => {
   const roles = { implement: { enabled: true, author: { provider: 'fake2' }, reviewer: { provider: 'fake' }, maxRounds: 3, humanGate: false } };
   const waiting = () => outOfQuota({ config: structuredClone(roles) }, { executor: [{ tool: 'submit_work', args: { summary: 'slugs are lower case now' } }], code_reviewer: [{ error: LIMIT }] });
