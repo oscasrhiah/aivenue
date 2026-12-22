@@ -58,9 +58,9 @@ export function takeOut(key: string, files: Pending[]) {
   for (const f of files) if (f.preview) URL.revokeObjectURL(f.preview);
 }
 
-/** Sent: what went is cleared, not what was written since. */
+/** Sent: what went is cleared, not what was written since, after it or instead of it (nor what is on its way itself: its own answer clears that). */
 export function sent(key: string, text: string, files: Pending[] = []) {
-  keepUnsent(key, (u) => ({ text: u.text === text ? '' : u.text }));
+  keepUnsent(key, (u) => ({ text: u.text.startsWith(text) && !u.way?.some((w) => w.text && u.text.startsWith(w.text)) ? u.text.slice(text.length).trimStart() : u.text }));
   takeOut(key, files);
 }
 

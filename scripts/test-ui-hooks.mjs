@@ -211,15 +211,30 @@ test('還沒送出的內容依對話分開記住：離開頁面時還在上傳�
   assert.deepEqual(urls.gone, [], 'the picture still shows');
   assert.equal(U.unsentOf('new').text, '新的任務');
   assert.deepEqual(U.unsentOf('t2'), { text: '', files: [] });
-  // Sent, while something more was written: that stays.
-  U.keepUnsent('t1', () => ({ text: '第二則訊息，還有' }));
+  // Sent, while something more was written: only that stays.
+  U.keepUnsent('t1', () => ({ text: '第二則訊息 還有這個' }));
   U.attach('t1', [anImage('later.png')], upload, () => undefined);
   U.sent('t1', back.text, back.files);
-  assert.equal(U.unsentOf('t1').text, '第二則訊息，還有');
+  assert.equal(U.unsentOf('t1').text, '還有這個');
   assert.deepEqual(U.unsentOf('t1').files.map((f) => f.name), ['later.png']);
   assert.deepEqual(urls.gone, ['blob:a.png'], 'its preview is let go, the other one not');
-  U.sent('t1', '第二則訊息，還有', U.unsentOf('t1').files);
+  // Written anew instead: all of it stays.
+  U.sent('t1', '第二則訊息', U.unsentOf('t1').files);
+  assert.equal(U.unsentOf('t1').text, '還有這個');
+  U.sent('t1', '還有這個', U.unsentOf('t1').files);
   assert.deepEqual([U.unsentOf('t1').text, U.unsentOf('t1').files], ['', []]);
+  // To a workflow at work: the longer text on its way too, before the first is confirmed. Nothing of it is left behind.
+  const answers = [];
+  const send = () => new Promise((ok) => answers.push(ok));
+  U.keepUnsent('t3', () => ({ text: '改成表格' }));
+  const first = U.handOver('t3', send);
+  U.keepUnsent('t3', () => ({ text: '改成表格，加測試' }));
+  const second = U.handOver('t3', send);
+  answers[0](true);
+  await first;
+  answers[1](true);
+  await second;
+  assert.equal(U.unsentOf('t3').text, '');
   assert.deepEqual(discarded, [], 'what was sent is not thrown away');
 });
 
