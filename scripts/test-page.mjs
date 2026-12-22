@@ -1252,6 +1252,20 @@ test('檔案還原後，開著的視窗的「內容」、展開的「預覽」�
   await p.until(`${content} === 'by the agent'`);
 });
 
+test('檔案視窗的「取消還原」只在放回來的就是這個檔案時才有：你自己放回去的也標已還原，按了會變成取消別的檔案，所以不給', onPage, async () => {
+  const p = await open({ runs: [chat('a', 'a', { run: { changes: { undo: 1 }, outputs: [file('README.md', 'modified', { restore: 'done' }), file('table.js', 'modified', { restore: 'done', undo: true })] } })], files: {} }, { hash: '#/run/a' });
+  await p.click('.outputs-head');
+  const said = async (row) => {
+    await p.at(`[...document.querySelectorAll('.out-row')].find((e) => e.textContent.includes('${row}')).querySelectorAll('button').forEach((b) => b.textContent === '看差異' && b.click())`);
+    const text = await p.until("document.querySelector('.dialog .diff') && document.querySelector('.dialog .restore-note').textContent.trim()");
+    await p.press('Escape');
+    await p.until("!document.querySelector('.dialog')");
+    return text;
+  };
+  assert.equal(await said('README.md'), '這個檔案已還原，下面是當時的改動。');
+  assert.equal(await said('table.js'), '這個檔案已還原，下面是當時的改動。 取消還原');
+});
+
 test('290 px 的側欄裡，檔案清單和檔案視窗的標題都寫出整個路徑，看得出「還原」的是哪一個檔案', onPage, async () => {
   const name = 'packages/ui/src/components/RoleSettings.tsx';
   const p = await open({ vscode: true, runs: [chat('a', 'a', { run: { changes: {}, outputs: [file(name, 'modified')] } })], files: {} }, { width: 290, hash: '#/run/a' });

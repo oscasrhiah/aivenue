@@ -85,7 +85,7 @@ export function FileWindow({ run, path, abs, onClose, returnFocus }: { run: Work
       }
     >
       {/* 「取消還原」 is for all that went back together: offered here when that was this one file. */}
-      {row?.restore === 'done' && run.changes?.undo === 1 ? (
+      {row?.restore === 'done' && row.undo && run.changes?.undo === 1 ? (
         <RestoreNote run={run} r={r} what={restored} />
       ) : (
         (row?.restore === 'done' || r.said) && (

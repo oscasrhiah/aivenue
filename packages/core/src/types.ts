@@ -1227,6 +1227,8 @@ export interface OutputFile {
   mtime?: number;
   /** What was there when the workflow started is kept, so 還原 can bring it back; or it was brought back (changes.ts). */
   restore?: 'can' | 'done';
+  /** 「取消還原」 puts this one back. (Not one somebody had put back by hand: it counts as brought back, too.) */
+  undo?: true;
 }
 
 /** A file of a comparison between two states of a folder (changes.ts). `from`: its name before, when it was renamed. */
