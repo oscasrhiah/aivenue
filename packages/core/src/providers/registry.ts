@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { ArgGroup, AuthMode, CatalogProvider, ModelInfo, ProviderInfo, ProviderSpec } from '../types';
-import { capture, childPath, isFile, openTerminal, resolveCommand, searchedPlaces, specCommand, takesEffort, terminalLine, type TerminalRequest } from '../proc';
+import { capture, childPath, isFile, needsCmd, ONLY_THROUGH_CMD, openTerminal, resolveCommand, searchedPlaces, specCommand, takesEffort, terminalLine, type TerminalRequest } from '../proc';
 import type { SecretStore } from '../secrets';
 import { SharedJson } from '../sharedFile';
 import { L } from '../i18n';
@@ -275,6 +275,9 @@ function withSharedOnly(p: ProviderSpec): ProviderSpec {
   const known = BUILTIN_PROVIDERS.find((b) => b.id === p.id || b.command === p.command)?.run.sharedOnly;
   return !known || !p.run || p.run.sharedOnly ? p : { ...p, run: { ...p.run, sharedOnly: known } };
 }
+
+/** Whether a tool is always given arguments with quotes in them (Codex takes its MCP servers so). */
+const quoted = ({ run, mcpFlags }: ProviderSpec) => [run.common, run.tail, mcpFlags].some((groups) => groups?.flat().some((a) => a.includes('"')));
 
 /** How often reading looks whether the other hub changed the file: the providers are read all the time. */
 const LOOK_MS = 1000;
@@ -758,6 +761,8 @@ export class ProviderRegistry {
             (answer.said ? L(`它的回應：${answer.said}`, `It said: ${answer.said}`) : ''),
         );
       }
+      // Its version was read, but no agent would start: said here, not in the middle of a workflow.
+      if (needsCmd(resolveCommand(program)) && quoted(spec)) throw new Error(L('沒有儲存：', 'Not saved: ') + ONLY_THROUGH_CMD(path.basename(program)));
       this.versions.set(program, { at: Date.now(), version: answer.version });
     }
     const tool = toolOf(spec);

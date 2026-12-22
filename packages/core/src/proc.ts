@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { endNow, endProcesses, endTree } from './endProcesses';
+import { L } from './i18n';
 
 const isWin = process.platform === 'win32';
 
@@ -206,7 +207,10 @@ export function resolveCommand(command: string): ResolvedCommand | undefined {
   if (isWin && /\.(cmd|bat)$/i.test(found)) {
     try {
       const text = fs.readFileSync(found, 'utf8');
-      const targets = [...text.matchAll(/"%(?:dp0|~dp0)%\\?([^"]+)"/gi)].map((m) => m[1]).filter((t) => !/^node(\.exe)?$/i.test(t));
+      // npm's say %dp0%; pnpm's, yarn's and older ones of npm look for a node.exe beside themselves by %~dp0. (Any other
+      // %~dp0 may be in a wrapper of the user's own, which does more than start a program.)
+      const names = /"%~dp0\\node\.exe"/i.test(text) ? /"%~dp0\\([^"]+)"/gi : /"%dp0%\\?([^"]+)"/gi;
+      const targets = [...text.matchAll(names)].map((m) => m[1]).filter((t) => !/^node(\.exe)?$/i.test(t));
       const target = targets[targets.length - 1];
       if (target) {
         const abs = path.join(path.dirname(found), target);
@@ -279,12 +283,14 @@ function readHead(file: string): string {
 
 /** Characters cmd.exe acts on even inside quotes, or that end a quoted argument. */
 const CMD_UNSAFE = /[&|<>^%!"\r\n]/;
+/** Whether a program can only be started through cmd.exe (a .cmd that is no known shim), which such arguments must not reach. */
+export const needsCmd = (cmd?: ResolvedCommand): boolean => cmd?.prefixArgs[0] === '/d' && /cmd(\.exe)?$/i.test(cmd.file);
+export const ONLY_THROUGH_CMD = (name: string) => L(`${name} 只能經由 cmd.exe 啟動，而它收到的參數裡有 cmd.exe 會誤讀的字元（例如引號或換行）。請在「供應商與帳號」按「指定程式…」，改選它真正執行的 .exe 或 .js`, `${name} can only be started through cmd.exe, and it is given arguments with characters cmd.exe would misread (such as quotes or line breaks). On the Providers page press "Choose the program…" and pick the .exe or .js that it runs`);
 
 export function spawnResolved(cmd: ResolvedCommand, args: string[], opts: SpawnOptions): ChildProcess {
   // The cmd.exe fallback would run text after `&` or `|` in an argument (a model name, a file name...) as a command.
-  if (cmd.prefixArgs[0] === '/d' && /cmd(\.exe)?$/i.test(cmd.file)) {
-    const bad = args.find((a) => CMD_UNSAFE.test(a));
-    if (bad !== undefined) throw new Error(`${path.basename(cmd.display)} can only be started through cmd.exe, and an argument contains characters cmd.exe would interpret: ${bad.slice(0, 80)}`);
+  if (needsCmd(cmd)) {
+    if (args.some((a) => CMD_UNSAFE.test(a))) throw new Error(ONLY_THROUGH_CMD(path.basename(cmd.display)));
     // cmd.exe takes a pair of quotes off the whole line (/s): this one, not the one around a program in "my tools (x86)".
     const [d, s, c, ...line] = [...cmd.prefixArgs, ...args];
     return spawn(cmd.file, [d, s, c, `"${line.map(quoteWin).join(' ')}"`], { windowsHide: true, ...opts, windowsVerbatimArguments: true });
@@ -409,7 +415,7 @@ export function terminalLine(opts: TerminalRequest): string {
     if (opts.raw !== undefined) return opts.raw;
     const { file, prefixArgs } = opts.command!;
     // (A .cmd that would be started through cmd.exe: the terminal is one.)
-    return [...(prefixArgs[0] === '/d' ? prefixArgs.slice(3) : [file, ...prefixArgs]), ...(opts.args ?? [])].map(quoteWin).join(' ');
+    return [...(needsCmd(opts.command) ? prefixArgs.slice(3) : [file, ...prefixArgs]), ...(opts.args ?? [])].map(quoteWin).join(' ');
   }
   // POSIX terminals may not pass the environment on (a terminal server), so it is exported in the line too.
   const exports = Object.entries(opts.env ?? {})

@@ -9,7 +9,7 @@ import { build } from 'esbuild';
 
 // 模型清單不能因為 CLI 讀取失敗就變成空的：先重試，再用上一次成功的清單，最後用內建的免費模型。
 const bundled = await build({
-  stdin: { contents: `export { ProviderRegistry, tomlSetting } from './packages/core/src/providers/registry'; export { PROVIDER_TEMPLATES } from './packages/core/src/providers/builtin'; export { capture, cliEnv, resolveCommand, specCommand, terminalLine } from './packages/core/src/proc';`, resolveDir: process.cwd() },
+  stdin: { contents: `export { ProviderRegistry, tomlSetting } from './packages/core/src/providers/registry'; export { PROVIDER_TEMPLATES } from './packages/core/src/providers/builtin'; export { capture, cliEnv, needsCmd, resolveCommand, specCommand, terminalLine } from './packages/core/src/proc';`, resolveDir: process.cwd() },
   bundle: true,
   platform: 'node',
   format: 'cjs',
@@ -18,7 +18,7 @@ const bundled = await build({
 });
 const mod = { exports: {} };
 new Function('require', 'module', 'exports', bundled.outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
-const { ProviderRegistry, tomlSetting, PROVIDER_TEMPLATES, capture, cliEnv, resolveCommand, specCommand, terminalLine } = mod.exports;
+const { ProviderRegistry, tomlSetting, PROVIDER_TEMPLATES, capture, cliEnv, needsCmd, resolveCommand, specCommand, terminalLine } = mod.exports;
 
 const node = process.execPath;
 const ok = (...ids) => ['-e', `console.log(${JSON.stringify(ids.join('\n'))})`];
@@ -128,6 +128,16 @@ test('Windows：自己寫的 .cmd 放在名稱有空格或括號的資料夾也�
     const line = terminalLine({ title: 'x', command: resolveCommand(cmd), args: ['auth', 'two words'] });
     assert.deepEqual(JSON.parse(execFileSync('cmd.exe', ['/d', '/s', '/c', `"${line}"`], { encoding: 'utf8', windowsVerbatimArguments: true })), ['auth', 'two words'], dir);
   }
+  // A shim that looks for node.exe beside itself (pnpm, yarn) is read like npm's: its script is started directly.
+  const pnpm = program('p n p m/tool.cmd', '@SETLOCAL\r\n@IF EXIST "%~dp0\\node.exe" (\r\n  "%~dp0\\node.exe"  "%~dp0\\..\\echo.js" %*\r\n) ELSE (\r\n  node  "%~dp0\\..\\echo.js" %*\r\n)\r\n');
+  assert.deepEqual([needsCmd(resolveCommand(pnpm)), resolveCommand(pnpm).prefixArgs], [false, [js]]);
+  // Codex is always given arguments with quotes, which must not go through cmd.exe: a wrapper of one's own is refused here, not in a workflow.
+  const own = path.join(standIns, 'plain', 'wrap.cmd');
+  await assert.rejects(r.setProgram('codex', own), /^Error: 沒有儲存：wrap\.cmd 只能經由 cmd\.exe 啟動.*改選它真正執行的 \.exe 或 \.js$/);
+  await assert.rejects(capture(own, ['two\nlines']), /只能經由 cmd\.exe 啟動/);
+  await r.setProgram('claude', own);
+  await r.setProgram('codex', pnpm);
+  assert.equal(saved(r).settings.codex.program, pnpm);
   // What it says in this computer's code page (here: cmd.exe's own words for a command it does not know).
   await r.setProgram('lost');
   const said = (await capture(program('my tools/wrong.cmd', '@aivenue-no-such-program\r\n'), ['--version'])).stderr;
