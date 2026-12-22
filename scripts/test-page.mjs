@@ -60,6 +60,7 @@ function standInHub(data) {
       window.push('workflows', lists());
     },
     'attachments.upload': ({ name }) => ({ name, path: `/up/${name}`, size: 1 }),
+    'processes.inspect': () => data.process,
     // A message starts the workflow the test has ready (`next`).
     'workflows.start': ({ config }) => {
       data.runs.push({ ...data.next, config });
@@ -267,7 +268,7 @@ test('進度面板記得上次的開合（桌面版和 VS Code 各自一份）�
   assert.equal(await p.at(open_), 'true');
   await p.at("window.refuse = ''");
   await p.click('.pp-head');
-  await p.until(`${open_} === 'false'`);
+  await p.until(`${open_} === 'false' && !document.querySelector('.dock .note.err')`);
   assert.equal(await go(p, 'b'), 'false');
   // VS Code keeps its own.
   p = await open({ ...data(), vscode: true, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', progressPanel: { app: false } } }, { hash: '#/run/a' });
@@ -432,6 +433,32 @@ test('核准沒有生效時，原因留在卡片那裡，卡片收掉後也看�
   await p.until("!document.querySelector('.approvals')");
 });
 
+test('工作面板的開合沒存成時的紅字：下一次存成了就消失，也可以自己關掉；別的事出的錯不會跟著消失', onPage, async () => {
+  const p = await open({ runs: [chat('a', 'a', { run: LIVE })] }, { hash: '#/run/a' });
+  const button = '.topbar [aria-label="工作面板"]';
+  const shown = "!!document.querySelector('.work-panel')";
+  await p.at("window.refuse = 'settings.json is locked'");
+  await p.click(button);
+  assert.equal(await p.until(NOTE), '工作面板的開合沒有存下來：settings.json is locked');
+  assert.equal(await p.at(shown), false);
+  await p.at("window.refuse = ''");
+  await p.click(button);
+  await p.until(`${shown} && !${NOTE}`);
+  await p.at("window.refuse = 'settings.json is locked'");
+  await p.click(button);
+  await p.until(NOTE);
+  await p.click('.dock .note.err button');
+  await p.until(`!${NOTE}`);
+  // Something else went wrong: a choice that is saved says nothing about that.
+  await p.at("window.refuse = ''; window.refused['workflows.pause'] = 'cannot pause now'");
+  await p.click('.send');
+  assert.equal(await p.until(NOTE), 'cannot pause now');
+  await p.click(button);
+  await p.until(`!${shown}`);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(await p.at(NOTE), 'cannot pause now');
+});
+
 test('送出後先去別的頁面，開始後留在那裡，不會被帶到新的對話；設定頁的「返回對話」則到剛送出的那一則；還沒開始就回來的，照樣接著顯示；編輯後重新送出也一樣', onPage, async () => {
   const over = chat('b', 'b', { run: { config: { ...chat('b', 'b').config, threadId: 'b' } } });
   const p = await open({ runs: [over, chat('c', 'c')], providers: PROVIDERS, next: chat('n1', 'n1', { run: LIVE }) }, { hash: '#/new' });
@@ -556,6 +583,17 @@ test('對話載入時寫「載入中…」，找不到的寫明並可以開新�
   assert.equal(await p.at(BOX), null);
   await p.click('.chat-deleted .btn');
   await p.until(`location.hash === '#/new' && !!${BOX}`);
+});
+
+test('背景程序的視窗在 290 px 的側欄裡，很長的日誌路徑也不會超出視窗', onPage, async () => {
+  const proc = { pid: 4321, purpose: '下載資料', cleanup: 'keep', agentId: 'x', startedAt: NOW, alive: true };
+  const log = 'C:\\Users\\someone\\AppData\\Local\\Temp\\downloads_of_today\\test_data_part_1.log';
+  const p = await open({ vscode: true, runs: [chat('a', 'a', { run: { ...LIVE, processes: [proc], steps: [{ id: '1', title: 'x', status: 'in_progress' }] } })], process: { ...proc, runtimeSec: 5, log, logTail: ['10%'] } }, { width: 290, hash: '#/run/a' });
+  await p.click('.pp-head');
+  await p.at("[...document.querySelectorAll('.pp-chip')].find((b) => b.textContent.includes('4321')).click()");
+  const [text, path_, inside] = await p.until("(() => { const h = document.querySelector('.detail-window .dw-heading .mono'); if (!h) return; const box = document.querySelector('.detail-window .dialog-body'); const range = document.createRange(); range.selectNodeContents(h); return [h.textContent, Math.round(Math.max(...[...range.getClientRects()].map((r) => r.right))), Math.round(box.getBoundingClientRect().right - parseFloat(getComputedStyle(box).paddingRight))]; })()");
+  assert.equal(text, log);
+  assert.ok(path_ <= inside, `the path ends at ${path_}, the window's text at ${inside}`);
 });
 
 /** Deletes the conversation of a row through its ⋯ menu, by keyboard, up to the question (then `yes`). */

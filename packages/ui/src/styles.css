@@ -8765,6 +8765,7 @@ label > input[type="radio"] {
 
 /* A section heading inside a window: the same as a section in the workflow settings window (14/600, the text colour). */
 .dw-heading {
+  overflow-wrap: anywhere;
   margin: var(--sp-2) 0 0;
   font-size: var(--fs-14);
   font-weight: 600;

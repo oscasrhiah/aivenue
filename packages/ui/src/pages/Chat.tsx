@@ -1313,10 +1313,21 @@ export function Chat({ id }: { id?: string }) {
     if (isWide) setPanelOver(false);
   }, [isWide]);
   const [detail, setDetail] = useState<WorkDetail>();
+  // A choice that could not be saved (a panel open or not) is said until one is, or the note is closed. What else went
+  // wrong stays.
+  const unsaved = useRef<string>(undefined);
+  const onSaved = (failed?: string) => {
+    const last = unsaved.current;
+    unsaved.current = failed;
+    setError((now) => failed ?? (now === last ? undefined : now));
+  };
   const showPanel = (v: boolean) => {
     if (!v) panelBtn.current?.focus();
     if (!isWide) return setPanelOver(v);
-    saveSettings({ workPanel: v }).catch((e: Error) => setError(e.message));
+    saveSettings({ workPanel: v }).then(
+      () => onSaved(),
+      (e: Error) => onSaved(t(`工作面板的開合沒有存下來：${e.message}`, `Whether the work panel is open was not saved: ${e.message}`)),
+    );
   };
   /** Show an agent's card, as its window's button asks: the page then stays there instead of following the newest entries. */
   const showCard = (a: AgentRunInfo) => {
@@ -1968,7 +1979,7 @@ export function Chat({ id }: { id?: string }) {
                   </button>
                 </div>
               )}
-              <ProgressPanel key={run.id} run={run} providers={providers} onGo={showCard} resultShown={resultShown(run)} beside={panel && isWide} wide={isWide} side={host?.host === 'vscode' ? 'vscode' : 'app'} onError={setError} />
+              <ProgressPanel key={run.id} run={run} providers={providers} onGo={showCard} resultShown={resultShown(run)} beside={panel && isWide} wide={isWide} side={host?.host === 'vscode' ? 'vscode' : 'app'} onSaved={onSaved} />
               {composer}
             </div>
           </div>
