@@ -32,6 +32,15 @@ function registry() {
 const spec = (src) => ({ id: 'fake-oc', name: 'Fake', command: node, run: { common: [], prompt: 'stdin' }, output: 'text', modelSource: src, models: ['opencode/builtin-free'] });
 const ids = (list) => list.map((m) => m.id);
 
+test('工具換了安裝位置：先前存下的供應商（經 OpenCode 接的 API）也會到內建的新位置找，自己加的位置仍排在前面', () => {
+  const r = registry();
+  const { commandPaths } = r.get('opencode');
+  r.upsert({ ...spec(undefined), id: 'my-api', command: 'opencode', commandPaths: ['~/mine/opencode', commandPaths[1]] });
+  assert.deepEqual(r.get('my-api').commandPaths, ['~/mine/opencode', commandPaths[1], commandPaths[0], ...commandPaths.slice(2)]);
+  r.upsert({ ...spec(undefined), id: 'other', commandPaths: ['~/other'] });
+  assert.deepEqual(r.get('other').commandPaths, ['~/other']);
+});
+
 test('CLI 讀不到時用重試參數讀', async () => {
   const r = registry();
   r.upsert(spec({ type: 'command', args: fail, retryArgs: ok('opencode/a-free', 'opencode-go/kimi-k3') }));

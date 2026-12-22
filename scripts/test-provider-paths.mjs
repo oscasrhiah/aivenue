@@ -50,12 +50,15 @@ test('OpenCode：找得到 OpenCode Desktop 現在的安裝位置（ai.opencode.
   });
 });
 
-test('OpenCode：舊版 Desktop 的位置（@opencodedesktop）和官方安裝程式的位置照樣找得到；兩個 Desktop 位置都在時用新的', () => {
+test('OpenCode：舊版 Desktop 的位置（@opencodedesktop）和官方安裝程式的位置照樣找得到；幾個 Desktop 位置都在時用新的', () => {
   withHome((home) => {
     const old = place(home, 'AppData/Local/Programs/@opencodedesktop/resources/opencode-cli.exe');
     assert.equal(specCommand(opencode), old);
     const cur = place(home, 'AppData/Local/Programs/ai.opencode.desktop/resources/opencode-cli.exe');
     assert.equal(specCommand(opencode), cur);
+    // 2.6 moved it to the top of the install folder.
+    const moved = place(home, 'AppData/Local/Programs/ai.opencode.desktop/opencode-cli.exe');
+    assert.equal(specCommand(opencode), moved);
   });
   withHome((home) => {
     const official = place(home, '.opencode/bin/opencode');

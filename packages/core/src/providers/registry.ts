@@ -255,6 +255,12 @@ export function posixInstallLine(cmd: string, run: string, isNpm: boolean, intro
   return `${head}; ${ifElse(absent('npm'), noNpm, `${findFolder}; ${ifElse('[ ! -w "$AIV_W" ]', needsSudo, attempt(eaccesAfter))}`)}`;
 }
 
+/** A saved provider that runs a built-in tool (an API through OpenCode) keeps the places known when it was saved: a tool that moved since is also looked for where the built-in one is. */
+function located(p: ProviderSpec): ProviderSpec {
+  const known = BUILTIN_PROVIDERS.find((b) => b.command === p.command && b.commandPaths)?.commandPaths;
+  return known && p.commandPaths && known.some((x) => !p.commandPaths!.includes(x)) ? { ...p, commandPaths: [...new Set([...p.commandPaths, ...known])] } : p;
+}
+
 export class ProviderRegistry {
   private file: string;
   private stored: StoredProviders = { providers: [], hidden: [], settings: {}, accounts: [] };
@@ -560,9 +566,9 @@ export class ProviderRegistry {
     const out: ProviderSpec[] = [];
     for (const b of BUILTIN_PROVIDERS) {
       if (this.stored.hidden.includes(b.id)) continue;
-      out.push(this.stored.providers.find((p) => p.id === b.id) ?? b);
+      out.push(located(this.stored.providers.find((p) => p.id === b.id) ?? b));
     }
-    for (const p of this.stored.providers) if (!BUILTIN_PROVIDERS.some((b) => b.id === p.id) && !RETIRED_BUILTINS.includes(p.id)) out.push(p);
+    for (const p of this.stored.providers) if (!BUILTIN_PROVIDERS.some((b) => b.id === p.id) && !RETIRED_BUILTINS.includes(p.id)) out.push(located(p));
     // Each extra account runs the same tool with its own config folder, as a provider of its own.
     for (const a of this.stored.accounts) {
       const base = out.find((s) => s.id === a.providerId && s.accounts);
