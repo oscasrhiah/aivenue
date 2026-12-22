@@ -1017,6 +1017,8 @@ export interface WorkflowConfig {
   dryRun?: boolean;
   /** The flow mode the role layout was set from (flowMode.ts); absent = custom settings. */
   flow?: 'standard' | 'review';
+  /** The saved preset the settings came from (its id); empty once another flow was picked over it: the rest is still the preset's. */
+  preset?: string;
   /**
    * Independent review (flow mode "review"): nobody implements; the code reviewer reviews the change named here and its
    * report is the result. Kept by follow-ups, so the reviewer stays the reviewer after compaction, a restart or a pasted

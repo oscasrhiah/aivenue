@@ -4,7 +4,8 @@
  * back shows it again. Never saved (someone may have pasted a key): closing or reloading the window loses it.
  */
 import { useSyncExternalStore } from 'react';
-import type { Attachment } from '../../core/src/types';
+import type { Setup } from '../../core/src/flowMode';
+import type { Attachment, WorkflowConfig } from '../../core/src/types';
 
 /** A file in the message box. `preview`: a picture's address in this page, let go when the file leaves the box. */
 export type Pending = { key: string; name: string; size: number; status: 'uploading' | 'ready' | 'error'; att?: Attachment; preview?: string; error?: string };
@@ -16,6 +17,10 @@ export interface Unsent {
   sending?: boolean;
   /** The answer begun to the conversation's open question or decision (there is one at a time), by its id. */
   answer?: { id: string; picked?: string; text?: string; num?: string };
+  /** Settings chosen for this message that nothing else keeps (draftInit.ts): they come back with its text. */
+  settings?: Partial<WorkflowConfig>;
+  /** The user's own setup before another flow was picked in this conversation. Stays when the message is sent. */
+  own?: Setup;
 }
 
 /** The new-chat page's place; a conversation's is its thread id, the same for each of its messages. */

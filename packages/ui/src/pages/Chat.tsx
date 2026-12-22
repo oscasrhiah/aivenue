@@ -20,9 +20,10 @@ import { Approvals, FullAccessBanner, OutsideChanges, WorktreeCard } from '../co
 import { CompactFailedAsk, ContextAsk, ContextPie } from '../components/ContextPie';
 import { ProgressList, ProgressPanel, ProgressToggle, progressSettled } from '../components/Progress';
 import { RenameInput } from '../components/Rename';
-import { defaultDraft, isAuto, RolePills, RoleSettings, useAssignPreview, type RoleDraft } from '../components/RoleSettings';
+import { defaultDraft, isAuto, RolePills, RoleSettings, useAssignPreview, type FlowControl, type RoleDraft } from '../components/RoleSettings';
 import { saveSettings, useAppSettings, useT, type T } from '../i18n';
-import { draftInit, forNewConversations, type DraftInit } from '../draftInit';
+import { draftInit, forNewConversations, forNextMessage, onceOnly, runPatch, withKept, type DraftInit } from '../draftInit';
+import { flowInUse, settingsOf, setupOf, withSettings, type Setup } from '../../../core/src/flowMode';
 import { followUpGoal } from '../followUp';
 import { chatLines, deliverableRows, resultText, verificationStates, workItems, type ChatLine, type VerificationState } from '../timeline';
 import { CheckRows } from '../components/Checks';
@@ -31,7 +32,7 @@ import { cx, duration, folderName, fullTime, modelLabel, msgTime, providerName, 
 import { Markdown } from '../components/Markdown';
 import { CopyButton } from '../components/CopyButton';
 import { headClickToggles, isFolded, previewLine, setFolded } from '../finalFold';
-import { answered, attach, dropUnsent, keepAnswer, keepUnsent, NEW_CHAT, sent, takeOut, useUnsent, type Pending } from '../unsent';
+import { answered, attach, dropUnsent, keepAnswer, keepUnsent, NEW_CHAT, sent, takeOut, unsentOf, useUnsent, type Pending } from '../unsent';
 import { ask } from '../components/Ask';
 import { RememberButton } from '../components/Memory';
 import { MsgTime } from '../components/MsgTime';
@@ -573,6 +574,7 @@ export function Composer({
   compact,
   onSafety,
   onAdvisor,
+  flow,
   runState,
   onPause,
   onResume,
@@ -598,6 +600,7 @@ export function Composer({
   compact?: boolean;
   onSafety?: (v: { permission?: PermissionLevel; isolation?: boolean }) => void;
   onAdvisor?: (v: AdvisorConfig) => void;
+  flow?: FlowControl;
   /** The send button becomes pause while agents work, and resume while paused. */
   runState?: 'running' | 'paused';
   /** Shown after the role pills (the shared-context pie). */
@@ -779,7 +782,7 @@ export function Composer({
             e.target.value = '';
           }}
         />
-        <RolePills draft={draft} providers={providers} onOpen={onOpenRoles} preview={preview} compact={compact} onSafety={onSafety} onAdvisor={onAdvisor} unassigned={unassigned} />
+        <RolePills draft={draft} providers={providers} onOpen={onOpenRoles} preview={preview} compact={compact} onSafety={onSafety} onAdvisor={onAdvisor} unassigned={unassigned} flow={flow} />
         {extra}
         {/* Right-click while it runs or is paused: a shortcut to stopping it (the header's 停止 is the way in view; both
             ask the same question). */}
@@ -848,6 +851,11 @@ function UserMessage({ run, text, active, config }: { run: WorkflowRun; text: st
   const [value, setValue] = useState(text);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  // The settings chosen for the next message went with it (`config`).
+  const resent = (id: string) => {
+    keepUnsent(threadOf(run), () => ({ settings: undefined }));
+    navigate(`run/${id}`);
+  };
   if (!editing)
     return (
       <div className="user-msg-wrap">
@@ -877,7 +885,7 @@ function UserMessage({ run, text, active, config }: { run: WorkflowRun; text: st
                 if (active && !(await ask(t('重新送出會停止目前的工作流，用同一則訊息重新執行。要繼續嗎？', 'Re-sending stops the current workflow and runs the same message again. Continue?')))) return;
                 setBusy(true);
                 try {
-                  navigate(`run/${await hub.call<string>('workflows.edit', { id: run.id, goal: text, config })}`);
+                  resent(await hub.call<string>('workflows.edit', { id: run.id, goal: text, config }));
                 } catch (e) {
                   setBusy(false);
                   await ask((e as Error).message, { ok: t('知道了', 'OK') });
@@ -894,8 +902,7 @@ function UserMessage({ run, text, active, config }: { run: WorkflowRun; text: st
     setBusy(true);
     setError(undefined);
     try {
-      const id = await hub.call<string>('workflows.edit', { id: run.id, goal: value, config });
-      navigate(`run/${id}`);
+      resent(await hub.call<string>('workflows.edit', { id: run.id, goal: value, config }));
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -1247,8 +1254,9 @@ export function Chat({ id }: { id?: string }) {
     read: () => hub.call('settings.get'),
     makeDefault: () => defaultDraft(latest.current.providers, latest.current.host?.defaultCwd ?? ''),
     set: (d) => {
-      const cwd = latest.current.host?.defaultCwd;
-      setDraft((cur) => cur ?? (!d.cwd && cwd ? { ...d, cwd } : d));
+      const cwd = d.cwd || latest.current.host?.defaultCwd || '';
+      // (settingsOf: an earlier version saved a message's own fields with them.)
+      setDraft((cur) => cur ?? { ...settingsOf(d), cwd, ...unsentOf(NEW_CHAT).settings });
     },
     fail: setDraftError,
   });
@@ -1317,10 +1325,19 @@ export function Chat({ id }: { id?: string }) {
     if (follow.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
   });
 
-  const updateDraft = (d: RoleDraft) => {
+  // The user's own setup, once another flow was picked over it (`own` below), to come back to with 「原本的設定」: a
+  // conversation's is kept while the app runs, the one for new conversations in the settings (here too, until the saved
+  // one arrives). A conversation without one of its own, such as one started in that flow, goes back to the latter.
+  const ownNew = useRef<Setup | undefined>(undefined);
+  const ownKept = useUnsent(draftKey, (u) => u.own);
+  const before = (run ? ownKept : ownNew.current) ?? settings.flowBefore;
+  const updateDraft = (d: RoleDraft, own?: RoleDraft) => {
     setDraft(d);
-    // What is for one conversation only (whole-computer access, the security check) is not kept for new ones.
-    void saveSettings({ draft: forNewConversations(d) });
+    if (own) ownNew.current = forNewConversations(setupOf(own));
+    keepUnsent(NEW_CHAT, () => ({ settings: onceOnly(d) }));
+    // What is for one conversation only (whole-computer access, the security check, an independent review) is not kept
+    // for new ones.
+    saveSettings({ draft: forNewConversations(d, settings.draft ?? ownNew.current), ...(own ? { flowBefore: ownNew.current } : {}) }).catch((e) => setError((e as Error).message));
   };
 
   const active = !!run && (run.status === 'running' || run.status === 'paused' || run.status === 'waiting_human');
@@ -1328,7 +1345,11 @@ export function Chat({ id }: { id?: string }) {
   // In a conversation the settings stay editable: a running workflow takes them from the next agent on,
   // a finished one uses them for the follow-up message.
   const [runDraft, setRunDraft] = useState<RoleDraft | null>(null);
-  useEffect(() => setRunDraft(null), [id]);
+  // Chosen for the next message, so kept with its text: opening the conversation again shows both.
+  useEffect(() => {
+    const kept = run && unsentOf(draftKey).settings;
+    setRunDraft(kept ? withKept(run.config, kept, active) : null);
+  }, [id, !!run]); // eslint-disable-line react-hooks/exhaustive-deps
   const runShown: RoleDraft | null = run ? (runDraft ?? run.config) : draft;
   // An isolated run's config points at its temporary copy; follow-ups start from the user's project (see send), so
   // the composer and the settings show that folder too, unless another one was picked.
@@ -1339,21 +1360,18 @@ export function Chat({ id }: { id?: string }) {
   );
   // Who automatic assignment would pick for the next message: a new one, or the follow-up of one that is over.
   const preview = useAssignPreview(active ? null : shown, providers);
-  const changeSettings = (d: RoleDraft) => {
-    if (!run) return updateDraft(d);
+  const changeSettings = (d: RoleDraft, own?: RoleDraft) => {
+    if (!run) return updateDraft(d, own);
     setRunDraft(d);
+    keepUnsent(draftKey, () => ({ settings: forNextMessage(d, run.config, active), ...(own ? { own: setupOf(own) } : {}) }));
     if (active) {
-      hub.call('workflows.updateConfig', { id: run.id, patch: runPatch(d) }).catch((e) => setError((e as Error).message));
+      hub.call('workflows.updateConfig', { id: run.id, patch: runPatch(d, run.config) }).catch((e) => setError((e as Error).message));
     }
-  };
-  const runPatch = (d: RoleDraft) => {
-    const { plan, implement, subagents, permission, contextSharing, context, assignment, advisor, extraDirs, verify, limits } = d;
-    return { plan, implement, subagents, permission, contextSharing, context, assignment, advisor, extraDirs: extraDirs ?? [], verify, limits };
   };
   const applyNow = () => {
     if (!run) return;
     hub
-      .call('workflows.updateConfig', { id: run.id, patch: runPatch(runDraft ?? run.config), restart: true })
+      .call('workflows.updateConfig', { id: run.id, patch: runPatch(runDraft ?? run.config, run.config), restart: true })
       .then(() => setRolesOpen(false))
       .catch((e) => setError((e as Error).message));
   };
@@ -1384,9 +1402,8 @@ export function Chat({ id }: { id?: string }) {
     setError(undefined);
     let config: WorkflowConfig;
     if (run) {
-      const base = runDraft ?? run.config;
       config = {
-        ...base,
+        ...settingsOf(runDraft ?? run.config),
         // An isolated run worked in a temporary copy; follow-ups start from the user's project (unless a new folder was picked).
         cwd: runDraft && runDraft.cwd !== run.config.cwd ? runDraft.cwd : (run.worktree?.origCwd ?? run.config.cwd),
         title: goal.split('\n')[0].slice(0, 60),
@@ -1439,6 +1456,7 @@ export function Chat({ id }: { id?: string }) {
         if (!go) return false;
       }
       const newId = await hub.call<string>('workflows.start', { config });
+      keepUnsent(draftKey, () => ({ settings: undefined }));
       follow.current = true;
       // The next new conversation starts at Full auto again; this one keeps whole-computer access in its own config.
       if (draft?.permission === 'full') setDraft({ ...draft, permission: 'auto' });
@@ -1581,6 +1599,7 @@ export function Chat({ id }: { id?: string }) {
         // VS Code keeps the composer minimal: attach, permission, roles.
         compact={host?.host === 'vscode'}
         onAdvisor={(advisor) => changeSettings({ ...shown, advisor })}
+        flow={{ before, running: active ? (run.config.review ? 'review' : 'build') : undefined, onChange: changeSettings }}
         extra={run ? <ContextPie run={run} providers={providers} /> : undefined}
         onSafety={(v) => changeSettings({ ...shown, ...(v.permission ? { permission: v.permission } : {}), ...(v.isolation !== undefined && !active ? { isolation: v.isolation ? 'worktree' : 'none' } : {}) })}
         placeholder={
@@ -1758,7 +1777,7 @@ export function Chat({ id }: { id?: string }) {
                           <a href={`#/run/${run.config.replaces}`}>{t('查看原版本', 'See the original')}</a>
                         </div>
                       )}
-                      <UserMessage run={run} text={it.text} active={active} config={runDraft ? { ...run.config, ...runDraft } : run.config} />
+                      <UserMessage run={run} text={it.text} active={active} config={runDraft ? withSettings(run.config, runDraft) : run.config} />
                       {run.replacedBy && (
                         <div className="note small edit-link">
                           {t('這則訊息已重新送出。', 'This message was re-sent.')} <a href={`#/run/${run.replacedBy}`}>{t('前往新版本', 'Go to the new version')}</a>
@@ -1873,18 +1892,23 @@ export function Chat({ id }: { id?: string }) {
           notice={
             active
               ? t(
-                  '這段對話正在執行，改動在下一個開始的 agent 回合生效，按「立即重新派發」可馬上生效。模型、推理強度、權限、驗收與限制在下一個開始的 agent 回合生效，正在工作的 agent 不受影響。Skill 與角色指示要新開的對話才生效，接續中的對話不重送。按「立即重新派發」時，受影響的 agent 會停下並用新設定重新派發。你中途送出的訊息會立即送到正在工作的 agent。',
-                  'This conversation is running: changes apply from the next agent turn that starts, or now with "Re-dispatch now". Model, effort, permission, verification and limits apply from the next agent turn that starts; working agents keep theirs. Skills and role instructions apply to new conversations; a continued one is not sent them again. "Re-dispatch now" has affected agents stop and re-dispatch with the new settings. Messages you send mid-run reach the working agents right away.',
+                  '這段對話正在執行，改動在下一個開始的 agent 回合生效，按「立即重新派發」可馬上生效。模型、推理強度、權限、驗收與限制在下一個開始的 agent 回合生效，正在工作的 agent 不受影響。換成獨立審查或從獨立審查換走，從下一則訊息起生效。Skill 與角色指示要新開的對話才生效，接續中的對話不重送。按「立即重新派發」時，受影響的 agent 會停下並用新設定重新派發。你中途送出的訊息會立即送到正在工作的 agent。',
+                  'This conversation is running: changes apply from the next agent turn that starts, or now with "Re-dispatch now". Model, effort, permission, verification and limits apply from the next agent turn that starts; working agents keep theirs. Switching to or from an independent review applies from the next message. Skills and role instructions apply to new conversations; a continued one is not sent them again. "Re-dispatch now" has affected agents stop and re-dispatch with the new settings. Messages you send mid-run reach the working agents right away.',
                 )
               : run
                 ? t('變更會套用到你在這段對話接著送出的訊息。', 'Changes apply to the next message you send in this conversation.')
                 : undefined
           }
           canPickFolder={!!host?.canPickFolder}
+          before={before}
           onChange={changeSettings}
           onClose={() => setRolesOpen(false)}
           onReuse={() => {
-            if (run) updateDraft({ ...shown, cwd: run.worktree?.origCwd ?? run.config.cwd });
+            if (run) {
+              const d = forNewConversations({ ...shown, cwd: run.worktree?.origCwd ?? run.config.cwd });
+              // The user's own setup for new conversations is kept when this one brings another flow.
+              updateDraft(d, draft && flowInUse(draft) === 'custom' && flowInUse(d) !== 'custom' ? draft : undefined);
+            }
             setRolesOpen(false);
             navigate('new');
           }}

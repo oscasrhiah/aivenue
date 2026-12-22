@@ -3350,12 +3350,6 @@ textarea.code {
   margin: 0 1px;
 }
 
-/* The workflow gives way first (nearly alone), then the folder's name; the permission and the advisor are never cut. */
-.wf-row .wf-btn {
-  flex-shrink: 100;
-  min-width: var(--ctl-sm);
-}
-
 .wf-row .wf-folder {
   flex-shrink: 0;
   max-width: min(160px, 30%);
@@ -3365,6 +3359,18 @@ textarea.code {
 .wf-row > .perm-wrap {
   flex-shrink: 0;
   min-width: min-content;
+}
+
+/* The workflow gives way first (nearly alone, down to its icon and the chevron), then the folder's name; the permission
+   and the advisor are never cut. */
+.wf-row > .flow-wrap {
+  flex-shrink: 100;
+  min-width: 50px;
+}
+
+.wf-row .wf-btn {
+  flex-shrink: 1;
+  min-width: 0;
 }
 
 .adv-btn:not(.on) .adv-who {
@@ -3544,6 +3550,35 @@ textarea.code {
 .perm-menu.down {
   top: calc(100% + 6px);
   bottom: auto;
+}
+
+/* The flows: with many saved presets they scroll; the settings window's entry under them stays in view. */
+.perm-menu.flow-menu {
+  width: min(340px, calc(100vw - 32px));
+  max-height: min(60vh, 480px);
+}
+
+/* (Up to the menu's edge, so the focus ring of an entry is not cut off.) */
+.flow-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  overflow-y: auto;
+  margin: calc(-1 * var(--sp-1));
+  padding: var(--sp-1);
+}
+
+.flow-menu .perm-item,
+.flow-note {
+  flex-shrink: 0;
+}
+
+.flow-note {
+  padding: var(--sp-1) var(--sp-2);
+  font-size: var(--fs-12);
+  line-height: var(--lh-ui);
+  color: var(--muted);
 }
 
 .perm-item {

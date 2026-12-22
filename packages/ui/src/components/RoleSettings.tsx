@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeftRight, Asterisk, ChevronDown, ChevronRight, CircleOff, Folder, GitBranch, Lightbulb, Shuffle, Workflow, X } from 'lucide-react';
 import { Ico } from '../icons';
 import type { AdvisorConfig, AssignmentResult, AutoAssignPrefs, ContextConfig, ContextSharing, LimitsConfig, PermissionLevel, PreflightItem, ProviderInfo, ReviewTask, RoleConfig, StageConfig, VerifyConfig, WorkflowConfig, WorkflowPreset } from '../../../core/src/types';
@@ -9,13 +9,24 @@ import { hub, useModels, useQuotas } from '../api';
 import { advisorPairing } from '../../../core/src/advisorPairing';
 import { DECIDE_ITEM_MAX, DECIDE_MAX, decideItems, decideProblemText, decideProblems } from '../../../core/src/reviewDecide';
 import { fmtContext } from '../../../core/src/modelContext';
-import { applyReview, applyStandard, flowModeOf, keepFlowMark, leaveReview, STANDARD_ROUNDS } from '../../../core/src/flowMode';
+import { editFlow, flowModeOf, setupOf, STANDARD_ROUNDS, type Setup } from '../../../core/src/flowMode';
+import { FlowButton, roleCount, useFitsRight, useFlowPick, usePresets } from './FlowMenu';
 import { useT } from '../i18n';
 import { cx, modelLabel, providerColor, providerName } from '../util';
 import { Dialog, Hint, RadioList, Seg, Switch } from './Kit';
 import { folderExample } from '../settingsView';
 
 export type RoleDraft = Omit<WorkflowConfig, 'goal' | 'title'>;
+
+/**
+ * Picking another flow: the settings after it and, when the user's own setup is left, that one (`own`), which `before`
+ * is from then on. `running`: what the conversation's workflow is doing now, when it is not over.
+ */
+export interface FlowControl {
+  before?: Setup;
+  running?: 'build' | 'review';
+  onChange: (d: RoleDraft, own?: RoleDraft) => void;
+}
 
 export function defaultDraft(providers: ProviderInfo[], cwd = ''): RoleDraft {
   const ready = providers.filter((p) => p.installed && p.auth.state === 'logged_in').map((p) => p.spec.id);
@@ -30,13 +41,6 @@ export function defaultDraft(providers: ProviderInfo[], cwd = ''): RoleDraft {
     subagents: { enabled: true, allowed: ids, maxDepth: 1, maxConcurrent: 2 },
     assignment: { mode: 'auto', auto: DEFAULT_AUTO },
   };
-}
-
-/** A reviewer from another provider than the implementer when there is one (for a layout that had no reviewer). */
-function otherReviewer(d: RoleDraft, providers: ProviderInfo[]): RoleConfig | undefined {
-  const ready = providers.filter((p) => p.installed && p.auth.state === 'logged_in').map((p) => p.spec.id);
-  const id = ready.find((x) => x !== d.implement.author.provider);
-  return id ? { provider: id } : undefined;
 }
 
 export const DEFAULT_AUTO: AutoAssignPrefs = { priority: 'balanced', crossReview: true, failover: true };
@@ -130,8 +134,9 @@ function Dot({ id }: { id: string }) {
  * workflow keeps its shape (計畫 › 實作, who works in each); with nothing assignable it says so instead of naming
  * providers. A narrow composer (below 440px) shows one summary control instead, the permission first, which opens all
  * four in a popover (WfSummary). Everything else lives in the settings window; the full summary is each control's tooltip.
+ * `flow`: picking another flow from the workflow control's menu (FlowMenu.tsx).
  */
-export function RolePills({ draft, providers, onOpen, preview, compact, onSafety, onAdvisor, unassigned }: { draft: RoleDraft; providers: ProviderInfo[]; onOpen: () => void; preview?: AssignmentResult; compact?: boolean; onSafety?: (v: { permission?: PermissionLevel; isolation?: boolean }) => void; onAdvisor?: (v: AdvisorConfig) => void; unassigned?: boolean }) {
+export function RolePills({ draft, providers, onOpen, preview, compact, onSafety, onAdvisor, unassigned, flow }: { draft: RoleDraft; providers: ProviderInfo[]; onOpen: () => void; preview?: AssignmentResult; compact?: boolean; onSafety?: (v: { permission?: PermissionLevel; isolation?: boolean }) => void; onAdvisor?: (v: AdvisorConfig) => void; unassigned?: boolean; flow?: FlowControl }) {
   const t = useT();
   const name = (id: string) => providerName(providers, id);
   const auto = isAuto(draft);
@@ -177,7 +182,7 @@ export function RolePills({ draft, providers, onOpen, preview, compact, onSafety
         {n}
       </span>
     ));
-  const roles = (draft.plan.enabled ? 1 + (draft.plan.reviewer ? 1 : 0) : 0) + (draft.implement.enabled ? 1 + (draft.implement.reviewer ? 1 : 0) : 0);
+  const roles = roleCount(draft);
   // The same in words (a tooltip, a screen reader): the stages listed, without the arrow icons.
   const autoMark = auto ? t('自動', 'Auto') : '';
   const shortText = (draft.review ? [t('獨立審查', 'Review only'), name(reviewer)] : !plan.enabled ? [t('直接實作', 'No plan'), name(implement.author.provider)] : [[t('計畫', 'Plan'), implement.enabled ? t('實作', 'Build') : ''].filter(Boolean).join(t('、', ', ')), t(`${roles} 個角色`, `${roles} roles`)]).concat(autoMark ? [autoMark] : []);
@@ -247,7 +252,7 @@ export function RolePills({ draft, providers, onOpen, preview, compact, onSafety
         </button>
         <PermissionButton permission={permission} isolation={isolation} onChange={onSafety} onOpen={open} />
         <AdvisorButton value={advisor} providers={providers} onChange={onAdvisor} onOpen={open} mains={mains} />
-        <button type="button" className={cx('wf-ctl wf-btn', unassigned && 'warn')} onClick={open} title={details.join('\n')} aria-label={flowLabel}>
+        <FlowButton className={cx(unassigned && 'warn')} title={details.join('\n')} label={flowLabel} draft={draft} providers={providers} {...flow} onOpen={open}>
           <Ico i={auto ? Shuffle : Workflow} size={16} />
           {inPop ? (
             <span className="wf-text wf-long">{long}</span>
@@ -257,7 +262,7 @@ export function RolePills({ draft, providers, onOpen, preview, compact, onSafety
               <span className="wf-text wf-short">{short}</span>
             </>
           )}
-        </button>
+        </FlowButton>
       </>
     );
   };
@@ -952,7 +957,6 @@ export function AdvisorButton({ value, providers, onChange, onOpen, mains }: { v
   const ref = useRef<HTMLSpanElement>(null);
   const btn = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
-  const [shift, setShift] = useState(0);
   useEffect(() => {
     if (!open) return;
     const close = (e: Event) => {
@@ -965,13 +969,7 @@ export function AdvisorButton({ value, providers, onChange, onOpen, mains }: { v
       document.removeEventListener('keydown', close);
     };
   }, [open]);
-  // In a narrow panel (VS Code's sidebar) the menu would run past the right edge: move it left to fit.
-  useLayoutEffect(() => {
-    if (!open || !menu.current) return setShift(0);
-    const r = menu.current.getBoundingClientRect();
-    const over = r.right - shift - (document.documentElement.clientWidth - 8);
-    setShift(over > 0 ? Math.min(over, r.left - shift - 8) : 0);
-  }, [open, value.mode]);
+  const shift = useFitsRight(open, menu, value.mode);
   // No room above (the new chat's composer near the top of its page): it opens downwards.
   const down = useOpensDown(open, menu, value.mode);
   useMenuKeys(open, menu, btn, () => setOpen(false), false, '[role="radio"]');
@@ -1092,10 +1090,12 @@ export function RoleSettings({
   onApplyNow,
   onDryRun,
   runId,
+  before,
 }: {
   draft: RoleDraft;
   providers: ProviderInfo[];
-  onChange: (d: RoleDraft) => void;
+  /** `own`: the user's own setup, left for another flow (see FlowControl). */
+  onChange: (d: RoleDraft, own?: RoleDraft) => void;
   onClose: () => void;
   readOnly?: boolean;
   canPickFolder: boolean;
@@ -1112,15 +1112,15 @@ export function RoleSettings({
   onDryRun?: () => void;
   /** The conversation's latest workflow, whose settings these are (none: a new conversation's). */
   runId?: string;
+  /** The user's own setup, while another flow is on: "Custom" brings it back. */
+  before?: Setup;
 }) {
   const t = useT();
-  const [presets, setPresets] = useState<WorkflowPreset[]>([]);
+  const [presets, setPresets] = usePresets();
   const [presetName, setPresetName] = useState('');
-  useEffect(() => {
-    hub.call<WorkflowPreset[]>('presets.list').then(setPresets).catch(() => undefined);
-  }, []);
   // A change away from the standard layout drops the mode mark, so the settings then show as custom.
-  const set = (patch: Partial<RoleDraft>) => onChange(keepFlowMark({ ...draft, ...patch }));
+  const set = (patch: Partial<RoleDraft>) => onChange(editFlow(draft, patch));
+  const { pick, dialog } = useFlowPick(draft, before, presets, providers, onChange);
   const mode = flowModeOf(draft);
   const sub = draft.subagents;
   const auto = isAuto(draft) && !readOnly;
@@ -1224,7 +1224,7 @@ export function RoleSettings({
               labelledBy={flowTitle}
               hints="chosen"
               value={mode}
-              onChange={(m) => (m === 'standard' ? onChange(applyStandard(draft, otherReviewer(draft, providers))) : m === 'review' ? onChange(applyReview(draft, otherReviewer(draft, providers))) : mode === 'review' ? onChange(leaveReview(draft)) : set({ flow: undefined }))}
+              onChange={pick}
               choices={[
                 {
                   value: 'standard',
@@ -1253,18 +1253,19 @@ export function RoleSettings({
                 {
                   value: 'custom',
                   label: t('自訂', 'Custom'),
-                  hint: <Hint text={t('使用下面自己設定的角色配置。選「標準」會改掉計畫、審查、輪數、驗收與子 agent 的設定。', 'Uses the role layout set below. Choosing "Standard" replaces the plan, review, rounds, verification and sub-agent settings.')} />,
+                  hint: <Hint text={t('使用下面自己設定的角色配置。選「標準」會改掉計畫、審查、輪數、驗收與子 agent 的設定，再選回「自訂」就恢復原本的設定。', 'Uses the role layout set below. Choosing "Standard" replaces the plan, review, rounds, verification and sub-agent settings; choosing "Custom" again brings yours back.')} />,
                 },
               ]}
             />
           </section>
         )}
 
-        {!readOnly && presets.length > 0 && (
+        {dialog}
+        {!readOnly && !!presets?.length && (
           <div className="presets">
             {presets.map((p) => (
               <span key={p.id} className="preset">
-                <button className="chip-btn" onClick={() => onChange(keepFlowMark({ ...p.config, cwd: draft.cwd }))}>
+                <button className="chip-btn" onClick={() => pick(p)}>
                   {p.name}
                 </button>
                 <button className="icon-btn tiny" title={t(`刪除組合「${p.name}」`, `Delete the preset "${p.name}"`)} onClick={() => hub.call<WorkflowPreset[]>('presets.delete', { id: p.id }).then(setPresets)} aria-label={t(`刪除組合「${p.name}」`, `Delete the preset "${p.name}"`)}>
@@ -1452,9 +1453,8 @@ export function RoleSettings({
                 className="btn"
                 disabled={!presetName.trim()}
                 onClick={() => {
-                  const { cwd: _cwd, ...config } = draft;
                   hub
-                    .call<WorkflowPreset[]>('presets.save', { preset: { id: String(Date.now()), name: presetName.trim(), config } })
+                    .call<WorkflowPreset[]>('presets.save', { preset: { id: String(Date.now()), name: presetName.trim(), config: setupOf(draft) } })
                     .then(setPresets)
                     .then(() => setPresetName(''));
                 }}
