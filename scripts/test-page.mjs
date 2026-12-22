@@ -240,6 +240,75 @@ test('進度面板記得上次的開合（桌面版和 VS Code 各自一份）�
   assert.deepEqual(await p.at('window.saved'), [{ progressPanel: { vscode: false } }]);
 });
 
+const provider = (id, name, spec) => ({ spec: { id, name, ...spec }, installed: true, auth: { state: 'logged_in' } });
+const PROVIDERS = [provider('claude', 'Claude Code'), provider('codex', 'Codex', { approvals: { type: 'fallback', zh: 'Codex 無法逐項詢問', en: '' } })];
+/** The folded sections: name, value (as read out), and + when open. */
+const ROWS = "[...document.querySelectorAll('.wf-modal .sect-toggle')].map((b) => (b.getAttribute('aria-expanded') === 'true' ? '+' : '') + b.querySelector('span').textContent + '：' + b.querySelector('.sect-value').textContent)";
+const row = (name) => `[...document.querySelectorAll('.wf-modal .sect-fold')].find((s) => s.querySelector('.sect-toggle span').textContent === '${name}')`;
+
+test('工作流設定有八段先收成一行，寫出目前的值，和預設不同的有標示；用鍵盤展開；子 agent 的開關收著也能用；打開過的下次還開著；其他段照舊攤開', onPage, async () => {
+  const p = await open({ runs: [], providers: PROVIDERS });
+  const window_ = async () => {
+    await p.click('.composer .wf-folder');
+    await p.until("!!document.querySelector('.wf-modal .sect-fold')");
+  };
+  await window_();
+  const usual = ['權限與安全：全自動', '額外資料夾：沒有', '專案記憶：完整', '子 agent：開啟，2 家', '上下文分享：摘要加查閱', '共用上下文的容量與壓縮：256K，用到 80% 時壓縮', '顧問模式：關閉', '預檢與試跑：送出時自動檢查'];
+  assert.deepEqual(await p.at(ROWS), usual);
+  assert.equal(await p.at("document.querySelector('.sect-value.warn').textContent"), '全自動', 'the risk colour stays');
+  assert.deepEqual(await p.at("[...document.querySelectorAll('.wf-modal .sect:not(.sect-fold)')].map((s) => s.querySelector('.sect-title, label').textContent.trim())"), ['自動指派偏好', '流程模式', '工作資料夾', '計畫', '實作', '安全檢查', '目標驗收', '執行限制', '常用組合']);
+  // By keyboard: Enter opens it, a change inside shows on its row.
+  await p.at(`${row('專案記憶')}.querySelector('.sect-toggle').focus()`);
+  await p.press('Enter');
+  await p.until(`!!${row('專案記憶')}.querySelector('#' + CSS.escape(${row('專案記憶')}.querySelector('.sect-toggle').getAttribute('aria-controls')) + ' [role=radiogroup]')`);
+  await p.press('Tab', 'Tab', 'ArrowDown', 'Enter');
+  await p.until(`${ROWS}[2] === '+專案記憶：只讀，和預設不同'`);
+  // The switch beside a folded row.
+  await p.at(`${row('子 agent')}.querySelector('[role=switch]').click()`);
+  await p.until(`${ROWS}[3] === '子 agent：關閉，和預設不同'`);
+  await p.press('Escape');
+  await p.until("!document.querySelector('.wf-modal')");
+  await window_();
+  assert.deepEqual(await p.at(ROWS), usual.with(2, '+專案記憶：只讀，和預設不同').with(3, '子 agent：關閉，和預設不同'));
+});
+
+test('工作流設定收起來的段落：裡面有要你看的事就自己展開（這個權限做不到、顧問不會生效、預檢找不到額外資料夾），也收得回去；一行沒寫到的設定改過一樣有標示', onPage, async () => {
+  const claude = { provider: 'claude', model: 'claude-opus-5-5' };
+  const draft = { cwd: '/work/app', plan: { ...stage, author: claude }, implement: { ...stage, author: claude, reviewer: { provider: 'codex' } }, subagents: { enabled: true, allowed: ['claude', 'codex'], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' }, permission: 'ask', isolation: 'worktree', extraDirs: ['/gone/lib'], context: { shareOfWindow: 0.6 }, advisor: { mode: 'claude', claudeModel: 'sonnet' } };
+  const p = await open({ runs: [], providers: PROVIDERS, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', draft } });
+  await p.click('.composer .wf-folder');
+  await p.until("!!document.querySelector('.wf-modal .sect-fold')");
+  const rows = ['+權限與安全：手動核准，隔離模式，和預設不同', '額外資料夾：1 個，和預設不同', '專案記憶：完整', '子 agent：開啟，2 家', '上下文分享：摘要加查閱', '共用上下文的容量與壓縮：256K，用到 80% 時壓縮，和預設不同', '+顧問模式：Claude 原生，Sonnet，和預設不同', '預檢與試跑：送出時自動檢查'];
+  assert.deepEqual(await p.at(ROWS), rows);
+  assert.match(await p.at(`${row('權限與安全')}.textContent`), /Codex 無法逐項詢問/);
+  await p.at(`${row('權限與安全')}.querySelector('.sect-toggle').click()`);
+  await p.until(`${ROWS}[0] === '權限與安全：手動核准，隔離模式，和預設不同'`);
+  await p.at(`${row('預檢與試跑')}.querySelector('.sect-toggle').click()`);
+  await p.until(`!!${row('預檢與試跑')}.querySelector('.btn')`);
+  await p.at(`${row('預檢與試跑')}.querySelector('.btn').click()`);
+  await p.until(`${ROWS}[7] === '+預檢與試跑：1 個錯誤' && ${ROWS}[1] === '+額外資料夾：1 個，和預設不同'`);
+});
+
+// No page shows this view at the moment, so it is drawn without a browser.
+test('只能看的工作流設定也分層：同樣收成一行並寫出值，可以展開，裡面的控制項不能改', async () => {
+  const b = await build({ stdin: { contents: `export { RoleSettings } from './packages/ui/src/components/RoleSettings';`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', write: false, logLevel: 'silent', jsx: 'automatic', external: ['react', 'react-dom', 'react/jsx-runtime', 'lucide-react'] });
+  const require = createRequire(import.meta.url);
+  const m = { exports: {} };
+  const { window, WebSocket, document } = globalThis;
+  Object.assign(globalThis, { window: { __AIVENUE__: { wsUrl: 'ws://127.0.0.1:1/ws' }, addEventListener: () => undefined }, WebSocket: class {}, document: { activeElement: null } });
+  try {
+    new Function('require', 'module', 'exports', b.outputFiles[0].text)(require, m, m.exports);
+    const draft = { cwd: '/work/app', plan: stage, implement: stage, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 }, permission: 'full', advisor: { mode: 'cross' } };
+    const html = require('react-dom/server').renderToStaticMarkup(require('react').createElement(m.exports.RoleSettings, { draft, providers: PROVIDERS, readOnly: true, canPickFolder: false, onChange: () => undefined, onClose: () => undefined }));
+    const rows = [...html.matchAll(/<button type="button" class="fold-btn sect-toggle" aria-expanded="(\w+)".*?<\/button>/g)].map((x) => `${x[1]} ${x[0].replace(/<svg.*?<\/svg>/g, '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()}`);
+    assert.deepEqual(rows, ['false 權限與安全 完整電腦存取 ，和預設不同', 'false 額外資料夾 沒有', 'false 專案記憶 完整', 'false 子 agent 關閉 ，和預設不同', 'false 上下文分享 摘要加查閱', 'false 共用上下文的容量與壓縮 256K，用到 80% 時壓縮', 'true 顧問模式 跨家顧問，未選擇 ，和預設不同']);
+    assert.match(html, /sect-value err changed/, 'the risk colour of whole-computer access');
+    assert.doesNotMatch(html.replace(/.*id="[^"]*" class="sect-in"/s, ''), /role="radio"(?![^>]*disabled)/, 'the opened one cannot be changed');
+  } finally {
+    Object.assign(globalThis, { window, WebSocket, document });
+  }
+});
+
 test('窄視窗的對話清單蓋住頁面時，Tab 只在清單裡繞；Esc 一次關一層：篩選的字、選單、重新命名、刪除確認，最後才是清單；工作面板也一樣', onPage, async () => {
   const runs = Array.from({ length: 9 }, (_, i) => chat(`c${i}`, `對話 ${i}`));
   const p = await open({ runs }, { width: 900, hash: '#/run/c0' });

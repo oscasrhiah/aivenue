@@ -8,7 +8,7 @@ import { cx, providerName } from '../util';
 import { ask } from './Ask';
 import { useMenuKeys } from './RunTools';
 import { byFolder } from '../timeline';
-import { RadioList, useDialogKeys } from './Kit';
+import { FoldSect, RadioList, useDialogKeys } from './Kit';
 
 export const PERMISSION_ICON: Record<PermissionLevel, LucideIcon> = { plan: ClipboardList, ask: Hand, edit: Pencil, auto: Zap, full: ShieldAlert };
 
@@ -295,10 +295,7 @@ export function SafetySection({ permission, isolation, providers, roleProviders,
           })
       : [];
   return (
-    <section className="sect">
-      <h4 className="sect-title" id={titleId}>
-        {t('權限與安全', 'Permissions & safety')}
-      </h4>
+    <FoldSect title={t('權限與安全', 'Permissions & safety')} titleId={titleId} value={`${permissionLabel(t, permission)}${isolation ? t('，隔離模式', ', isolation') : ''}`} tone={permissionRisk(permission, isolation)} changed={permission !== 'auto' || isolation} alert={notes.length > 0}>
       <RadioList
         className="perm-radio"
         labelledBy={titleId}
@@ -322,7 +319,7 @@ export function SafetySection({ permission, isolation, providers, roleProviders,
           <span className="muted small" title={t('隔離副本是 git worktree，需要 git 專案。', 'The isolated copy is a git worktree; it needs a git repo.')}> {t('在隔離副本中工作，完成後再決定是否套用，需要 git 專案', 'work in an isolated copy and decide afterwards whether to apply; needs a git repo')}</span>
         </span>
       </label>
-    </section>
+    </FoldSect>
   );
 }
 

@@ -8473,6 +8473,75 @@ label > input[type="radio"] {
   line-height: var(--lh-ui);
 }
 
+/* A section folded to one row: its name and, at the right, what is set in it now (on a line of its own when there is no
+   room). Anything in it that is not the default: a dot and the text colour; a risky permission keeps its risk colour. */
+.dialog .sect-fold {
+  gap: 0;
+  padding-top: var(--sp-1);
+}
+
+.sect-fold:not(.open) {
+  margin-bottom: calc(var(--sp-2) * -1);
+}
+
+.sect-fold > .sect-head {
+  align-items: center;
+}
+
+.sect-fold .sect-title {
+  flex: 1;
+  min-width: 0;
+}
+
+/* (Positioned: its words for screen readers scroll with it.) */
+.fold-btn.sect-toggle {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  width: calc(100% + var(--sp-1));
+  min-height: var(--ctl-md);
+  color: var(--text);
+  font-size: var(--fs-14);
+  font-weight: 600;
+}
+
+/* (Its ring inside the row: the next line starts right under it.) */
+.sect-toggle:focus-visible {
+  outline-offset: -2px;
+}
+
+.sect-value {
+  margin-left: auto;
+  font-size: var(--fs-13);
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.sect-value.changed {
+  color: var(--text);
+}
+
+.sect-value.changed::before {
+  content: '•' / '';
+  margin-right: 6px;
+  color: var(--accent-text);
+}
+
+.sect-value.warn {
+  color: var(--warn);
+}
+
+.sect-value.err {
+  color: var(--err);
+}
+
+.sect-in {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding-top: var(--sp-1);
+}
+
 .dialog .sub-switch {
   border: 0;
   border-top: 1px solid var(--line);

@@ -206,6 +206,49 @@ export function Fold({ open, onToggle, children, className, controls }: { open: 
   );
 }
 
+/** The folded sections the user opened, by title: they stay open while the app runs (not saved). */
+const opened = new Set<string>();
+
+/**
+ * A section of a long window folded to one row: its name and what is set in it now, marked (`changed`) when anything in
+ * it is not the default. A `control` beside the name (a switch) works folded too. With an `alert` (something in it needs
+ * a look) it opens by itself.
+ */
+export function FoldSect({ title, titleId, value, tone, changed, alert, control, children }: { title: string; titleId?: string; value: string; tone?: '' | 'warn' | 'err'; changed?: boolean; alert?: boolean; control?: ReactNode; children: ReactNode }) {
+  const t = useT();
+  const id = useId();
+  const [open, setOpen] = useState(() => opened.has(title) || !!alert);
+  useEffect(() => {
+    if (alert) setOpen(true);
+  }, [alert]);
+  const toggle = () => {
+    setOpen(!open);
+    if (open) opened.delete(title);
+    else opened.add(title);
+  };
+  return (
+    <section className={cx('sect sect-fold', open && 'open')}>
+      <div className="sect-head">
+        <h4 className="sect-title">
+          <Fold className="sect-toggle" open={open} controls={open ? id : undefined} onToggle={toggle}>
+            <span id={titleId}>{title}</span>
+            <span className={cx('sect-value', tone, changed && 'changed')} title={changed ? t('和預設不同', 'Not the default') : undefined}>
+              {value}
+              {changed && <span className="sr-only">{t('，和預設不同', ', not the default')}</span>}
+            </span>
+          </Fold>
+        </h4>
+        {control}
+      </div>
+      {open && (
+        <div id={id} className="sect-in">
+          {children}
+        </div>
+      )}
+    </section>
+  );
+}
+
 /**
  * A hint: its first sentence, and the rest behind a 說明 button (nothing is dropped). `full` shows all of it at once.
  */
