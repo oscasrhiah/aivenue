@@ -4153,8 +4153,11 @@ export class Orchestrator {
           ? `Sub-agent ${target.id} has ended (${target.status}): wait_subagent has its report. For more work, start a new one with spawn_subagent and put what it needs in the task.`
           : `${describe(info, target)}, has ended (${target.status}) and reads nothing more. Go on without it, and put what matters in your report.`,
       );
-    const kind = args.kind === 'question' || args.kind === 'task' ? args.kind : 'note';
-    const msg = this.post(run, { from: info.id, to: target.id, kind, text, ...(asked ? { replyTo: asked.id } : {}) });
+    // An answer is no question, also when the agent calls it one: it would wait for an answer to its answer. A question
+    // that follows up on an answer is one.
+    const answers = asked?.kind === 'question' && asked.from === target.id ? asked : undefined;
+    const kind = args.kind === 'task' || (args.kind === 'question' && !answers) ? args.kind : 'note';
+    const msg = this.post(run, { from: info.id, to: target.id, kind, text, ...(answers ? { replyTo: answers.id } : {}) });
     // Work that moves between two sub-agents: the agent that divided it needs to know.
     if (kind === 'task' && rel === 'sibling') this.notifyParent(run, info, `sub-agent ${info.id} handed work to sub-agent ${target.id}: ${oneLine(text, 300)}`);
     return kind === 'question' ? this.waitAnswer(run, info, msg) : JSON.stringify({ message_id: msg.id, status: 'sent' });
@@ -4250,7 +4253,7 @@ export class Orchestrator {
     const target = run.agents[q.to];
     const answer = () => run.messages?.find((m) => m.replyTo === q.id);
     if (!answer() && !target.endedAt) {
-      info.waiting = L(`等 ${this.label(target)} 回覆`, `Waiting for ${this.label(target)} to answer`);
+      info.waiting = target.title ? L(`等「${target.title}」回覆`, `Waiting for "${target.title}" to answer`) : L(`等 ${this.label(target)} 回覆`, `Waiting for ${this.label(target)} to answer`);
       this.touch(run);
       try {
         await this.waitOrMail(run, info, 50000, { ready: () => !!answer() || !!target.endedAt });

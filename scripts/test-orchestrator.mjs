@@ -3451,7 +3451,7 @@ test('正在編輯的檔案可以在工作面板開啟：只限工作資料夾�
   assert.deepEqual([can('src/a.js'), can('b.js'), can('c.js'), can('../out.js')], [true, true, false, false]);
 });
 
-test('子 agent 問派它的實作者：正在等它的實作者馬上收到問題，回覆直接送到；兩邊都只收到新訊息', async () => {
+test('子 agent 問派它的實作者：正在等它的實作者馬上收到問題，回覆直接送到（標成問題也不會反過來等），可以接著追問；兩邊都只收到新訊息', async () => {
   const { orch, cwd } = setup();
   const got = {};
   fakeAgents(orch, {
@@ -3459,6 +3459,7 @@ test('子 agent 問派它的實作者：正在等它的實作者馬上收到問�
       async (o, secret, a) => {
         got.prompt = a.prompt;
         got.answer = withMail(await o.callTool(secret, 'send_message', { to: 'parent', kind: 'question', message: 'Which port?' }));
+        got.more = withMail(await o.callTool(secret, 'send_message', { reply_to: 'm2', kind: 'question', message: 'Which host?' }));
         return ended('Uses 3001.');
       },
     ],
@@ -3469,7 +3470,9 @@ test('子 agent 問派它的實作者：正在等它的實作者馬上收到問�
         const t = Date.now();
         got.wait = withMail(await o.callTool(secret, 'wait_subagent', { subagent_id: s.subagent_id }));
         got.waited = Date.now() - t;
-        got.sent = withMail(await o.callTool(secret, 'send_message', { reply_to: 'm1', message: '3001' }));
+        got.sent = withMail(await o.callTool(secret, 'send_message', { reply_to: 'm1', kind: 'question', message: '3001' }));
+        got.again = withMail(await o.callTool(secret, 'wait_subagent', { subagent_id: s.subagent_id }));
+        await o.callTool(secret, 'send_message', { reply_to: 'm3', message: 'localhost' });
         got.end = withMail(await o.callTool(secret, 'wait_subagent', { subagent_id: s.subagent_id }));
         await o.callTool(secret, 'submit_work', { summary: 'done' });
       },
@@ -3486,8 +3489,10 @@ test('子 agent 問派它的實作者：正在等它的實作者馬上收到問�
   assert.deepEqual([got.answer.message_id, got.answer.status], ['m1', 'answered']);
   assert.match(got.answer.mail, /The agent that started you may change your task\.[\s\S]*m2 \(answers your m1\) from \S+ — implementer \(fake\), round 1, which started you:\n3001$/);
   assert.ok(!got.answer.all.includes('make the tests pass') && !got.wait.all.includes('Start the server'), 'only the new text goes over');
+  assert.match(got.again.mail, /m3 \(a question\) from[^\n]*\nWhich host\?$/);
+  assert.equal(got.more.status, 'answered');
   assert.equal(got.end.result, 'Uses 3001.');
-  assert.deepEqual(r.messages.map((m) => [m.id, m.kind, m.text, m.replyTo, !!m.readAt]), [['m1', 'question', 'Which port?', undefined, true], ['m2', 'note', '3001', 'm1', true]]);
+  assert.deepEqual(r.messages.map((m) => [m.id, m.kind, m.text, m.replyTo, !!m.readAt]), [['m1', 'question', 'Which port?', undefined, true], ['m2', 'note', '3001', 'm1', true], ['m3', 'question', 'Which host?', undefined, true], ['m4', 'note', 'localhost', 'm3', true]]);
   // Both are told that they can.
   assert.match(got.prompt, /`send_message` \{to: "parent"/);
   assert.match(got.main, /`send_message` \{to: subagent_id/);
