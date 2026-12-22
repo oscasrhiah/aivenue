@@ -685,7 +685,7 @@ test('list_agents：正在做事的排前面，寫出誰派的、現在在做什
   const min = (n) => at - n * 60000;
   const stats = { events: 0, tools: 0, commands: 0, filesChanged: [] };
   const run = {
-    config: { goal: 'g' },
+    config: { goal: 'g', plan: { enabled: true, author: { provider: 'claude' }, reviewer: null }, implement: { enabled: true, author: { provider: 'codex' }, reviewer: { provider: 'claude' } } },
     steps: [{ id: '1', title: 'Parser', status: 'done' }, { id: '2', title: 'Writer', status: 'in_progress' }],
     stages: { plan: { rounds: [{ n: 1, authorAgentId: 'plan1', submission: { summary: 's', plan: { summary: 'Split the parser', steps: [] } } }] }, implement: { rounds: [{ n: 1, authorAgentId: 'impl1' }] } },
     agents: {
@@ -694,6 +694,7 @@ test('list_agents：正在做事的排前面，寫出誰派的、現在在做什
       sub1: { id: 'sub1', role: 'subagent', provider: 'opencode', status: 'running', depth: 1, parentId: 'impl1', task: 'long text', title: 'Write expense tests', startedAt: min(3), waiting: 'Waiting for: port 3000', stats },
       sub2: { id: 'sub2', role: 'subagent', provider: 'opencode', status: 'failed', depth: 1, parentId: 'impl1', task: 'Docs', startedAt: min(5), endedAt: at - 40000, stats },
       comp: { id: 'comp', role: 'compactor', provider: 'claude', status: 'running', depth: 0, task: '', startedAt: min(1), stats },
+      ans1: { id: 'ans1', role: 'advisor', answersAs: 'planner', provider: 'claude', status: 'completed', depth: 1, parentId: 'impl1', task: 'Which port?', startedAt: min(2), endedAt: min(1), stats },
     },
   };
   assert.equal(
@@ -710,6 +711,10 @@ test('list_agents：正在做事的排前面，寫出誰派的、現在在做什
   );
   // The implementer's view: its own sub-agents are said to be its own, with what one waits for.
   assert.match(W.agentsList(run, 'impl1', at), /sub1 — sub-agent \(opencode\) "Write expense tests", started by you: working for 3 min; Waiting for: port 3000/);
+  // Whom the implementer may ask although they are not working now: the planner and the code reviewer (no plan reviewer here).
+  assert.match(W.agentsList(run, 'impl1', at), /\n\nYOU CAN ALSO ASK "planner", "code_reviewer" \(send_message, kind "question"\): a short turn in that role's place answers\.$/);
+  run.agents.ans1.status = 'running';
+  assert.match(W.agentsList(run, 'sub1', at), /\n- ans1 — planner \(claude\), answering a question "Which port\?", started by impl1: working for 2 min/);
   // Every role that works may look; the compactor (its prompt only) and the connection test may not.
   for (const r of ['planner', 'plan_reviewer', 'executor', 'code_reviewer', 'verifier', 'adjudicator', 'subagent', 'advisor']) assert.ok(W.toolsForRole(r, false).some((x) => x.name === 'list_agents'), r);
   for (const r of ['compactor', 'test']) assert.ok(!W.toolsForRole(r, false).some((x) => x.name === 'list_agents'), r);

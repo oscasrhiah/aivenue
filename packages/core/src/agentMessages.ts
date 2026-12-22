@@ -1,4 +1,4 @@
-import type { AgentMessage, AgentRunInfo, WorkflowRun } from './types';
+import type { AgentMessage, AgentRole, AgentRunInfo, RoleConfig, WorkflowRun } from './types';
 import { agentLabel, agentResult, oneLine } from './context';
 
 /**
@@ -9,6 +9,8 @@ import { agentLabel, agentResult, oneLine } from './context';
 /** Longest message, and how many one agent may send (a discussion that goes round in circles ends). */
 export const MESSAGE_CHARS = 8000;
 export const MESSAGES_PER_AGENT = 30;
+/** Questions answered in place of a role that is not working: each is an extra turn of that role's model. */
+export const ANSWERS_PER_RUN = 10;
 
 /**
  * What `b` is to `a`, when `a` may message it: only along the lines work is handed out, never everyone to everyone. The
@@ -31,6 +33,20 @@ export function findAgent(run: WorkflowRun, self: AgentRunInfo, to: string): Age
 
 /** Whom `self` may message now. */
 export const reachable = (run: WorkflowRun, self: AgentRunInfo) => Object.values(run.agents).filter((a) => live(a) && relation(self, a));
+
+/**
+ * Roles `self` may put a question to although they are not working now (the main roles take turns): the implementer can
+ * ask whoever planned its work or reviews it. A short turn in that role's place answers (Orchestrator.askRole).
+ */
+export function askable(run: WorkflowRun, self: AgentRunInfo): { role: AgentRole; cfg: RoleConfig }[] {
+  if (self.role !== 'executor') return [];
+  const { plan, implement } = run.config;
+  return [
+    ...(plan.enabled ? [{ role: 'planner' as const, cfg: plan.author }] : []),
+    ...(plan.enabled && plan.reviewer ? [{ role: 'plan_reviewer' as const, cfg: plan.reviewer }] : []),
+    ...(implement.reviewer ? [{ role: 'code_reviewer' as const, cfg: implement.reviewer }] : []),
+  ];
+}
 
 const RELATION = { parent: 'which started you', child: 'your sub-agent', sibling: 'working beside you' };
 
@@ -78,7 +94,9 @@ function doingNow(run: WorkflowRun, a: AgentRunInfo, at: number): string {
 /** `list_agents`: every agent of the workflow, who it is, who started it, what it is doing now and whether the asker may message it; working ones first. */
 export function agentsList(run: WorkflowRun, selfId: string, at: number): string {
   const self = run.agents[selfId];
-  const all = Object.values(run.agents).filter((a) => a.role !== 'test' && a.role !== 'compactor');
+  // One that answered a question is shown while it does: the answer is with the messages.
+  const all = Object.values(run.agents).filter((a) => a.role !== 'test' && a.role !== 'compactor' && (!a.answersAs || live(a)));
+  const roles = self ? askable(run, self).map((r) => `"${r.role}"`) : [];
   const line = (a: AgentRunInfo) => {
     const what = a.parentId ? ` "${oneLine(a.title ?? a.task, 80)}", started by ${a.parentId === selfId ? 'you' : a.parentId}` : '';
     const state = a.id === selfId ? 'you' : live(a) ? doingNow(run, a, at) : `${a.status}${a.endedAt ? ` ${span(at - a.endedAt)} ago` : ''}: ${oneLine(agentResult(run, a), 160) || '(no result)'}`;
@@ -89,6 +107,7 @@ export function agentsList(run: WorkflowRun, selfId: string, at: number): string
   return [
     `WORKING NOW:\n${working.map(line).join('\n')}`,
     ended.length ? `ENDED (newest first):\n${ended.slice(0, ENDED_SHOWN).map(line).join('\n')}${ended.length > ENDED_SHOWN ? `\n- (${ended.length - ENDED_SHOWN} earlier)` : ''}` : '',
+    roles.length ? `YOU CAN ALSO ASK ${roles.join(', ')} (send_message, kind "question"): a short turn in that role's place answers.` : '',
   ]
     .filter(Boolean)
     .join('\n\n');

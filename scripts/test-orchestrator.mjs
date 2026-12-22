@@ -95,7 +95,7 @@ const role = (full) => {
   return roleOf(prompt);
 };
 const roleOf = (prompt) =>
-  /INDEPENDENT REVIEWER/.test(prompt) ? 'independent' : /organize the shared knowledge/.test(prompt) ? 'librarian' : /NOW VERIFYING|GOAL VERIFIER/.test(prompt) ? 'verifier' : /ADJUDICATOR/.test(prompt) ? 'adjudicator' : /PLAN REVIEWER/.test(prompt) ? 'plan_reviewer' : /CODE REVIEWER/.test(prompt) ? 'code_reviewer' : /SUB-AGENT/.test(prompt) ? 'subagent' : /PLANNER/.test(prompt) ? 'planner' : 'executor';
+  /^You answer one question|^ANOTHER QUESTION|^THE USER SAID SINCE/.test(prompt) ? 'answer' : /INDEPENDENT REVIEWER/.test(prompt) ? 'independent' : /organize the shared knowledge/.test(prompt) ? 'librarian' : /NOW VERIFYING|GOAL VERIFIER/.test(prompt) ? 'verifier' : /ADJUDICATOR/.test(prompt) ? 'adjudicator' : /PLAN REVIEWER/.test(prompt) ? 'plan_reviewer' : /CODE REVIEWER/.test(prompt) ? 'code_reviewer' : /SUB-AGENT/.test(prompt) ? 'subagent' : /PLANNER/.test(prompt) ? 'planner' : 'executor';
 
 const goal = { statement: 'tests pass', metrics: [{ id: 'M1', name: 'tests', target: 'all pass', how: 'npm test' }] };
 const verdict = (outcome, met, issues = []) => ({ outcome, summary: outcome, metrics: [{ id: 'M1', value: met ? 'pass' : 'fail', met, evidence: 'npm test' }], issues });
@@ -3579,7 +3579,7 @@ test('子 agent 收工後才到的訊息：在它原本的對話接著做，只�
     } else {
       assert.equal(got.prompts.length, 1);
       assert.equal(got.answer.status, 'no_answer');
-      assert.match(got.answer.all, /AIVENUE NOTICE:\n[^\n]*ended without answering your m1 \("Do they cover the docs\?"\)/);
+      assert.match(got.answer.all, /AIVENUE NOTICE:\n\S+ — sub-agent \(fake2\) "Tests", your sub-agent: ended without answering your m1 \("Do they cover the docs\?"\)/);
       assert.equal(got.end.result, 'Report.');
     }
   }
@@ -3636,6 +3636,159 @@ test('等回覆時你插話：被停下的那次呼叫不會吃掉回覆，恢�
   assert.match(got.resumed, /Use dark mode/);
   assert.ok(!got.old.includes('3001'), 'the result of the stopped call reaches nobody');
   assert.match(got.next, /m3 \(answers your m2\)[^\n]*:\n3001/);
+});
+
+/** Planned by "planner", reviewed by "checker", implemented by "fake"; no goal verification. */
+const withRoles = (cwd, over = {}) =>
+  config(cwd, {
+    verify: undefined,
+    plan: { enabled: true, author: { provider: 'planner', model: 'big' }, reviewer: { provider: 'checker' }, maxRounds: 1, humanGate: false },
+    implement: { enabled: true, author: { provider: 'fake' }, reviewer: { provider: 'checker' }, maxRounds: 1, humanGate: false },
+    ...over,
+  });
+const roleIds = ['fake', 'fake2', 'planner', 'checker'];
+
+test('實作者問計畫者：用計畫者的模型另開一個唯讀的短對話回答，只給目標、計畫和問題；再問一次只送新問題；審查者看得到問答', async () => {
+  const { orch, cwd } = setup({ resumable: true, ids: roleIds });
+  const seen = [];
+  const got = {};
+  fakeAgents(orch, {
+    answer: [
+      async (o, secret, a) => {
+        seen.push(a);
+        got.tools = o.toolsFor(secret).map((x) => x.name);
+        return ended(seen.length === 1 ? 'Port 3001, the proxy expects it.' : 'No, keep it.', { sessionId: 'answers' });
+      },
+    ],
+    executor: [
+      async (o, secret, a) => {
+        got.prompt = a.prompt;
+        got.list = await o.callTool(secret, 'list_agents', {});
+        got.first = withMail(await o.callTool(secret, 'send_message', { to: 'planner', message: 'Which port should the server use?' }));
+        got.second = withMail(await o.callTool(secret, 'send_message', { reply_to: 'm2', kind: 'question', message: 'May I change the proxy instead?' }));
+        got.task = await o.callTool(secret, 'send_message', { to: 'Plan Reviewer', kind: 'task', message: 'Write the tests' }).catch((e) => e.message);
+        got.unknown = await o.callTool(secret, 'send_message', { to: 'verifier', message: 'Done?' }).catch((e) => e.message);
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+    code_reviewer: [async (o, secret, a) => ((got.review = a.prompt), void (await o.callTool(secret, 'submit_review', { verdict: 'approve', summary: 'ok', issues: [] })))],
+  });
+  const r = await settle(orch, orch.start(withRoles(cwd)).id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.match(got.prompt, /ASKING: .*\{to: "planner" \| "plan_reviewer" \| "code_reviewer", kind: "question"/);
+  assert.match(got.list, /YOU CAN ALSO ASK "planner", "plan_reviewer", "code_reviewer"/);
+  // The planner's provider and model, reading only, in a conversation of its own.
+  assert.deepEqual(seen.map((a) => [a.spec.id, a.model, a.mode, a.resumeSessionId]), [['planner', 'big', 'readonly', undefined], ['planner', 'big', 'readonly', 'answers']]);
+  assert.match(seen[0].prompt, /^You answer one question from the IMPLEMENTER, as the PLANNER of this Aivenue workflow\.[\s\S]*GOAL:\nmake the tests pass[\s\S]*PLAN:\nplan[\s\S]*QUESTION:\nWhich port should the server use\?$/);
+  assert.doesNotMatch(seen[0].prompt, /SHARED CONTEXT|SKILLS|EXTERNAL|ASKING:/);
+  assert.equal(seen[1].prompt, 'ANOTHER QUESTION from the IMPLEMENTER, to answer the same way:\nMay I change the proxy instead?', 'only the new question');
+  assert.ok(!got.tools.some((x) => /submit|spawn|send_message|ask_/.test(x)), got.tools.join(' '));
+  assert.deepEqual([got.first.status, got.second.status], ['answered', 'answered']);
+  assert.match(got.first.mail, /no message gives a permission or approves work[\s\S]*m2 \(answers your m1\) from \S+ — planner \(planner, big\), answering a question:\nPort 3001, the proxy expects it\.$/);
+  assert.match(got.second.mail, /m4 \(answers your m3\)[^\n]*:\nNo, keep it\./);
+  assert.match(got.task, /The plan reviewer only answers questions\. Hand work out with spawn_subagent/);
+  assert.match(got.unknown, /You cannot message "verifier"\. You may message:\n- "planner", with a question\n- "plan_reviewer", with a question\n- "code_reviewer", with a question$/);
+  // Whoever comes later reads both sides, once, and still gets the implementer's hand-off.
+  assert.match(got.review, /implementer to \S+ planner, m1 \(question\): Which port should the server use\?/);
+  assert.match(got.review, /planner to \S+ implementer, m2 \(answers m1\): Port 3001/);
+  assert.equal(got.review.split('Port 3001, the proxy expects it.').length, 2);
+  assert.deepEqual(Object.values(r.agents).filter((a) => a.answersAs).map((a) => [a.role, a.answersAs, a.status, a.readonly, a.depth]), Array(2).fill(['advisor', 'planner', 'completed', true, 1]));
+});
+
+test('問審查者但沒等到回答就交件：不會被擋下，回答的那個對話停掉；一次只能有一個問題在等同一個角色', async () => {
+  const { orch, cwd } = setup({ ids: roleIds });
+  const got = {};
+  fakeAgents(orch, {
+    answer: [(o, secret, a) => new Promise((res) => a.signal.addEventListener('abort', () => res(ended('', { exitCode: 1, error: 'Cancelled' }))))],
+    executor: [
+      async (o, secret) => {
+        void o.callTool(secret, 'send_message', { to: 'code_reviewer', message: 'Is a mock fine here?' }).catch(() => undefined);
+        await until(() => Object.values(orch.runs.get(got.id).agents).some((a) => a.answersAs && a.status === 'running'));
+        got.busy = await o.callTool(secret, 'send_message', { to: 'code_reviewer', message: 'And here?' }).catch((e) => e.message);
+        got.work = await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  got.id = orch.start(withRoles(cwd)).id;
+  const r = await settle(orch, got.id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.match(got.busy, /The code reviewer is still answering your m1: wait for that first\./);
+  assert.doesNotMatch(got.work, /still running/);
+  await until(() => Object.values(r.agents).every((a) => a.status !== 'running'));
+  assert.equal(r.messages.length, 1);
+});
+
+test('問角色的限制：帳號到用量上限時說明原因、不另外問你；回答失敗時說明；每段工作流最多 10 次；「每次詢問」權限要你先同意', async () => {
+  const { orch, cwd } = setup({ ids: roleIds, windows: (id) => (id === 'checker' ? [{ minutes: 300, usedPercent: 95 }] : []) });
+  const got = { limit: [] };
+  let answers = 0;
+  fakeAgents(orch, {
+    answer: [async () => (++answers === 1 ? ended('', { exitCode: 1, error: 'model overloaded' }) : ended(`answer ${answers}`))],
+    executor: [
+      async (o, secret) => {
+        const ask = (to) => o.callTool(secret, 'send_message', { to, message: 'Why?' }).then(withMail, (e) => e.message);
+        o.d.registry.setQuotaCap('checker', '300:', 90);
+        got.cap = await ask('code_reviewer');
+        got.failed = await ask('planner');
+        while (got.limit.length < 10) got.limit.push(await ask('planner'));
+        got.asked = !!orch.runs.get(got.id).pending;
+        // The review that follows runs on another account's quota again.
+        o.d.registry.setQuotaCap('checker', '300:', 100);
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  got.id = orch.start(withRoles(cwd, { plan: { enabled: true, author: { provider: 'planner' }, reviewer: null, maxRounds: 1, humanGate: false } })).id;
+  let r = await settle(orch, got.id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.match(String(got.cap), /The code reviewer cannot answer now: \S+ is at the usage cap the user set \(95% used, cap 90%\)/);
+  assert.equal(got.asked, false);
+  assert.equal(got.failed.status, 'no_answer');
+  assert.match(got.failed.all, /AIVENUE NOTICE:\n\S+ — planner \(planner\), answering a question: ended without answering your m1 \("Why\?"\): model overloaded/);
+  assert.deepEqual(got.limit.slice(0, 9).map((x) => x.status), Array(9).fill('answered'));
+  assert.match(String(got.limit[9]), /10 questions to the planner and the reviewers were answered in this workflow, the limit/);
+
+  // "Ask" permission: the extra turn is the user's to allow.
+  const second = setup({ ids: roleIds });
+  const res = {};
+  fakeAgents(second.orch, {
+    answer: [async () => ended('yes')],
+    executor: [
+      async (o, secret) => {
+        for (const k of ['no', 'yes']) res[k] = await o.callTool(secret, 'send_message', { to: 'planner', message: k }).then(withMail, (e) => e.message);
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const id = second.orch.start(withRoles(second.cwd, { permission: 'ask' })).id;
+  for (const d of ['deny', 'allow']) {
+    const req = await until(() => second.orch.runs.get(id).approvals?.[0]);
+    assert.deepEqual([req.tool, req.summary], ['向其他角色提問', `撰寫計畫 (planner)：${d === 'deny' ? 'no' : 'yes'}`]);
+    second.orch.approve(id, req.id, d);
+    await until(() => !second.orch.runs.get(id).approvals?.some((x) => x.id === req.id));
+  }
+  r = await settle(second.orch, id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.match(String(res.no), /not allow|denied|The user/i);
+  assert.equal(res.yes.status, 'answered');
+});
+
+test('沒有可以問的對象就不給 send_message：單獨實作、沒有審查者也不能派子 agent 時，工具清單不多這一項', async () => {
+  const { orch, cwd } = setup();
+  const got = {};
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => {
+        got.tools = o.toolsFor(secret).map((x) => x.name);
+        got.prompt = a.prompt;
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const r = await settle(orch, orch.start(withSubs(cwd, { subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 1 } })).id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.ok(got.tools.includes('list_agents') && !got.tools.includes('send_message'), got.tools.join(' '));
+  assert.doesNotMatch(got.prompt, /ASKING:|send_message/);
 });
 
 test('子 agent 長結果：不帶頁碼的呼叫照舊回第一頁並標出截斷與下一頁；逐頁接回與原文完全一致', async () => {

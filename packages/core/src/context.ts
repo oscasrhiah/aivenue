@@ -45,7 +45,7 @@ export const USER_SAID = /\b(the )?user (said|says|asked|asks|wants|prefers|requ
 export const roleName = (role: AgentRunInfo['role']) => ROLE[role];
 
 export function agentLabel(a: AgentRunInfo): string {
-  return `${a.id} — ${ROLE[a.role]} (${a.provider}${a.model ? `, ${a.model}` : ''})${a.round && a.role !== 'subagent' ? `, round ${a.round}` : ''}`;
+  return `${a.id} — ${ROLE[a.answersAs ?? a.role]} (${a.provider}${a.model ? `, ${a.model}` : ''})${a.answersAs ? ', answering a question' : a.round && a.role !== 'subagent' ? `, round ${a.round}` : ''}`;
 }
 
 /** What an agent handed over: its submission for its round, or its final reply. */
@@ -278,7 +278,7 @@ function directoryLine(run: WorkflowRun, a: AgentRunInfo, resultChars: number, w
 /** Agents other than `self`, oldest first. */
 function others(run: WorkflowRun, selfId?: string): AgentRunInfo[] {
   return Object.values(run.agents)
-    .filter((a) => a.id !== selfId && a.role !== 'test' && a.role !== 'compactor')
+    .filter((a) => a.id !== selfId && a.role !== 'test' && a.role !== 'compactor' && !a.answersAs)
     .sort((x, y) => (x.startedAt ?? 0) - (y.startedAt ?? 0));
 }
 
@@ -488,7 +488,8 @@ export function conversationLog(run: WorkflowRun, transcriptOf: (agentId: string
   const rows: { ts: number; text: string }[] = [];
   const at = (ts: number) => new Date(ts).toISOString().slice(5, 16).replace('T', ' ');
   for (const a of Object.values(run.agents)) {
-    if (a.role === 'test' || a.role === 'compactor') continue;
+    // (One that answers a question says it in a message, below.)
+    if (a.role === 'test' || a.role === 'compactor' || a.answersAs) continue;
     const who = `${a.id.slice(0, 8)} ${ROLE[a.role]} ${a.provider}${a.stage ? ` ${a.stage}#${a.round ?? ''}` : ''}`;
     for (const e of transcriptOf(a.id)) {
       if (e.kind === 'message' && e.text?.trim()) rows.push({ ts: e.ts, text: `[${at(e.ts)}] ${who} said: ${oneLine(e.text, entryChars)}` });
@@ -498,6 +499,8 @@ export function conversationLog(run: WorkflowRun, transcriptOf: (agentId: string
     }
     if (a.endedAt && a.status !== 'running') rows.push({ ts: a.endedAt, text: `[${at(a.endedAt)}] ${who} ended [${a.status}]: ${oneLine(agentResult(run, a), entryChars) || '—'}` });
   }
+  const name = (id: string) => (run.agents[id] ? `${id.slice(0, 8)} ${ROLE[run.agents[id].answersAs ?? run.agents[id].role]}` : id);
+  for (const m of run.messages ?? []) rows.push({ ts: m.ts, text: `[${at(m.ts)}] ${name(m.from)} to ${name(m.to)}, ${m.id} (${m.replyTo ? `answers ${m.replyTo}` : m.kind}): ${oneLine(m.text, entryChars)}` });
   for (const m of run.userMessages ?? []) rows.push({ ts: m.ts, text: `[${at(m.ts)}] USER: ${oneLine(m.text, entryChars * 2)}` });
   for (const n of run.notes ?? []) if (n.kind === 'decision') rows.push({ ts: n.ts, text: `[${at(n.ts)}] DECISION: ${oneLine(n.text, entryChars * 2)}` });
   return rows.sort((x, y) => x.ts - y.ts).map((r) => r.text);

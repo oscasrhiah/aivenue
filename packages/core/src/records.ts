@@ -178,6 +178,10 @@ export function searchRecords(run: WorkflowRun, eventsOf: (agentId: string) => A
     if (a && !agentOk(a)) continue;
     add({ agentId: n.agentId, role: a?.role, stage: a?.stage, round: a?.round, kind: `note${n.kind ? `:${n.kind}` : ''}` }, n.text, 2, n.ts);
   }
+  for (const m of run.messages ?? []) {
+    const a = run.agents[m.from];
+    if (a && agentOk(a)) add({ agentId: m.from, role: a.answersAs ?? a.role, stage: a.stage, round: a.round, kind: `message:${m.replyTo ? 'answer' : m.kind}` }, m.text, 2, m.ts);
+  }
   for (const [key, st] of Object.entries(run.stages)) {
     if (!st || (q.stage && q.stage !== key)) continue;
     for (const r of st.rounds) {

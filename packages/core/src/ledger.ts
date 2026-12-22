@@ -24,7 +24,7 @@ const ROLE: Record<string, string> = {
   advisor: 'advisor',
 };
 
-export const who = (a: AgentRunInfo | undefined) => (a ? `${a.id.slice(0, 8)} ${ROLE[a.role] ?? a.role}` : 'agent');
+export const who = (a: AgentRunInfo | undefined) => (a ? `${a.id.slice(0, 8)} ${ROLE[a.answersAs ?? a.role] ?? a.role}` : 'agent');
 
 const flat = (s: string | undefined) => (s ?? '').replace(/\s+/g, ' ').trim();
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);

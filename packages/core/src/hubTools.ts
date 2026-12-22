@@ -504,11 +504,11 @@ export const TOOL_DEFS: Record<string, ToolDef> = {
   send_message: {
     name: 'send_message',
     description:
-      'Message another agent while it works: ask it, tell it something or hand it work. Only the agent that started you, sub-agents you started and sub-agents working beside you (list_agents marks them). It reads the message with its next Aivenue tool call. kind "question" waits up to ~50 s for the answer; one that comes later arrives with any of your tool results.',
+      'Message another agent while it works: ask it, tell it something or hand it work. Only the agent that started you, sub-agents you started and sub-agents working beside you (list_agents marks them); the implementer can also ask the planner and the reviewers. It reads the message with its next Aivenue tool call. kind "question" waits up to ~50 s for the answer; one that comes later arrives with any of your tool results.',
     inputSchema: {
       type: 'object',
       properties: {
-        to: { type: 'string', description: 'An agent id, or "parent" for the agent that started you. Leave it out with reply_to.' },
+        to: { type: 'string', description: 'An agent id, "parent" for the agent that started you, or a role to ask: "planner", "plan_reviewer", "code_reviewer". Leave it out with reply_to.' },
         message: { type: 'string', description: 'All it needs to understand it: it does not see your conversation.' },
         kind: { type: 'string', enum: ['question', 'task', 'note'], description: 'Default note: no answer expected.' },
         reply_to: { type: 'string', description: 'The id of the message you answer, e.g. "m3".' },
@@ -634,7 +634,7 @@ export const TOOL_DEFS: Record<string, ToolDef> = {
 /** The Graphify lookups, offered when the working folder has a graph and Graphify is on (orchestrator toolsFor). */
 export const GRAPH_TOOLS = ['graph_query', 'graph_path', 'graph_explain'] as const;
 
-export function toolsForRole(role: AgentRole, canSpawn: boolean, shareContext = false, advisor = false, gpu = true): ToolDef[] {
+export function toolsForRole(role: AgentRole, canSpawn: boolean, shareContext = false, advisor = false, gpu = true, asks = false): ToolDef[] {
   const names: string[] = [];
   if (role === 'planner') names.push('submit_plan');
   if (role === 'plan_reviewer' || role === 'code_reviewer') names.push('submit_review');
@@ -656,8 +656,9 @@ export function toolsForRole(role: AgentRole, canSpawn: boolean, shareContext = 
   if (role !== 'test' && role !== 'advisor') names.push('confirm_external_action');
   if (shareContext && role !== 'test') names.push('read_context', 'post_note');
   if (canSpawn) names.push('spawn_subagent', 'wait_subagent', 'stop_subagent', 'list_providers');
-  // Whoever has someone to talk to: a sub-agent (the agent that started it, those beside it) and an agent that starts them.
-  if (canSpawn || role === 'subagent') names.push('send_message');
+  // Whoever has someone to talk to: a sub-agent (the agent that started it, those beside it), an agent that starts them,
+  // and the implementer when someone planned its work or reviews it.
+  if (canSpawn || role === 'subagent' || asks) names.push('send_message');
   // The advisor itself does not consult another advisor.
   if (advisor && role !== 'test' && role !== 'advisor') names.push('ask_advisor', 'wait_subagent');
   return [...new Set(names)].map((n) => TOOL_DEFS[n]);

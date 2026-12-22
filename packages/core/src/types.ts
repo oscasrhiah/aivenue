@@ -1224,6 +1224,8 @@ export interface AgentRunInfo {
   handoff?: string;
   /** What it wrote for whoever takes over its work (with its submission); `auto` when Aivenue put it together because it wrote none. */
   handover?: { text: string; ts: number; auto?: boolean };
+  /** It only answers one question of its parent, in place of this role (whose own agent is not working now). */
+  answersAs?: AgentRole;
   /** Started again by the user from this agent. */
   rerunOf?: string;
   /** A sub-agent's short name (given by its parent, else taken from the task) and its full task. */
@@ -1965,7 +1967,7 @@ export interface RunMemoryView {
 
 /** One row of a workflow's cost breakdown (docs/workflow-efficiency-plan.md A2). */
 export interface CostRow {
-  /** Role (and stage), or "compaction" / "librarian" for Aivenue's own upkeep calls. */
+  /** Role (and stage), "answer@<role>" for questions answered in a role's place, or "compaction" / "librarian" for Aivenue's own upkeep calls. */
   key: string;
   role: AgentRole;
   stage?: string;

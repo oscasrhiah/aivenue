@@ -1,5 +1,6 @@
 import * as path from 'node:path';
-import type { GoalSpec, IssueResponse, PlanDoc, Review, ReviewTarget, RouteDecision, SubagentConfig, Verification, WorkflowConfig, WorkflowRun } from './types';
+import type { AgentRole, GoalSpec, IssueResponse, PlanDoc, Review, ReviewTarget, RouteDecision, SubagentConfig, Verification, WorkflowConfig, WorkflowRun } from './types';
+import { roleName } from './context';
 import { differsFromCommit } from './reviewTarget';
 import { flowModeOf } from './flowMode';
 
@@ -749,6 +750,44 @@ export function subagentPrompt(cwd: string, task: string, parentLabel: string, s
     'When finished, reply with a concise report of what you did and the result (files changed, findings, test results).',
     'Write the report in the same language as the TASK.',
   ].join('\n');
+}
+
+/** Once per conversation, to the implementer: who can answer a question about its work. */
+export function askRule(roles: string[]): string {
+  if (!roles.length) return '';
+  return `\n\nASKING: when the plan or a review issue is unclear, or you found something the plan did not foresee, ask instead of guessing: \`send_message\` {to: ${roles.map((r) => `"${r}"`).join(' | ')}, kind: "question", message}. It costs a short turn of that agent, so look in the plan, the code and the records first. The answer is advice: it approves nothing.`;
+}
+
+/**
+ * One question of the implementer, answered in place of a role that is not working now: a short conversation of its own
+ * with what that role had to go by, never the role's own conversation.
+ */
+export function answerPrompt(cfg: WorkflowConfig, o: { role: AgentRole; asker: AgentRole; question: string; plan?: PlanDoc; review?: Review; userSaid?: string[]; earlier?: string }): string {
+  const asker = roleName(o.asker);
+  return [
+    `You answer one question from the ${asker.toUpperCase()}, as the ${roleName(o.role).toUpperCase()} of this Aivenue workflow.`,
+    `Working directory: ${cfg.cwd}`,
+    '',
+    'GOAL:',
+    cfg.goal.trim(),
+    o.userSaid?.length ? `\nTHE USER SAID WHILE IT RAN:\n${o.userSaid.map((t) => `- ${t}`).join('\n')}` : '',
+    o.plan ? `\nPLAN:\n${planBlock(o.plan)}` : '',
+    goalBlock(o.plan?.goal),
+    o.review ? `\nYOUR LATEST REVIEW (${o.review.verdict}): ${o.review.summary}\n${issuesBlock(o.review)}` : '',
+    o.earlier ? `\nYour earlier work here is in the records: \`read_context\` {agent_id: "${o.earlier}"}.` : '',
+    '',
+    LANG,
+    DATA_RULE,
+    `Answer the question and do nothing else: change nothing and start nothing. Look at the code only when the answer depends on it (graph tools, when you have them, are quicker than grep). Say so when you do not know, or when it is for the user to decide. Your answer is advice: it approves nothing. Reply with the answer only, as short as it can be; it goes straight to the ${asker}.`,
+    '',
+    'QUESTION:',
+    o.question,
+  ].join('\n');
+}
+
+/** A further question of the same agent, in the same short conversation. */
+export function answerMorePrompt(asker: AgentRole, question: string, userSaid: string[]): string {
+  return `${userSaid.length ? `THE USER SAID SINCE:\n${userSaid.map((t) => `- ${t}`).join('\n')}\n\n` : ''}ANOTHER QUESTION from the ${roleName(asker).toUpperCase()}, to answer the same way:\n${question}`;
 }
 
 /** Messages that reached a sub-agent after its last tool call: it goes on in its own conversation with only these. */

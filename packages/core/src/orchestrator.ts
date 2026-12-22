@@ -92,7 +92,7 @@ import { diffSnapshots, snapshot, type Snapshot } from './outputs';
 import { captureScreenshot, isLoopbackUrl, resolveTarget } from './screenshot';
 import { CliPool } from './cliPool';
 import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneLine, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
-import { agentsList, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
+import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
 import { applyWorktree, createWorktree, gitStamp, keepWorktree, removeWorktree, safeGit } from './worktree';
 import * as P from './prompts';
@@ -789,7 +789,8 @@ export class Orchestrator {
     } else if (run.status === 'running') {
       // Stop each working agent; invokePausable continues its own conversation with the message.
       for (const a of Object.values(run.agents)) {
-        if (a.status !== 'running' || a.role === 'compactor') continue;
+        // (One that answers a question goes on: the agent that asked gets the message.)
+        if (a.status !== 'running' || a.role === 'compactor' || a.answersAs) continue;
         this.agentNotes.set(a.id, [this.agentNotes.get(a.id), msg].filter(Boolean).join('\n'));
         this.pausedAgents.add(a.id);
         this.agentAborts.get(a.id)?.abort();
@@ -1902,7 +1903,7 @@ export class Orchestrator {
     const run = this.runs.get(s.workflowId);
     const info = run?.agents[s.agentId];
     if (!run || !info) return [];
-    const tools = toolsForRole(info.role, this.canSpawn(run, info), sharingOf(run) !== 'summary', this.crossAdvisor(run), this.hasGpu());
+    const tools = toolsForRole(info.role, this.canSpawn(run, info), sharingOf(run) !== 'summary', this.crossAdvisor(run), this.hasGpu(), askable(run, info).length > 0);
     // The graph lookups: only while Graphify is on and the folder the agents work in has a graph.
     if (info.role !== 'compactor' && this.d.graphify?.active() && fs.existsSync(path.join(run.config.cwd, 'graphify-out', 'graph.json'))) tools.push(...GRAPH_TOOLS.map((n) => TOOL_DEFS[n]));
     // CodeGraph's: only while CodeGraph is on and the folder has its index.
@@ -1930,7 +1931,8 @@ export class Orchestrator {
         return Promise.resolve({ allow: true, message: L(`使用者先前允許的動作：${p.details.slice(0, 300)}`, `The action the user allowed: ${p.details.slice(0, 300)}`) });
       }
     }
-    const c = tool === 'external_action' ? externalLabel(input) : classifyTool(tool, input, run.config.cwd);
+    const ask = tool === 'ask_role' ? (input as { to: string; question: string }) : undefined;
+    const c = tool === 'external_action' ? externalLabel(input) : ask ? { name: L('向其他角色提問', 'Ask another role'), title: `${ask.to}：${oneLine(ask.question, 300)}` } : classifyTool(tool, input, run.config.cwd);
     const req: ApprovalRequest = { id: randomUUID().slice(0, 8), agentId: info.id, provider: info.provider, tool: c.name, summary: c.title, input: JSON.stringify(input ?? {}, null, 2).slice(0, 4000), ts: now() };
     run.approvals = [...(run.approvals ?? []), req];
     this.touch(run);
@@ -3565,7 +3567,9 @@ export class Orchestrator {
     if (!spec) throw new Error(L(`未知的供應商：${info.provider}`, `Unknown provider: ${info.provider}`));
     // The compactor gets its prompt and nothing else; everyone else may first wait for a compaction.
     const plain = info.role === 'compactor';
-    if (!plain) {
+    // One that answers a question has what it needs in its prompt: no shared context, skills, memory or extra servers.
+    const lean = plain || !!info.answersAs;
+    if (!lean) {
       await this.maybeAutoCompact(run);
       if (resume) await this.agentCompactions.get(resume);
     }
@@ -3592,7 +3596,7 @@ export class Orchestrator {
         auth = await this.d.registry.runAuth(info.provider);
         // Before the CLI starts, once per conversation (e.g. Windows about to ask for administrator rights).
         for (const n of auth?.notices ?? []) if (!run.log.some((l) => l.text === n)) this.log(run, n, 'warn', true);
-        mcpServers = await this.d.capabilities.serversFor(info.provider);
+        mcpServers = lean ? [] : await this.d.capabilities.serversFor(info.provider);
         if (spec.mcpRegistration) this.sessions.get(secret)!.proxyServers = mcpServers;
       } catch (e) {
         const error = (e as Error).message;
@@ -3602,9 +3606,9 @@ export class Orchestrator {
       }
       const caps = this.d.capabilities;
       // Skills are announced once per conversation; a resumed session already has them.
-      const skills = resume ? '' : caps.skillsBlock(info.role, run.config.cwd);
+      const skills = resume || lean ? '' : caps.skillsBlock(info.role, run.config.cwd);
       // A resumed conversation gets the names again: after a long run or a compaction the index is easy to lose.
-      const skillsAgain = resume && !plain ? skillsReminder(caps.skillsBlock(info.role, run.config.cwd)) : '';
+      const skillsAgain = resume && !lean ? skillsReminder(caps.skillsBlock(info.role, run.config.cwd)) : '';
       // Shown on the agent's header: skills it follows the whole time (they never show up as a file it reads).
       const always = [...skills.matchAll(/ALWAYS ON — (\S+) \(Ponytail, ([^)]*)\)/g)].map((m) => `${m[1]} · ${m[2].split(' — ')[0]}`);
       if (always.length) info.alwaysOn = always;
@@ -3616,7 +3620,7 @@ export class Orchestrator {
       // What the other agents did so far (empty in "summary" mode).
       // A resumed conversation already has what it was given before: only what is new, within this model's share.
       const seenKey = resume ? `${run.id}|${resume}` : undefined;
-      const window = plain ? undefined : await this.windowFor(run, info, resume);
+      const window = lean ? undefined : await this.windowFor(run, info, resume);
       const sharedAt = now();
       const share = run.config.context?.shareOfWindow ?? SHARE_OF_WINDOW;
       const usable = window ? this.usableWindow(info.provider, this.requestedModel.get(info.id) ?? info.model, window) : undefined;
@@ -3624,7 +3628,7 @@ export class Orchestrator {
       const recapIds = resume && this.recapDue.has(resume) ? this.conversationIds(run, resume) : undefined;
       const ev = (id: string) => this.events(run.id, id);
       const sharedParts = { kept: [] as { key: string; text: string }[], cut: [] as { key: string; chars: number }[] };
-      const shared = plain
+      const shared = lean
         ? ''
         : contextBlock(run, info, ev, {
             measure: sharedParts,
@@ -3648,7 +3652,7 @@ export class Orchestrator {
       // An independent reviewer also gets its scratch folder (repro scripts and outputs, outside the project).
       const extraDirs = [...(run.config.extraDirs ?? []), ...(info.role === 'code_reviewer' && run.config.review && run.reviewTarget ? [run.reviewTarget.scratch] : [])].filter((d) => fs.existsSync(d));
       const turnStart = now();
-      const systemPrompt = caps.instructionsFor(info.role);
+      const systemPrompt = caps.instructionsFor(info.answersAs ?? info.role);
       // What this turn runs with, to tell later which settings and messages reached it.
       info.snapshot = {
         at: turnStart,
@@ -3660,7 +3664,7 @@ export class Orchestrator {
         userMessages: run.userMessages?.length ?? 0,
       };
       if (!plain) for (const m of run.userMessages ?? []) if (!(m.deliveredTo ??= []).includes(info.id)) m.deliveredTo.push(info.id);
-      const projectMemory = plain ? '' : this.memoryFor(run, info, resume, !!recapIds);
+      const projectMemory = lean ? '' : this.memoryFor(run, info, resume, !!recapIds);
       // The workflow's security check: only its code reviewer, once per conversation (docs/next-task-security-audit-skill.md).
       const securitySkill = !plain && !resume && info.role === 'code_reviewer' && run.config.securityReview ? this.d.securityAudit?.() : undefined;
       // A request about failing GitHub PR checks: the agents doing the work get Aivenue's CI diagnosis (gathered once,
@@ -3681,7 +3685,7 @@ export class Orchestrator {
       const seenWords = resume ? (run.wordsSeen?.[resume] ?? []) : [];
       const earlierWords = earlier?.text && (!resume || earlierIds.some((id) => !seenWords.includes(id))) ? earlier.text : '';
       // Whole-computer access is said every turn: the user can turn it on or off while the conversation runs.
-      const rules = plain ? '' : P.extraDirsBlock(extraDirs) + (run.config.permission === 'full' && mode !== 'readonly' ? P.fullAccessRule(run.config.cwd) : '') + (resume ? '' : P.externalRule(this.d.github?.() ?? undefined)) + (resume || !['executor', 'subagent', 'verifier'].includes(info.role) ? '' : P.backgroundRule()) + (resume || !['executor', 'subagent', 'verifier', 'code_reviewer'].includes(info.role) ? '' : P.checksAloneRule()) +(resume || mode !== 'write' ? '' : P.windowsFilesRule(this.d.platform ?? process.platform)) + (securitySkill ? P.securityReviewRule(securitySkill) : '') + (earlierWords ? `\n\n${earlierWords}` : '') + previousText + ciText + reviewText + P.doneEffectsBlock(run.sideEffects);
+      const rules = plain ? '' : lean ? P.extraDirsBlock(extraDirs) + (earlierWords ? `\n\n${earlierWords}` : '') : P.extraDirsBlock(extraDirs) + (run.config.permission === 'full' && mode !== 'readonly' ? P.fullAccessRule(run.config.cwd) : '') + (resume ? '' : P.externalRule(this.d.github?.() ?? undefined)) + (resume || !['executor', 'subagent', 'verifier'].includes(info.role) ? '' : P.backgroundRule()) + (resume || !['executor', 'subagent', 'verifier', 'code_reviewer'].includes(info.role) ? '' : P.checksAloneRule()) +(resume || mode !== 'write' ? '' : P.windowsFilesRule(this.d.platform ?? process.platform)) + (securitySkill ? P.securityReviewRule(securitySkill) : '') + (earlierWords ? `\n\n${earlierWords}` : '') + previousText + ciText + reviewText + (resume ? '' : P.askRule(askable(run, info).map((r) => r.role))) + P.doneEffectsBlock(run.sideEffects);
       // What this prompt is made of (observation only, docs/workflow-efficiency-plan.md A1).
       const turn = promptTurn(
         [
@@ -3863,7 +3867,7 @@ export class Orchestrator {
 
   private canSpawn(run: WorkflowRun, info: AgentRunInfo): boolean {
     const s = run.config.subagents;
-    return s.enabled && info.depth < s.maxDepth && this.spawnable(run).length > 0;
+    return s.enabled && !info.answersAs && info.depth < s.maxDepth && this.spawnable(run).length > 0;
   }
 
   private subBlock(run: WorkflowRun, depth: number): string {
@@ -3989,7 +3993,7 @@ export class Orchestrator {
 
   /** A parent may only hand in its result once each of its sub-agents finished, was stopped or was handed off. */
   private requireChildrenSettled(run: WorkflowRun, info: AgentRunInfo) {
-    const open = Object.values(run.agents).filter((a) => a.parentId === info.id && !a.handoff && (a.status === 'running' || a.status === 'queued' || a.status === 'paused'));
+    const open = Object.values(run.agents).filter((a) => a.parentId === info.id && !a.handoff && !a.answersAs && (a.status === 'running' || a.status === 'queued' || a.status === 'paused'));
     if (!open.length) return;
     throw new Error(`Your sub-agents ${open.map((a) => `${a.id} (${a.provider})`).join(', ')} are still running. Before you submit: wait for them (wait_subagent), stop them (stop_subagent), or hand them off (stop_subagent {subagent_id, handoff: "who takes over its result"}).`);
   }
@@ -4110,6 +4114,15 @@ export class Orchestrator {
     over = true;
   }
 
+  /** Keep a message in the run's records and hand it to its receiver, unless that one starts with it (`inPrompt`). */
+  private post(run: WorkflowRun, m: Omit<AgentMessage, 'id' | 'ts'>, inPrompt = false): AgentMessage {
+    const msg: AgentMessage = { id: `m${(run.messages?.length ?? 0) + 1}`, ts: now(), ...m, ...(inPrompt ? { readAt: now() } : {}) };
+    (run.messages ??= []).push(msg);
+    if (!inPrompt && ['running', 'queued', 'paused'].includes(run.agents[m.to]?.status)) this.mail.set(m.to, [...(this.mail.get(m.to) ?? []), msg]);
+    this.touch(run);
+    return msg;
+  }
+
   /**
    * `send_message`: one agent tells, asks or hands work to another it works with (agentMessages.ts relation). Only the
    * new text goes over, never the context again. A running agent is not interrupted for it.
@@ -4124,9 +4137,13 @@ export class Orchestrator {
     if (replyTo && !asked) throw new Error(`${replyTo.slice(0, 40)} is not a message sent to you.`);
     const to = String(args.to ?? '').trim() || asked?.from || '';
     const target = findAgent(run, info, to);
+    // The planner or a reviewer, by role or by the id of its agent (which has ended): a turn in its place answers.
+    const roles = askable(run, info);
+    const role = roles.find((r) => r.role === to.toLowerCase().replace(/[\s-]+/g, '_') || r.role === (target?.answersAs ?? target?.role));
+    if (role) return this.askRole(run, info, role, text, args.kind === 'task');
     const rel = target && relation(info, target);
     if (!target || !rel) {
-      const may = reachable(run, info).map((a) => `- ${describe(info, a)}`);
+      const may = [...reachable(run, info).map((a) => `- ${describe(info, a)}`), ...roles.map((r) => `- "${r.role}", with a question`)];
       throw new Error(`You cannot message "${to.slice(0, 40)}". ${may.length ? `You may message:\n${may.join('\n')}` : 'No agent you may message is working now.'}`);
     }
     if (!['running', 'queued', 'paused'].includes(target.status))
@@ -4136,13 +4153,95 @@ export class Orchestrator {
           : `${describe(info, target)}, has ended (${target.status}) and reads nothing more. Go on without it, and put what matters in your report.`,
       );
     const kind = args.kind === 'question' || args.kind === 'task' ? args.kind : 'note';
-    const msg: AgentMessage = { id: `m${(run.messages?.length ?? 0) + 1}`, from: info.id, to: target.id, kind, text, ts: now(), ...(asked ? { replyTo: asked.id } : {}) };
-    (run.messages ??= []).push(msg);
-    this.mail.set(target.id, [...(this.mail.get(target.id) ?? []), msg]);
+    const msg = this.post(run, { from: info.id, to: target.id, kind, text, ...(asked ? { replyTo: asked.id } : {}) });
     // Work that moves between two sub-agents: the agent that divided it needs to know.
     if (kind === 'task' && rel === 'sibling') this.notifyParent(run, info, `sub-agent ${info.id} handed work to sub-agent ${target.id}: ${oneLine(text, 300)}`);
-    this.touch(run);
     return kind === 'question' ? this.waitAnswer(run, info, msg) : JSON.stringify({ message_id: msg.id, status: 'sent' });
+  }
+
+  /** Whether a provider's CLI can go on in an earlier conversation. */
+  private resumes(provider: string): boolean {
+    const spec = this.d.registry.get(provider);
+    return !!spec?.run.resume && spec.capabilities?.resume !== false;
+  }
+
+  /**
+   * A question to a role that is not working now (the planner, a reviewer): a short read-only turn of that role's model
+   * answers from the plan, its latest review and the code. The next question of the same agent goes into that same short
+   * conversation, alone. The role's own conversation is left as it is (long, and its cache has gone cold).
+   */
+  private async askRole(run: WorkflowRun, info: AgentRunInfo, who: ReturnType<typeof askable>[number], question: string, isTask: boolean): Promise<string> {
+    const name = roleName(who.role);
+    const provider = who.cfg.provider;
+    const answered = () => Object.values(run.agents).filter((a) => a.answersAs);
+    const mine = () => answered().filter((a) => a.answersAs === who.role && a.parentId === info.id);
+    const refuse = () => {
+      const busy = mine().find((a) => !a.endedAt);
+      if (busy) throw new Error(`The ${name} is still answering your ${run.messages?.find((m) => m.to === busy.id)?.id}: wait for that first.`);
+      if (answered().length >= ANSWERS_PER_RUN) throw new Error(`${ANSWERS_PER_RUN} questions to the planner and the reviewers were answered in this workflow, the limit. Decide yourself, and say in your summary what you assumed.`);
+    };
+    if (isTask) throw new Error(`The ${name} only answers questions. Hand work out with spawn_subagent, or do it yourself.`);
+    refuse();
+    const hit = await this.capHit(provider);
+    if (hit) throw new Error(`The ${name} cannot answer now: ${this.providerName(provider)} is at the usage cap the user set (${Math.round(hit.used)}% used, cap ${hit.cap}%). Decide yourself, and say in your summary what you assumed.`);
+    if ((run.config.permission ?? 'auto') === 'ask') {
+      const d = await this.requestApproval(run, info, 'ask_role', { to: `${roleLabel(who.role)} (${this.providerName(provider)})`, question });
+      if (!d.allow) throw new Error(d.message ?? 'The user did not allow this question.');
+    }
+    // Another call may have asked meanwhile.
+    refuse();
+    const def = this.d.registry.defaults(provider);
+    const last = mine().filter((a) => a.status === 'completed' && a.sessionId && a.provider === provider).pop();
+    const resume = last && this.resumes(provider) ? last.sessionId : undefined;
+    const child = this.newAgent(run, {
+      // The advisor's rights: it reads and answers, it submits nothing.
+      role: 'advisor',
+      answersAs: who.role,
+      provider,
+      model: who.cfg.model || def.model,
+      modelDefault: !who.cfg.model || undefined,
+      effort: who.cfg.effort || def.effort,
+      parentId: info.id,
+      depth: info.depth + 1,
+      stage: info.stage,
+      round: info.round,
+      task: question.slice(0, 400),
+    });
+    const q = this.post(run, { from: info.id, to: child.id, kind: 'question', text: question }, true);
+    this.log(run, L(`${this.label(info)} 問 ${this.label(child)}：${oneLine(question, 200)}`, `${this.label(info)} asked ${this.label(child)}: ${oneLine(question, 200)}`));
+    const said = (run.userMessages ?? []).filter((m) => !resume || m.ts > (last!.startedAt ?? 0)).map((m) => oneLine(m.text, 1500));
+    const stage = who.role === 'code_reviewer' ? run.stages.implement : run.stages.plan;
+    const prompt = resume
+      ? P.answerMorePrompt(info.role, question, said)
+      : P.answerPrompt(run.config, {
+          role: who.role,
+          asker: info.role,
+          question,
+          plan: run.plan,
+          review: who.role === 'planner' ? undefined : [...stage.rounds].reverse().find((r) => r.review)?.review,
+          userSaid: said,
+          earlier: sharingOf(run) === 'summary' ? undefined : Object.values(run.agents).filter((a) => a.role === who.role && !a.parentId).pop()?.id,
+        });
+    const done = this.invokePausable(run, child, prompt, 'readonly', resume)
+      .then((res) => {
+        const text = res.finalText.trim();
+        child.status = this.aborted(run) || this.stoppedByUser.has(child.id) ? 'cancelled' : res.error || !text ? 'failed' : 'completed';
+        child.error = res.error;
+        if (child.status === 'completed') this.post(run, { from: child.id, to: info.id, kind: 'note', replyTo: q.id, text: text.length > MESSAGE_CHARS ? `${text.slice(0, MESSAGE_CHARS)}… (cut; all of it: read_context {agent_id: "${child.id}"})` : text });
+      })
+      .catch((e) => {
+        child.status = 'failed';
+        child.error = String(e?.message ?? e);
+      })
+      .finally(() => {
+        if (child.status === 'running') child.status = 'cancelled';
+        child.endedAt = now();
+        child.activity = undefined;
+        this.closeMail(run, child);
+        this.touch(run);
+      });
+    this.agentDone.set(child.id, done);
+    return this.waitAnswer(run, info, q);
   }
 
   /** Wait (up to ~50 s) for the answer to a question; the answer itself comes as mail, with this result (callTool). */
@@ -4173,7 +4272,7 @@ export class Orchestrator {
     for (const m of run.messages ?? []) {
       if (m.to !== info.id || !['running', 'queued', 'paused'].includes(run.agents[m.from]?.status)) continue;
       const open = m.kind === 'question' && !run.messages!.some((x) => x.replyTo === m.id);
-      if (open || unread.includes(m)) this.notify(m.from, `${this.label(info)} ${info.id} ended ${open ? `without answering your ${m.id}` : `before it read your ${m.id}`} ("${oneLine(m.text, 160)}")${info.error ? `: ${oneLine(info.error, 200)}` : ''}`);
+      if (open || unread.includes(m)) this.notify(m.from, `${describe(run.agents[m.from], info)}: ended ${open ? `without answering your ${m.id}` : `before it read your ${m.id}`} ("${oneLine(m.text, 160)}")${info.error ? `: ${oneLine(info.error, 200)}` : ''}`);
     }
   }
 
@@ -4183,8 +4282,7 @@ export class Orchestrator {
    * and what it replies is added to its report.
    */
   private async continueForMail(run: WorkflowRun, info: AgentRunInfo, mode: 'write' | 'readonly', res: RunAgentResult): Promise<RunAgentResult> {
-    const spec = this.d.registry.get(info.provider);
-    if (!spec?.run.resume || spec.capabilities?.resume === false) return res;
+    if (!this.resumes(info.provider)) return res;
     while (!res.error && res.sessionId && !this.aborted(run) && !this.stoppedByUser.has(info.id) && this.mail.get(info.id)?.some((m) => m.kind !== 'note' || m.from === info.parentId)) {
       const more = await this.invokePausable(run, info, P.lateMailPrompt(this.takeMail(run, info)), mode, res.sessionId, res.lastSeq);
       if (more.error) this.log(run, `${this.label(info)}: ${more.error.slice(0, 300)}`, 'warn');
@@ -5117,7 +5215,7 @@ export class Orchestrator {
     const question = String(args.question ?? '').trim();
     if (!question) throw new Error('question is required');
     const context = String(args.context ?? '').trim().slice(0, 30000);
-    const used = Object.values(run.agents).filter((a) => a.role === 'advisor').length;
+    const used = Object.values(run.agents).filter((a) => a.role === 'advisor' && !a.answersAs).length;
     const max = advisorCallsOf(cfg);
     if (max && used >= max) throw new Error(`The advisor was already consulted ${used} times in this conversation (limit ${max}). Continue on your own.`);
     const def = this.d.registry.defaults(cfg.provider!);
@@ -5158,7 +5256,7 @@ export class Orchestrator {
       });
     this.agentDone.set(child.id, done);
     // Most advice arrives within a tool call's time limit; otherwise hand back an id to wait on.
-    await Promise.race([done, sleep(55000)]);
+    await this.waitOrMail(run, asker, 55000, { done });
     if (child.status === 'running' || child.status === 'queued') {
       return JSON.stringify({ advisor_id: child.id, status: 'running', hint: `The advisor is still thinking. Call wait_subagent {"subagent_id": "${child.id}"} to get the advice.` });
     }
@@ -5613,7 +5711,7 @@ export class Orchestrator {
   }
 
   private label(info: AgentRunInfo) {
-    return `${roleLabel(info.role)} (${this.providerName(info.provider)})`;
+    return `${roleLabel(info.answersAs ?? info.role)} (${this.providerName(info.provider)})`;
   }
 
   private log(run: WorkflowRun, text: string, level: 'info' | 'warn' | 'error' = 'info', chat = false) {

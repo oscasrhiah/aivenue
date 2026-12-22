@@ -52,10 +52,11 @@ export function runReportHtml(run: WorkflowRun, eventsOf: (agentId: string) => A
   );
   parts.push(`<h2>${L('你的訊息', 'Your message')}</h2><div class="msg user">${text(run.config.goal)}</div>`);
   for (const a of agents) {
-    const role = ROLE[a.role] ? L(ROLE[a.role][0], ROLE[a.role][1]) : a.role;
+    const names = ROLE[a.answersAs ?? a.role];
+    const role = names ? `${L(names[0], names[1])}${a.answersAs ? L(' · 回答問題', ' · answering') : ''}` : a.role;
     const who = `${a.provider}${a.model ? ` · ${a.model}` : ''}`;
     parts.push(`<h2>${esc(role)}${a.round ? ` · ${L(`第 ${a.round} 輪`, `round ${a.round}`)}` : ''} <span class="who">${text(who)} · ${esc(a.status)}${took(a.startedAt, a.endedAt) ? ` · ${took(a.startedAt, a.endedAt)}` : ''}</span></h2>`);
-    if (a.depth > 0 && a.task) parts.push(`<div class="task">${L('任務', 'Task')}：${text(a.task, 1500)}</div>`);
+    if (a.depth > 0 && a.task) parts.push(`<div class="task">${a.answersAs ? L('問題', 'Question') : L('任務', 'Task')}：${text(a.task, 1500)}</div>`);
     const events = eventsOf(a.id);
     // A tool call is recorded when it starts and again when it ends: one line per call, with its last state.
     const last = new Map<string, number>();

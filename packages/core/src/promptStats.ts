@@ -179,8 +179,9 @@ export function costBreakdown(run: WorkflowRun, at = Date.now()): CostBreakdown 
   for (const a of Object.values(run.agents)) {
     if (a.role === 'test') continue;
     // Aivenue's own upkeep: compacting a conversation, or organizing the shared notes.
-    const key = a.role === 'compactor' ? (/共用筆記|shared notes/i.test(a.task) ? 'librarian' : 'compaction') : a.stage ? `${a.role}@${a.stage}` : a.role;
-    const row = rows.get(key) ?? { key, role: a.role, stage: a.role === 'compactor' ? undefined : a.stage, agents: 0, agentMs: 0, observed: EMPTY(), promptTokens: 0, turns: 0 };
+    const key = a.role === 'compactor' ? (/共用筆記|shared notes/i.test(a.task) ? 'librarian' : 'compaction') : a.answersAs ? `answer@${a.answersAs}` : a.stage ? `${a.role}@${a.stage}` : a.role;
+    const role = a.answersAs ?? a.role;
+    const row = rows.get(key) ?? { key, role, stage: a.role === 'compactor' || a.answersAs ? undefined : a.stage, agents: 0, agentMs: 0, observed: EMPTY(), promptTokens: 0, turns: 0 };
     const ms = a.startedAt ? Math.max(0, (a.endedAt ?? at) - a.startedAt) : 0;
     row.agents++;
     row.agentMs += ms;
@@ -206,10 +207,10 @@ export function costBreakdown(run: WorkflowRun, at = Date.now()): CostBreakdown 
     // By model: the model it ran last (a change mid-run cannot be split; the row says so).
     const mkey = `${a.provider}|${a.model ?? ''}|${a.modelDefault ? 'default' : ''}`;
     const m = models.get(mkey) ?? { key: mkey, provider: a.provider, model: a.model, modelDefault: a.modelDefault || undefined, roles: [], agents: 0, agentMs: 0, observed: EMPTY() };
-    const roleKey = a.role === 'compactor' ? key : a.role;
+    const roleKey = a.role === 'compactor' || a.answersAs ? key : a.role;
     const r = m.roles.find((x) => x.key === roleKey);
     if (r) r.count++;
-    else m.roles.push({ key: roleKey, role: a.role, count: 1 });
+    else m.roles.push({ key: roleKey, role, count: 1 });
     m.agents++;
     m.agentMs += ms;
     m.observed = sumObserved(m.observed, a.observed);
