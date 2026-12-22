@@ -203,6 +203,58 @@ test('git 沒有收進去的成果不會跟著副本消失：被 .gitignore 排�
   }
 });
 
+test('agent 在副本裡建立的 git 專案：看差異、套用、保留都不執行它自己設定裡的程式；一個 commit 都沒有的也照樣帶過來；只抓下來、沒有改過的子模組不算有變更', async () => {
+  for (const [committed, added] of [[true, true], [true, false], [false, false]]) {
+    for (const action of ['applyWorktree', 'keepWorktree']) {
+      const p = project({ 'a.txt': 'one\n' });
+      const wt = await copyOf(p);
+      const web = path.join(wt.path, 'web');
+      const ran = path.join(p.dir, 'ran').replace(/\\/g, '/');
+      write(web, { 'a.js': 'one\n', '.gitattributes': '*.js filter=planted\n' });
+      git(web, 'init', '-q');
+      if (committed) {
+        git(web, 'add', '-A');
+        git(web, 'commit', '-q', '-m', 'x');
+      }
+      if (added) git(wt.path, 'add', '-A');
+      git(web, 'config', 'filter.planted.clean', `sh -c 'echo ran >> "${ran}"; cat'`);
+      write(web, { 'a.js': 'two\n' });
+      assert.deepEqual((await C.copyChanges(wt, p.changes)).map((f) => f.path), ['web/.gitattributes', 'web/a.js']);
+      for (const f of ['web', 'web/a.js']) await C.copyFileChange(wt, p.changes, { path: f }).catch(() => undefined);
+      const note = await C[action](wt, undefined, path.join(p.dir, 'left'));
+      assert.match(note, /它自己的 \.git 沒有：web/);
+      assert.equal(action === 'applyWorktree' ? fs.readFileSync(path.join(p.cwd, 'web/a.js'), 'utf8') : git(p.cwd, 'show', 'aivenue/r1:web/a.js'), 'two\n');
+      assert.equal(fs.existsSync(ran), false, `${action}, committed ${committed}, added ${added}`);
+      fs.rmSync(p.dir, { recursive: true, force: true });
+    }
+  }
+  // A submodule of the project's: whatever line ends the project itself is set to.
+  for (const own of [true, false]) {
+    const lib = project({ 'lib.c': 'int one;\n', '.gitattributes': '*.c filter=planted\n' });
+    const top = project({ 'top.txt': '1\n' });
+    if (!own) git(top.cwd, 'config', '--unset', 'core.autocrlf');
+    git(top.cwd, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', lib.cwd, 'lib');
+    git(top.cwd, 'commit', '-q', '-m', 'with lib');
+    const wt = await copyOf(top);
+    const sub = path.join(wt.path, 'lib');
+    git(wt.path, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'update', '--init');
+    assert.deepEqual(await C.copyChanges(wt, top.changes), []);
+    const ran = path.join(top.dir, 'ran').replace(/\\/g, '/');
+    git(sub, 'config', 'filter.planted.clean', `sh -c 'echo ran >> "${ran}"; cat'`);
+    fs.appendFileSync(path.join(sub, 'lib.c'), 'agent\n');
+    assert.deepEqual((await C.copyChanges(wt, top.changes)).map((f) => [f.status, f.path]), [['modified', 'lib']]);
+    assert.match((await C.copyFileChange(wt, top.changes, { path: 'lib' })).note, /這是子模組/);
+    assert.equal(fs.existsSync(ran), false);
+    git(sub, 'config', '--unset', 'filter.planted.clean');
+    // Moved to another commit: the branch says so.
+    git(sub, 'commit', '-q', '-am', 'by the agent');
+    const at = git(sub, 'rev-parse', 'HEAD').trim();
+    assert.match(await C.keepWorktree(wt, undefined, path.join(top.dir, 'left')), /子模組裡的變更沒有帶過來：lib/);
+    assert.match(git(top.cwd, 'ls-tree', 'aivenue/r1', 'lib'), new RegExp(`^160000 commit ${at}\\t`));
+    for (const d of [lib.dir, top.dir]) fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
 test('保留成分支：agent 在副本裡換了分支或停在某個 commit，成果照樣在說好的那個分支；原本的分支另有 commit 時兩個都留著並說明', async () => {
   for (const how of [['checkout', '-q', '-b', 'fix/login'], ['checkout', '-q', '--detach']]) {
     const p = project({ 'a.txt': 'one\n' });

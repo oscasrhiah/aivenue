@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { capture, type CaptureResult } from './proc';
 import { deleteNulFiles, isNulFile } from './nulFiles';
-import { snapshot } from './outputs';
+import { SKIP, snapshot } from './outputs';
 import { L } from './i18n';
 
 /** A folder that never exists, so git finds no hooks. */
@@ -251,26 +251,55 @@ export async function extraFiles(wt: Pick<Worktree, 'path' | 'baseCommit'>, env?
  * there: its own .git goes to `left`, and its files are files of the copy like any other. Returns those folders.
  */
 export async function stageAll(wt: Worktree, eol: string[], left: string): Promise<string[]> {
-  const opened: string[] = [];
-  for (;;) {
-    await git(wt.path, [...eol, 'add', '-A']);
-    const raw = await git(wt.path, ['diff', '--cached', '--raw', '-z', '--no-renames', '--no-ext-diff', wt.baseCommit]);
-    const found = [...raw.matchAll(/:000000 160000 \w+ \w+ \w\0([^\0]*)/g)].map((m) => m[1]).filter((p) => fs.existsSync(path.join(wt.path, p, '.git')));
-    if (!found.length) return opened;
-    await moveAway(wt, found.map((p) => `${p}/.git`), left);
-    await git(wt.path, ['rm', '-r', '-q', '-f', '--cached', '--', ...found.map((p) => `:(top,literal)${p}`)]);
-    opened.push(...found);
+  const { made, fetched } = await ownRepos(wt);
+  await moveAway(wt, made.map((p) => `${p}/.git`), left);
+  // (One the agent also committed is a link in the index: its files take that place.)
+  const links = new Set((await git(wt.path, ['ls-files', '-s', '-z'])).split('\0').filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1)));
+  const linked = made.filter((p) => links.has(p));
+  if (linked.length) await git(wt.path, ['rm', '-r', '-q', '-f', '--cached', '--', ...linked.map((p) => `:(top,literal)${p}`)]);
+  await git(wt.path, [...eol, 'add', '-A', '--', ':/', ...without(fetched)]);
+  // (Of a submodule of the project's, which commit it is at now, asked without looking at its files.)
+  for (const p of fetched) {
+    const at = await git(path.join(wt.path, p), ['rev-parse', '--verify', 'HEAD']).catch(() => '');
+    if (at) await git(wt.path, ['update-index', '--cacheinfo', `160000,${at},${p}`]);
   }
+  return made;
+}
+
+/** Pathspecs that keep git out of these folders. */
+export const without = (repos: string[]) => repos.map((p) => `:(top,exclude,literal)${p}`);
+
+/**
+ * Folders of the copy that are repositories of their own: `made` by an agent, or the project's submodules it `fetched`.
+ * Git run on the copy would enter them and run what their own configuration names, which an agent can write; and it
+ * stops at one that has no commit yet.
+ */
+export async function ownRepos(wt: Pick<Worktree, 'path' | 'baseCommit'>): Promise<{ made: string[]; fetched: string[] }> {
+  const began = new Set((await git(wt.path, ['ls-tree', '-r', '-z', wt.baseCommit])).split('\0').filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1)));
+  const all: string[] = [];
+  const walk = async (dir: string): Promise<void> => {
+    const entries = await fs.promises.readdir(path.join(wt.path, dir), { withFileTypes: true }).catch(() => []);
+    if (dir && entries.some((e) => e.name === '.git')) all.push(dir);
+    // (What is inside a submodule is its own affair.)
+    if (began.has(dir)) return;
+    for (const e of entries) if (e.isDirectory() && !SKIP.has(e.name)) await walk(dir ? `${dir}/${e.name}` : e.name);
+  };
+  await walk('');
+  return { made: all.filter((p) => !began.has(p)), fetched: all.filter((p) => began.has(p)) };
 }
 
 /** The project's submodules that an agent fetched in the copy and changed there: git takes no more of them than which commit they are at. */
 export async function changedSubmodules(wt: Pick<Worktree, 'path' | 'baseCommit'>): Promise<string[]> {
-  const began = (await git(wt.path, ['ls-tree', '-r', '-z', wt.baseCommit])).split('\0').filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1));
-  const got = began.filter((p) => fs.existsSync(path.join(wt.path, p, '.git')));
-  if (!got.length) return [];
-  const plain = (await Promise.all([wt.path, ...got.map((p) => path.join(wt.path, p))].map(noFilters))).flat();
-  const names = new Set((await git(wt.path, [...plain, 'diff', '--raw', '-z', '--no-renames', '--no-ext-diff', '--ignore-submodules=none', wt.baseCommit])).split('\0'));
-  return got.filter((p) => names.has(p));
+  const began = (await git(wt.path, ['ls-tree', '-r', '-z', wt.baseCommit])).split('\0').flatMap((l) => /^160000 commit (\w+)\t([\s\S]+)$/.exec(l) ?? []).filter((x, i) => i % 3);
+  const out: string[] = [];
+  for (let i = 0; i < began.length; i += 2) {
+    const dir = path.join(wt.path, began[i + 1]);
+    if (!fs.existsSync(path.join(dir, '.git'))) continue;
+    // (Asked there, with its own line ends and filters: with the project's, one only fetched can look changed.)
+    const same = (await git(dir, ['rev-parse', '--verify', 'HEAD']).catch(() => '')) === began[i];
+    if (!same || (await git(dir, [...(await lineEnds(dir)), ...(await noFilters(dir)), 'status', '--porcelain', '--ignore-submodules=dirty']))) out.push(began[i + 1]);
+  }
+  return out;
 }
 
 /** Files (or folders) of the copy that stay out of the project and out of git go to `to`: the copy is about to be removed. */
