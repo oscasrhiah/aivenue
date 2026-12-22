@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -8,7 +9,7 @@ import { build } from 'esbuild';
 
 // 模型清單不能因為 CLI 讀取失敗就變成空的：先重試，再用上一次成功的清單，最後用內建的免費模型。
 const bundled = await build({
-  stdin: { contents: `export { ProviderRegistry, tomlSetting } from './packages/core/src/providers/registry'; export { PROVIDER_TEMPLATES } from './packages/core/src/providers/builtin'; export { cliEnv, specCommand } from './packages/core/src/proc';`, resolveDir: process.cwd() },
+  stdin: { contents: `export { ProviderRegistry, tomlSetting } from './packages/core/src/providers/registry'; export { PROVIDER_TEMPLATES } from './packages/core/src/providers/builtin'; export { capture, cliEnv, resolveCommand, specCommand, terminalLine } from './packages/core/src/proc';`, resolveDir: process.cwd() },
   bundle: true,
   platform: 'node',
   format: 'cjs',
@@ -17,7 +18,7 @@ const bundled = await build({
 });
 const mod = { exports: {} };
 new Function('require', 'module', 'exports', bundled.outputFiles[0].text)(createRequire(import.meta.url), mod, mod.exports);
-const { ProviderRegistry, tomlSetting, PROVIDER_TEMPLATES, cliEnv, specCommand } = mod.exports;
+const { ProviderRegistry, tomlSetting, PROVIDER_TEMPLATES, capture, cliEnv, resolveCommand, specCommand, terminalLine } = mod.exports;
 
 const node = process.execPath;
 const ok = (...ids) => ['-e', `console.log(${JSON.stringify(ids.join('\n'))})`];
@@ -111,6 +112,26 @@ test('Windows：選到 npm 並排的三個同名檔案中不能直接執行的�
     assert.equal(saved(r).settings.lost.program, cmd, name);
     await r.setProgram('lost');
   }
+});
+
+test('Windows：自己寫的 .cmd 放在名稱有空格或括號的資料夾也能指定，參數照樣完整；程式用系統的字碼頁回答時，原因讀得出來', { skip: process.platform !== 'win32' && 'Windows only' }, async () => {
+  const r = registry();
+  r.upsert({ ...spec(undefined), id: 'lost', command: 'aivenue-no-such-cli' });
+  const js = program('echo.js', "console.log(process.argv[2] === '--version' ? '2.0.31' : JSON.stringify(process.argv.slice(2)));");
+  for (const dir of ['plain', 'my tools', 'tools (x86) & more']) {
+    const cmd = program(`${dir}/wrap.cmd`, `@"${process.execPath}" "${js}" %*\r\n`);
+    await r.setProgram('lost', cmd);
+    assert.equal(r.list().find((p) => p.spec.id === 'lost').cliVersion, '2.0.31', dir);
+    const args = ['-c', 'two words', 'C:\\a folder\\', ''];
+    assert.deepEqual(JSON.parse((await capture(cmd, args)).stdout), args, dir);
+    // Signing in runs it in a terminal, which is cmd.exe itself.
+    const line = terminalLine({ title: 'x', command: resolveCommand(cmd), args: ['auth', 'two words'] });
+    assert.deepEqual(JSON.parse(execFileSync('cmd.exe', ['/d', '/s', '/c', `"${line}"`], { encoding: 'utf8', windowsVerbatimArguments: true })), ['auth', 'two words'], dir);
+  }
+  // What it says in this computer's code page (here: cmd.exe's own words for a command it does not know).
+  await r.setProgram('lost');
+  const said = (await capture(program('my tools/wrong.cmd', '@aivenue-no-such-program\r\n'), ['--version'])).stderr;
+  assert.ok(said.includes('aivenue-no-such-program') && !said.includes('\ufffd'), said);
 });
 
 test('指定的程式一個工具只要指一次：它的其他帳號、經由它執行的 API 供應商都用同一個；自己填了位置的照自己的；進階設定存檔時不會帶進定義', async () => {

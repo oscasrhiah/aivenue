@@ -285,6 +285,9 @@ export function spawnResolved(cmd: ResolvedCommand, args: string[], opts: SpawnO
   if (cmd.prefixArgs[0] === '/d' && /cmd(\.exe)?$/i.test(cmd.file)) {
     const bad = args.find((a) => CMD_UNSAFE.test(a));
     if (bad !== undefined) throw new Error(`${path.basename(cmd.display)} can only be started through cmd.exe, and an argument contains characters cmd.exe would interpret: ${bad.slice(0, 80)}`);
+    // cmd.exe takes a pair of quotes off the whole line (/s): this one, not the one around a program in "my tools (x86)".
+    const [d, s, c, ...line] = [...cmd.prefixArgs, ...args];
+    return spawn(cmd.file, [d, s, c, `"${line.map(quoteWin).join(' ')}"`], { windowsHide: true, ...opts, windowsVerbatimArguments: true });
   }
   return spawn(cmd.file, [...cmd.prefixArgs, ...args], { windowsHide: true, ...opts });
 }
@@ -335,7 +338,7 @@ export interface CaptureResult {
   error?: string;
 }
 
-/** Run a command to completion and capture output (used for status checks, git). `encoding`: 'latin1' keeps the bytes of stdout, and of `input`, as they are, one character each. */
+/** Run a command to completion and capture output (used for status checks, git), read as what it is (decodeShellOutput). `encoding`: 'latin1' keeps the bytes of stdout, and of `input`, as they are, one character each. */
 export function capture(command: string, args: string[], opts: { cwd?: string; timeoutMs?: number; input?: string; env?: Record<string, string>; encoding?: BufferEncoding } = {}): Promise<CaptureResult> {
   return new Promise((resolve) => {
     const resolved = resolveCommand(command);
@@ -344,22 +347,18 @@ export function capture(command: string, args: string[], opts: { cwd?: string; t
       return;
     }
     const child = spawnResolved(resolved, args, { cwd: opts.cwd, env: childEnv(opts.env), stdio: ['pipe', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
     const timer = setTimeout(() => killTree(child), opts.timeoutMs ?? 20000);
-    // Decoded as a stream: a character split between two chunks stays whole (same encoding as before, UTF-8).
-    child.stdout?.setEncoding(opts.encoding ?? 'utf8');
-    child.stderr?.setEncoding('utf8');
-    child.stdout?.on('data', (d: string) => (stdout += d));
-    child.stderr?.on('data', (d: string) => (stderr += d));
-    child.on('error', (e) => {
+    child.stdout?.on('data', (d: Buffer) => stdout.push(d));
+    child.stderr?.on('data', (d: Buffer) => stderr.push(d));
+    const end = (code: number | null, error?: string) => {
       clearTimeout(timer);
-      resolve({ code: null, stdout, stderr, error: e.message });
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      resolve({ code, stdout, stderr });
-    });
+      const out = Buffer.concat(stdout);
+      resolve({ code, stdout: opts.encoding ? out.toString(opts.encoding) : decodeShellOutput(out), stderr: decodeShellOutput(Buffer.concat(stderr)), ...(error === undefined ? {} : { error }) });
+    };
+    child.on('error', (e) => end(null, e.message));
+    child.on('close', (code) => end(code));
     // A command that exits without reading its input (`git --version`) closes the pipe first; the write then fails
     // with EPIPE. Without a listener that error is uncaught and takes down the process (the app's main process).
     child.stdin?.on('error', () => undefined);
@@ -368,7 +367,8 @@ export function capture(command: string, args: string[], opts: { cwd?: string; t
 }
 
 function quoteWin(arg: string): string {
-  return /[\s"&|<>^()]/.test(arg) ? `"${arg.replace(/"/g, '""')}"` : arg;
+  // (A backslash before the closing quote would make it part of the argument.)
+  return !arg || /[\s"&|<>^()]/.test(arg) ? `"${arg.replace(/"/g, '""').replace(/\\+$/, '$&$&')}"` : arg;
 }
 
 function quotePosix(arg: string): string {
@@ -392,7 +392,12 @@ export interface TerminalRequest {
 
 /** The shell line a terminal should run: cmd.exe syntax on Windows, sh elsewhere (with the env exported). */
 export function terminalLine(opts: TerminalRequest): string {
-  if (isWin) return opts.raw ?? [opts.command!.file, ...opts.command!.prefixArgs, ...(opts.args ?? [])].map(quoteWin).join(' ');
+  if (isWin) {
+    if (opts.raw !== undefined) return opts.raw;
+    const { file, prefixArgs } = opts.command!;
+    // (A .cmd that would be started through cmd.exe: the terminal is one.)
+    return [...(prefixArgs[0] === '/d' ? prefixArgs.slice(3) : [file, ...prefixArgs]), ...(opts.args ?? [])].map(quoteWin).join(' ');
+  }
   // POSIX terminals may not pass the environment on (a terminal server), so it is exported in the line too.
   const exports = Object.entries(opts.env ?? {})
     .map(([k, v]) => `export ${k}=${quotePosix(v)}; `)
