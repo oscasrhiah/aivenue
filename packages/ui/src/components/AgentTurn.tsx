@@ -751,7 +751,7 @@ export function AgentTurn({ run, agent, providers }: { run: WorkflowRun; agent: 
   // What changed since this turn started, and messages that have not reached it.
   const cfg = run.config;
   const roleCfg =
-    { planner: cfg.plan.author, plan_reviewer: cfg.plan.reviewer, executor: cfg.implement.author, code_reviewer: cfg.implement.reviewer, verifier: cfg.verify?.by === 'independent' ? cfg.verify.verifier : cfg.plan.author }[agent.role as string] ?? undefined;
+    { planner: cfg.plan.author, plan_reviewer: cfg.plan.reviewer, executor: cfg.implement.author, code_reviewer: cfg.implement.reviewer, verifier: cfg.verify?.by === 'independent' ? cfg.verify.verifier : (cfg.plan.enabled ? cfg.plan : cfg.implement).author }[agent.role as string] ?? undefined;
   const outdated = snap
     ? [
         roleCfg?.model && roleCfg.model !== snap.model && !snap.model?.endsWith(`/${roleCfg.model}`) && t('模型', 'model'),
