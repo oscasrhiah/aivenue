@@ -859,6 +859,27 @@ test('對話載入時寫「載入中…」，找不到的寫明並可以開新�
   await p.until(`location.hash === '#/new' && !!${BOX}`);
 });
 
+test('輸入框的控制項在 440 到 600 px 之間不會互相疊住，頁面也不會橫向捲動：放不下時流程先縮，資料夾和顧問的名字接著縮，權限一直完整', onPage, async () => {
+  // In the row, each control ends before the next one begins, and the last before the page's edge.
+  const over = "(() => { const r = [...document.querySelectorAll('.composer-bar > .clip, .wf-row .wf-ctl, .composer-bar > :not(.clip, .wf-bar, input), .composer .wf-sum > button')].map((e) => [e.className, e.getBoundingClientRect()]).filter(([, b]) => b.width).sort((a, b) => a[1].left - b[1].left); const out = r.flatMap(([c, b], i) => (b.right > (r[i + 1]?.[1].left ?? innerWidth) + 0.5 ? [c + ' ' + Math.round(b.right - (r[i + 1]?.[1].left ?? innerWidth))] : [])); const perm = document.querySelector('.wf-row .perm-btn'); if (perm.scrollWidth > perm.clientWidth) out.push('permission cut'); if (document.documentElement.scrollWidth > innerWidth) out.push('page scrolls'); return out.join(); })()";
+  const names = [provider('claude', 'Claude Code'), provider('codex~work', 'Codex（工作帳號）')];
+  const roles = { plan: { ...stage, author: { provider: 'claude' }, reviewer: { provider: 'codex~work' } }, implement: { ...stage, reviewer: { provider: 'claude' } }, assignment: { mode: 'manual' }, isolation: 'worktree' };
+  const bad = [];
+  for (const [locale, permission, advisor, vscode] of [['zh-TW', 'full', { mode: 'cross', provider: 'codex~work' }, true], ['en', 'plan', { mode: 'cross', provider: 'codex~work' }, true], ['en', 'full', { mode: 'claude', claudeModel: 'claude-opus-5-5' }, false]]) {
+    const run = chat('a', 'a', { cwd: '/work/agenthub-narrow' });
+    Object.assign(run.config, { ...roles, permission, advisor });
+    const p = await open({ vscode, runs: [run], providers: names, settings: { locale, theme: 'light', accent: '#3156c6' } }, { width: 600, hash: '#/run/a' });
+    await p.at("document.head.insertAdjacentHTML('beforeend', '<style>* { font-family: Arial, Liberation Sans, sans-serif !important }</style>')");
+    await p.until("!!document.querySelector('.wf-row .adv-btn')");
+    for (let width = 440; width <= 620; width += 10) {
+      await p.width(width);
+      const o = await p.at(over);
+      if (o) bad.push(`${locale} ${permission} ${width}: ${o}`);
+    }
+  }
+  assert.deepEqual(bad, []);
+});
+
 test('背景程序的視窗在 290 px 的側欄裡，很長的日誌路徑也不會超出視窗', onPage, async () => {
   const proc = { pid: 4321, purpose: '下載資料', cleanup: 'keep', agentId: 'x', startedAt: NOW, alive: true };
   const log = 'C:\\Users\\someone\\AppData\\Local\\Temp\\downloads_of_today\\test_data_part_1.log';

@@ -3578,24 +3578,29 @@ textarea.code {
 }
 
 .wf-row .wf-folder {
-  flex-shrink: 0;
+  flex-shrink: 1;
   max-width: min(160px, 30%);
 }
 
-/* A wrapper (permission, advisor) is never narrower than its button: else the next control is drawn over it. */
+/* A wrapper (permission) is never narrower than its button: else the next control is drawn over it. */
 .wf-row > .perm-wrap {
   flex-shrink: 0;
   min-width: min-content;
 }
 
-/* The workflow gives way first (nearly alone, down to its icon and the chevron), then the folder's name; the permission
-   and the advisor are never cut. */
+/* The workflow gives way first (nearly alone, down to its icon and the chevron), then the names of the folder and of the
+   advisor; the permission is never cut. */
 .wf-row > .flow-wrap {
   flex-shrink: 100;
   min-width: 50px;
 }
 
-.wf-row .wf-btn {
+.wf-row > .adv-wrap {
+  flex-shrink: 1;
+  min-width: 50px;
+}
+
+.wf-row :is(.adv-btn, .wf-btn) {
   flex-shrink: 1;
   min-width: 0;
 }

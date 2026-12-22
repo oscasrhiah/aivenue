@@ -999,7 +999,7 @@ export function AdvisorButton({ value, providers, onChange, onOpen, mains }: { v
   const who = advisorWho(t, value, providers) || t('關', 'off');
   const label = `${t('顧問', 'Advisor')}：${who}`;
   return (
-    <span className="perm-wrap" ref={ref}>
+    <span className="perm-wrap adv-wrap" ref={ref}>
       <button
         ref={btn}
         className={cx('wf-ctl adv-btn', value.mode !== 'off' && 'on')}
