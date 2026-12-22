@@ -57,6 +57,9 @@ const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 fs.mkdirSync(OUT, { recursive: true });
 
 function startHub(home) {
+  // Only OpenCode is there for this hub: no other CLI is even asked whether it is signed in.
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, 'providers.json'), JSON.stringify({ providers: [], hidden: ['claude', 'codex', 'antigravity', 'qwen', 'copilot'], settings: {}, accounts: [] }));
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [path.join(REPO, 'packages/desktop/dist/standalone.cjs')], { env: { ...process.env, AIVENUE_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] });
     const logf = fs.createWriteStream(path.join(OUT, 'wake-hub.log'));

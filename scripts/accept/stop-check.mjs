@@ -89,8 +89,11 @@ const config = (cwd) => ({
   assignment: { mode: 'manual' }, permission: 'auto', isolation: 'none', memory: { mode: 'off' },
 });
 
-fs.mkdirSync(OUT, { recursive: true });
-const hub = spawn(process.execPath, [path.join(REPO, 'packages/desktop/dist/standalone.cjs')], { env: { ...process.env, AIVENUE_HOME: path.join(OUT, 'stop-home') }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+// Only OpenCode is there for this hub: no other CLI is even asked whether it is signed in.
+const HOME = path.join(OUT, 'stop-home');
+fs.mkdirSync(HOME, { recursive: true });
+fs.writeFileSync(path.join(HOME, 'providers.json'), JSON.stringify({ providers: [], hidden: ['claude', 'codex', 'antigravity', 'qwen', 'copilot'], settings: {}, accounts: [] }));
+const hub = spawn(process.execPath, [path.join(REPO, 'packages/desktop/dist/standalone.cjs')], { env: { ...process.env, AIVENUE_HOME: HOME }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
 const hubLog = fs.createWriteStream(path.join(OUT, 'stop-hub.log'));
 hub.stderr.pipe(hubLog);
 const { port, token } = await new Promise((resolve, reject) => {
