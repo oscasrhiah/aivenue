@@ -438,6 +438,22 @@ export async function processInfo(pid: number): Promise<{ command: string; start
   }
 }
 
+/**
+ * When a running process started, exactly as the system keeps it: always the same for one process, another for one that
+ * gets its PID later. On Linux counted from the computer's start, so setting the clock does not change it. Undefined
+ * when it is gone or cannot be read.
+ */
+export async function startMark(pid: number): Promise<string | undefined> {
+  if (process.platform !== 'linux') return (await processInfo(pid))?.startedAt?.toString();
+  try {
+    // The fields after the program's name (in brackets): the state is the 3rd of the line, the start the 22nd.
+    const start = fs.readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^[\s\S]*\) /, '').split(' ')[19];
+    return `${fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim()} ${start}`;
+  } catch {
+    return undefined;
+  }
+}
+
 /** A running process's command line (undefined when it is gone or cannot be read). */
 export async function commandOf(pid: number): Promise<string | undefined> {
   try {

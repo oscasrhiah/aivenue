@@ -5207,7 +5207,11 @@ test('刪除對話：還沒處理的隔離副本，連同副本資料夾、git �
   await orch.worktreeAction(kept.id, 'keep');
   assert.deepEqual([listed(r.id), listed(kept.id)], [true, undefined]);
   assert.ok(fs.existsSync(r.worktree.path));
+  // Its background process was to keep running: a CLI of this conversation that is closed later still leaves it alone.
+  r.processes = [{ pid: 999991, purpose: 'worker', cleanup: 'keep', agentId: 'a', startedAt: 1, alive: true }, { pid: 999992, purpose: 'over', cleanup: 'keep', agentId: 'a', startedAt: 1, alive: false, endedAt: 2 }];
+  assert.deepEqual(orch.registeredPids(), [999991]);
   await orch.delete(r.id);
+  assert.deepEqual(orch.registeredPids(), [999991]);
   await orch.delete(kept.id);
   assert.deepEqual([fs.existsSync(r.worktree.path), fs.existsSync(orch.d.store.dirOf(r.id)), orch.runs.size], [false, false, 0]);
   assert.equal(git('worktree', 'list').trim().split('\n').length, 1);

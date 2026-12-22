@@ -67,6 +67,7 @@ import { extractJson, parsePlan, parseReview, parseRulings, parseSkillUse, parse
 import { disputedIssues, limitHit, nextPhase, repeatedIssues, routeVerification } from './router';
 import { buildHandoff, evidenceStamp, markStale, searchRecords, type RecordQuery } from './records';
 import { killPid, pidAlive, ResourceManager } from './resources';
+import { allEnded } from './endProcesses';
 import { inspectProcess, parseSize } from './procstat';
 import { backgroundLaunch, commandOf, findProcesses, isInside, launchFolder, logOf, processCwd, processInfo, sameScript, scriptToken, type Launch } from './procdetect';
 import { checkRecords, collectActivity, fileReadOf, ownWorkBlock, POLLING, toolCallPage } from './ledger';
@@ -101,6 +102,8 @@ import { advisorPairing } from './advisorPairing';
 import { taskTitle } from './taskTitle';
 import type { GraphifyService } from './graphify';
 import { CODEGRAPH_TOOLS, type CodeGraphService, type CodeGraphStatus, type CodeGraphTool } from './codegraph';
+
+const unended = (run: WorkflowRun) => (run.processes ?? []).filter((p) => !p.endedAt).map((p) => p.pid);
 
 export interface OrchestratorDeps {
   registry: ProviderRegistry;
@@ -1629,6 +1632,7 @@ export class Orchestrator {
         throw new Error(L(`它的隔離副本刪不掉（${why}），可能有程式還在使用。關閉那個程式，或自己刪除這個資料夾，再刪除一次對話：${wt.path}`, `Its isolated copy could not be removed (${why}); a program may still be using it. Close that program, or delete this folder yourself, then delete the chat again: ${wt.path}`));
       }
     }
+    this.keptRunning.push(...unended(run));
     this.d.store.delete(id);
     // Every window: the list, and a page open on this workflow (it shows it was deleted).
     this.d.push({ topic: 'deleted', data: { id } });
@@ -1778,6 +1782,16 @@ export class Orchestrator {
       this.touch(run);
     }
     return d;
+  }
+
+  /** The registered processes that have not ended, of every conversation: stopping an agent's CLI leaves them running. */
+  private registeredPids = () => [...this.keptRunning, ...[...this.runs.values()].flatMap(unended)];
+  /** Those of conversations deleted since: a CLI that served one is closed only later. */
+  private keptRunning: number[] = [];
+
+  /** Every stop in progress is over (Aivenue is closing). */
+  async stopsDone(): Promise<void> {
+    await allEnded();
   }
 
   private gpuSeen?: { at: number; has: boolean };
@@ -2480,11 +2494,14 @@ export class Orchestrator {
    * only then are their agents stopped, without that being saved as a cancel.
    */
   suspendAll(): void {
+    this.closing = true;
     const live = [...this.runs.values()].filter((r) => r.status === 'running' || r.status === 'paused' || r.status === 'waiting_human');
     for (const r of live) this.d.store.saveNow(r);
     this.d.store.freeze([...this.runs.values()]);
     for (const r of live) this.cancel(r.id);
   }
+
+  private closing = false;
 
   /** Close every CLI kept running for later turns (app shutdown). */
   shutdown() {
@@ -2638,6 +2655,7 @@ export class Orchestrator {
   /** CLIs kept running for this conversation still have its isolated copy open (Windows then refuses to delete it). */
   private async closeClis(run: WorkflowRun) {
     await this.pool.closeSessions(Object.values(run.agents).flatMap((a) => (a.sessionId ? [a.sessionId] : [])));
+    await allEnded();
   }
 
   /** Apply / keep / discard the result of an isolated (worktree) run. */
@@ -2828,7 +2846,7 @@ export class Orchestrator {
 
   /** The workflow ended after files changed: one last update of each, in the background. */
   private graphifyEnd(run: WorkflowRun) {
-    if (run.config.dryRun) return;
+    if (run.config.dryRun || this.closing) return;
     const changed = !!run.outputs?.length || Object.values(run.agents).some((a) => a.workflowId === run.id && (a.stats.filesChanged.length || a.stats.filesMaybeChanged?.length));
     if (!changed) return;
     if (this.d.graphify?.active()) void this.d.graphify.ensure(run.config.cwd, 'end');
@@ -3856,6 +3874,7 @@ export class Orchestrator {
         seqStart,
         auth,
         toolEnv: caps.extraEnv?.(),
+        registered: this.registeredPids,
         keepAlive: {
           pool: this.pool,
           secret,
@@ -5612,6 +5631,8 @@ export class Orchestrator {
 
   /** The run ended: every lock goes, open waits are cancelled, processes Aivenue owns are stopped. */
   private endRunResources(run: WorkflowRun) {
+    // Aivenue is closing: the workflow goes on after the next start, and finds its processes as they were.
+    if (this.closing) return;
     const t = this.watchdogs.get(run.id);
     if (t) clearInterval(t);
     this.watchdogs.delete(run.id);

@@ -712,7 +712,8 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
         // Every connection ends with the hub, VS Code windows' control channels too: else the server waits on them.
         for (const c of wss.clients) c.terminate();
         wss.close();
-        server.close(() => void (lease?.release() ?? Promise.resolve()).then(() => resolve()));
+        // The agents' CLIs (and what they started) are really gone before another Aivenue may take over, or this one exits.
+        server.close(() => void orchestrator.stopsDone().then(() => lease?.release()).then(() => resolve()));
         server.closeAllConnections();
       }),
   };

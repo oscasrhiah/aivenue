@@ -1,0 +1,140 @@
+import { execFileSync } from 'node:child_process';
+
+/*
+ * Ending a program with everything it started, on Linux and macOS (Windows has `taskkill /T` for it: proc.ts,
+ * resources.ts). Each is asked first (SIGTERM); what is still there 5 seconds later is made to end (SIGKILL).
+ */
+
+/** A running program as the system lists it. */
+export interface ProcRow {
+  pid: number;
+  /** Its parent: 1, or the user's service manager, once the one that started it has ended. */
+  ppid: number;
+  /** Its process group, by the PID of the program that leads it. */
+  pgid: number;
+  startedAt: number;
+}
+
+/** How the system is asked and told (made up in tests). A negative PID is a whole group. */
+export interface System {
+  /** Undefined: the list cannot be read. */
+  rows(): ProcRow[] | undefined;
+  signal(pid: number, signal: 'SIGTERM' | 'SIGKILL'): void;
+  alive(pid: number): boolean;
+}
+
+/** `ps`'s columns pid, ppid, pgid, stat and lstart. One that has ended and only waits to be collected (Z) is left out. */
+export function parseRows(out: string): ProcRow[] {
+  const rows: ProcRow[] = [];
+  for (const line of out.split('\n')) {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+[^\sZ]\S*\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d{4})\s*$/.exec(line);
+    if (m) rows.push({ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]), startedAt: Date.parse(m[4]) });
+  }
+  return rows;
+}
+
+const system: System = {
+  rows() {
+    try {
+      const columns = ['pid', 'ppid', 'pgid', 'stat', 'lstart'].flatMap((c) => ['-o', `${c}=`]);
+      return parseRows(execFileSync('ps', ['-e', ...columns], { encoding: 'utf8', timeout: 5000, maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'C' } }));
+    } catch {
+      return undefined;
+    }
+  },
+  signal(pid, signal) {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // gone, or another user's
+    }
+  },
+  alive(pid) {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === 'EPERM';
+    }
+  },
+};
+
+/**
+ * What ends when the programs `roots` are stopped: they, all that descends from them, and the groups they or those lead
+ * (a program whose parent has ended is still in its group). Left out: the `registered` background processes, with all
+ * that descends from them; but one that is a root, or has one below it, spares nothing (an agent that registered its own
+ * CLI). Undefined when Aivenue itself (`self`) would be among them: such a PID is never to be stopped.
+ */
+export function familyOf(rows: ProcRow[], roots: number[], registered: number[] = [], self = process.pid): ProcRow[] | undefined {
+  const below = (from: number[], without?: Set<number>) => {
+    const found = new Set(from);
+    for (let n = 0; n !== found.size; ) {
+      n = found.size;
+      for (const r of rows) if (!without?.has(r.pid) && (found.has(r.ppid) || found.has(r.pgid))) found.add(r.pid);
+    }
+    return found;
+  };
+  const spared = new Set<number>();
+  for (const pid of registered) {
+    const own = below([pid]);
+    if (!roots.some((r) => own.has(r))) for (const p of own) spared.add(p);
+  }
+  const family = below(roots, spared);
+  return family.has(self) ? undefined : rows.filter((r) => family.has(r.pid));
+}
+
+/** Tell these to end: a group at once when all of it is meant (what it starts at that moment ends too), else one by one. */
+function tell(sys: System, rows: ProcRow[], these: ProcRow[], signal: 'SIGTERM' | 'SIGKILL') {
+  const meant = new Set(these.map((r) => r.pid));
+  const groups = new Set(these.map((r) => r.pgid).filter((g) => g > 1 && rows.every((r) => r.pgid !== g || meant.has(r.pid))));
+  for (const g of groups) sys.signal(-g, signal);
+  for (const r of these) if (!groups.has(r.pgid)) sys.signal(r.pid, signal);
+}
+
+/** The stops in progress. */
+const ending = new Set<Promise<boolean>>();
+/** Resolves when every stop in progress is over: Aivenue waits for it before it closes. */
+export const allEnded = (): Promise<unknown> => Promise.all([...ending]);
+
+/**
+ * End the program `pid` and what it started (familyOf), but not `registered` ones. The list is read again before each
+ * signal: what was started meanwhile ends too, and a PID the system gave to another program meanwhile is left alone.
+ * `ended`: the program itself is known to have ended, so only what it left in its group is meant. True when all of it is
+ * gone, false when it could not be ended.
+ */
+export function endProcesses(pid: number, registered: () => number[] = () => [], o: { ended?: boolean; graceMs?: number; sys?: System } = {}): Promise<boolean> {
+  const { ended, graceMs = 5000, sys = system } = o;
+  const end = async () => {
+    const told = new Map<number, ProcRow>();
+    const late = Date.now() + graceMs;
+    for (let killed = false; ; ) {
+      // Without the list, only the program itself.
+      const rows = sys.rows() ?? (sys.alive(pid) && !ended ? [{ pid, ppid: 0, pgid: 0, startedAt: 0 }] : []);
+      const roots = rows.filter((r) => Math.abs(r.startedAt - (told.get(r.pid)?.startedAt ?? NaN)) < 3000).map((r) => r.pid);
+      // The program itself; or, once nobody has its PID, the group it led.
+      if (!rows.some((r) => r.pid === pid) || (!told.size && !ended)) roots.push(pid);
+      const left = familyOf(rows, roots, registered());
+      if (left && !left.length) return true;
+      if (!left || killed) return false;
+      killed = Date.now() >= late;
+      tell(sys, rows, killed ? left : left.filter((r) => !told.has(r.pid)), killed ? 'SIGKILL' : 'SIGTERM');
+      for (const r of left) told.set(r.pid, r);
+      const until = killed ? Date.now() + 1000 : late;
+      do {
+        await new Promise((r) => setTimeout(r, Math.min(50, graceMs)));
+      } while (Date.now() < until && [...told.values()].some((r) => sys.alive(r.pid)));
+    }
+  };
+  const done = end().finally(() => ending.delete(done));
+  ending.add(done);
+  return done;
+}
+
+/** Aivenue is closing and this is still there: no time is left to ask. */
+export function endNow(pid: number, registered: number[], ended: boolean) {
+  const rows = system.rows();
+  // (Ended itself, and the PID in use: that is another program.)
+  if (ended && (!rows || rows.some((r) => r.pid === pid))) return;
+  if (rows) tell(system, rows, familyOf(rows, [pid], registered) ?? [], 'SIGKILL');
+  else system.signal(pid, 'SIGKILL');
+}
