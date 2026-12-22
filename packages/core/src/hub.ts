@@ -29,6 +29,7 @@ import { NOT_REPLAYED } from './replay';
 import { FileSecretStore, type SecretStore } from './secrets';
 import { holdOsLock, lockName } from './osLock';
 import { OpLog } from './opLog';
+import { refreshPathCache } from './proc';
 import { requestContext, type WindowRegistry } from './windows';
 import { L } from './i18n';
 
@@ -393,8 +394,10 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
     },
     'providers.list': () => registry.list(),
     'providers.templates': () => ({ templates: PROVIDER_TEMPLATES, builtins: BUILTIN_PROVIDERS }),
-    // Re-check = everything: sign-in, the model lists (read again from the CLIs) and, for the whole page, usage and live quotas.
+    // Re-check = everything: where the CLIs are (a folder put on PATH meanwhile counts), sign-in, the model lists (read again
+    // from the CLIs) and, for the whole page, usage and live quotas.
     'providers.refresh': async (p: { id?: string }) => {
+      refreshPathCache();
       if (p?.id) {
         registry.forgetModels(p.id);
         await registry.checkAuth(p.id);

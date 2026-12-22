@@ -19,6 +19,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 /** A provider list with one stand-in that is always ready. */
 const FAKE_REGISTRY = `
+import { childPath } from '../proc';
 const spec = (id) => ({ id, name: id, command: id, run: { args: [] }, output: 'text' });
 export const accountEnv = () => ({});
 export const installLine = (name, cmd) => cmd;
@@ -33,8 +34,8 @@ export class ProviderRegistry {
   specs() { return ['fake'].map(spec); }
   get(id) { return id === 'fake' ? spec(id) : undefined; }
   defaults() { return {}; }
-  async checkAll() {}
-  async checkAuth() { return { state: 'logged_in', checkedAt: 1 }; }
+  async checkAll() { globalThis.__searched = childPath(); }
+  async checkAuth() { globalThis.__searched = childPath(); return { state: 'logged_in', checkedAt: 1 }; }
   async settledAuth() { return { state: 'logged_in', checkedAt: 1 }; }
   quotaCaps() { return {}; }
   setQuotaCap() {}
@@ -942,6 +943,34 @@ test('指定 CLI 的程式：選檔視窗開在發出操作的那個視窗，關
     ch.close();
     other.ch.close();
   } finally {
+    await hub.close();
+  }
+});
+
+test('重新檢查供應商時重讀 PATH：Aivenue 開著時加進 PATH 的資料夾，整頁或單獨一家重新檢查就找得到，不用重新啟動', async () => {
+  // What Windows keeps in its registry, or the login shell on Linux, played by the program that is asked for it.
+  const cp = createRequire(import.meta.url)('node:child_process');
+  const real = cp.execFileSync;
+  let folder = path.resolve('/tools/one');
+  cp.execFileSync = function (file, args) {
+    if (file === 'reg') return `\r\n    Path    REG_SZ    ${folder}\r\n`;
+    if (args?.[0] === '-ilc') return `__AIVENUE__${folder}__AIVENUE__`;
+    return real.apply(this, arguments);
+  };
+  const dir = tmp('path');
+  const { hub, ep } = await sharedHub(dir);
+  try {
+    const w = await windowOf(ep, 'win-a', path.join(dir, 'projA'));
+    const v = new View(ep, w.id);
+    for (const [name, params] of [['one', {}], ['two', {}], ['three', { id: 'fake' }]]) {
+      folder = path.resolve('/tools', name);
+      await v.call('providers.refresh', params);
+      assert.ok(globalThis.__searched.split(path.delimiter).includes(folder), `${folder}: ${globalThis.__searched}`);
+    }
+    v.close();
+    w.ch.close();
+  } finally {
+    cp.execFileSync = real;
     await hub.close();
   }
 });
