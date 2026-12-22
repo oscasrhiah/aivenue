@@ -1173,7 +1173,7 @@ export class Orchestrator {
       // Stopped at a usage cap: moved to another provider, it starts the turn over in a fresh conversation there.
       const moved = await this.capGate(run, info);
       if (moved) resume = undefined;
-      // It only waited for a sub-agent whose account's quota resets later: it goes on with that one.
+      // It only waited for a sub-agent that waits itself, for the user or a quota reset: it goes on with that one.
       await this.untilChildGoesOn(run, info);
       // It asked the user something: the user decides (as long as they need), then it goes on with the answer.
       const question = this.questions.get(info.id);
@@ -1840,7 +1840,7 @@ export class Orchestrator {
   private waits = new Map<string, ResetWait>();
   /** The workflow that last went on with an account after its reset, and when. */
   private wentOnWith = new Map<string, { run: string; at: number }>();
-  /** Agents whose turn ended because the sub-agent they wait for waits for a quota reset: that sub-agent's id. */
+  /** Agents whose turn ended because the sub-agent they wait for waits for the user or a quota reset: that sub-agent's id. */
   private heldForChild = new Map<string, string>();
   /** While they stand still for it, the account that is waited for: that sub-agent's, or the one it stands still for itself. */
   private waitedFor = new Map<string, string>();
