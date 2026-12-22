@@ -3635,7 +3635,7 @@ export class Orchestrator {
   }
 
   /**
-   * What still works on the files of a folder a workflow starts in: one that is over and compares them, or 還原. What the
+   * What still works on the files of a folder a workflow starts in: one that is over and compares them, 還原 or 套用. What the
    * new one changes is not theirs, and it finds the files as they leave them.
    */
   private othersFinish(run: WorkflowRun): Promise<unknown> | undefined {
@@ -3795,7 +3795,7 @@ export class Orchestrator {
     try {
       await this.closeClis(run);
       await this.putBackHalf(run);
-      if (action === 'apply') return await this.applyCopy(run, w, done('applied'));
+      if (action === 'apply') return await this.changing(wt.origCwd, this.applyCopy(run, w, done('applied')));
       if (action === 'keep') return await keepWorktree(w, done('kept'), this.leftDir(run));
       const note = L('已捨棄隔離副本', 'Isolated copy discarded');
       done('discarded')(note);
@@ -3821,8 +3821,19 @@ export class Orchestrator {
     return liveChange(this.changesDir(run), cwd, base, path.relative(cwd, abs));
   }
 
-  /** Folders whose files are being brought back right now. */
+  /** Folders whose files are being brought back, or changed by a copy that is applied, right now. */
   private restoring = new Map<string, Promise<unknown>>();
+  /** Meanwhile no workflow starts in that folder (othersFinish), and nothing is brought back there. */
+  private async changing<T>(cwd: string, work: Promise<T>): Promise<T> {
+    const key = folderKey(cwd);
+    const over = work.then(() => undefined, () => undefined);
+    this.restoring.set(key, over);
+    try {
+      return await work;
+    } finally {
+      if (this.restoring.get(key) === over) this.restoring.delete(key);
+    }
+  }
 
   /** A workflow at work in this folder; `first` is looked at before the others. */
   private worksIn(cwd: string, first?: WorkflowRun): WorkflowRun | undefined {
@@ -3839,7 +3850,7 @@ export class Orchestrator {
     if (!run.changes || run.changes.why) throw new Error(L('沒有留下可以還原的內容', 'Nothing was kept that could be brought back'));
     if (run.worktree && run.worktree.state !== 'applied') throw new Error(L('這次的變更不在你的專案裡，沒有東西要還原', 'These changes are not in your project: there is nothing to bring back'));
     if (other) throw new Error(L(`「${other.config.title}」正在這個資料夾工作，請等它結束再還原`, `"${other.config.title}" is working in this folder: wait until it has ended`));
-    if ([...this.restoring.keys()].some((d) => foldersMeet(d, cwd))) throw new Error(L('正在還原檔案，請等它完成', 'Files are being brought back: wait until that is done'));
+    if ([...this.restoring.keys()].some((d) => foldersMeet(d, cwd))) throw new Error(L('這個資料夾正在還原或套用檔案，請等它完成', 'Files of this folder are being brought back or applied: wait until that is done'));
     return run;
   }
 
@@ -3916,7 +3927,7 @@ export class Orchestrator {
     });
   }
 
-  /** While files are brought back, no workflow starts in that folder and nothing else is brought back there. */
+  /** Brings files back (`changing`), and looks at what other messages say of theirs. */
   private async bringBack<T>(run: WorkflowRun, fn: () => Promise<T>): Promise<T> {
     const key = folderKey(run.config.cwd);
     const work = fn().then(async (r) => {
@@ -3924,13 +3935,7 @@ export class Orchestrator {
       for (const o of this.runs.values()) if (o !== run && folderKey(o.config.cwd) === key && o.outputs?.some((f) => f.restore === 'done') && (await recheck(this.changesDir(o), o.config.cwd, o.outputs).catch(() => false))) this.touch(o, o.updatedAt);
       return r;
     });
-    this.restoring.set(key, work.catch(() => undefined));
-    try {
-      return await work;
-    } finally {
-      this.restoring.delete(key);
-      this.touch(run);
-    }
+    return this.changing(run.config.cwd, work).finally(() => this.touch(run));
   }
 
   /** The run's folder for what it changed (changes.ts). */

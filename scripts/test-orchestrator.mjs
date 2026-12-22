@@ -9394,7 +9394,7 @@ test('還原這則訊息的檔案：清單標出已還原，對話記一行；�
   let onDisk;
   fs.promises.unlink = (f) => ((onDisk ??= JSON.parse(fs.readFileSync(path.join(orch.d.store.dirOf(r.id), 'run.json'), 'utf8')).changes), unlink(f));
   const back = orch.restoreFiles(r.id).finally(() => (fs.promises.unlink = unlink));
-  await assert.rejects(orch.restoreFiles(r.id), /正在還原檔案/);
+  await assert.rejects(orch.restoreFiles(r.id), /正在還原或套用檔案/);
   const next = orch.start(config(cwd, { continueFrom: r.id })).id;
   assert.deepEqual(await back, { files: 2, undo: 3, cannot: [] });
   assert.deepEqual(onDisk, { undo: 3 });
@@ -10825,6 +10825,39 @@ test('套用到一半關閉 Aivenue：等它做完才結束；被強制結束的
   assert.deepEqual([texts(), again.worktree.state], [['a', false], 'active']);
   assert.match(again.log.at(-1).text, /專案裡的檔案已經放回原來的樣子/);
   assert.deepEqual(fs.readdirSync(s.cwd).filter((f) => f.startsWith('.aivenue')), []);
+});
+
+test('套用進行中時在同一個資料夾送出的訊息，等套用完才開始：看到的是整份成果，也不會把套用的檔案算成自己的', async () => {
+  const { orch, cwd } = setup();
+  gitProject(cwd);
+  const seen = [];
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => (fs.writeFileSync(path.join(a.cwd, 'a.txt'), 'agent'), await writesOne(o, secret, a)),
+      async (o, secret, a) => (seen.push(['a.txt', 'one.txt'].map((f) => fs.existsSync(path.join(a.cwd, f)) && fs.readFileSync(path.join(a.cwd, f), 'utf8'))), fs.writeFileSync(path.join(a.cwd, 'two.txt'), '2'), void (await o.callTool(secret, 'submit_work', { summary: 'done' }))),
+    ],
+  });
+  const one = await finished(orch, orch.start(config(cwd, { ...withoutPlan, isolation: 'worktree' })).id);
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const real = nfs.promises.rename;
+  let half;
+  let goOn;
+  const reached = new Promise((res) => (half = res));
+  const released = new Promise((res) => (goOn = res));
+  nfs.promises.rename = async (from, to) => (String(to).endsWith('one.txt') && (half(), await released), real(from, to));
+  try {
+    const applied = orch.worktreeAction(one.id, 'apply');
+    await reached;
+    const two = orch.start(config(cwd, withoutPlan)).id;
+    await new Promise((res) => setTimeout(res, 400));
+    assert.deepEqual(seen, [], 'it waits');
+    goOn();
+    await applied;
+    const r = await finished(orch, two);
+    assert.deepEqual([r.status, seen, r.outputs.map((o) => o.path)], ['completed', [['agent', '1']], ['two.txt']], r.error);
+  } finally {
+    nfs.promises.rename = real;
+  }
 });
 
 test('被 .gitignore 排除的成果：保留之後接續，下一個 agent 拿得到；再保留一次，前一份還在。兩段對話同時套用，還原其中一段不會動到另一段的', async () => {
