@@ -276,16 +276,29 @@ const repeatLimitOf = (v: { repeatLimit?: number } | undefined) => (v?.repeatLim
 const now = () => Date.now();
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** A chained or substituted command. */
+const CHAINED = /[;&|`$<>\n]/;
+
 /**
- * What "always allow" covers: a shell command's program (allowing `npm test` does not allow `curl`),
- * otherwise the tool itself.
+ * What "always allow" covers: an external action's kind, a shell command's program (allowing `npm test` does not allow
+ * `curl`), otherwise the tool itself.
  */
 function alwaysKey(tool: string, input: unknown): string {
   const cmd = typeof (input as { command?: unknown })?.command === 'string' ? ((input as { command: string }).command as string) : undefined;
   if (cmd === undefined) return tool;
-  // A chained or substituted command is only covered by the exact same line.
-  if (/[;&|`$<>\n]/.test(cmd)) return `${tool}\0${cmd.trim()}`;
+  // A chained or substituted command is only covered by the exact same line. (A kind may be words of the agent's own:
+  // allowing "send email" does not allow "send money".)
+  if (tool === 'external_action' || CHAINED.test(cmd)) return `${tool}\0${cmd.trim()}`;
   return `${tool}\0${cmd.trim().split(/\s+/)[0] ?? ''}`;
+}
+
+/** The same in words, for the button that offers it (`name`: the tool's, as on the card). */
+function alwaysWords(tool: string, input: unknown, name: string): string {
+  const what = alwaysKey(tool, input).split('\0')[1];
+  if (!what) return name;
+  if (tool === 'external_action') return what === 'other' ? L('其他對外動作', 'other external actions') : (externalLabel(input).kind ?? what);
+  if (CHAINED.test(what)) return L('同一行指令', 'this exact command');
+  return what.length > 30 ? `…${what.slice(-29)}` : what;
 }
 
 /**
@@ -362,7 +375,7 @@ function normalizeKind(raw: string): string {
 }
 
 /** Approval card text for confirm_external_action. */
-function externalLabel(input: unknown): { name: string; title: string } {
+function externalLabel(input: unknown): { name: string; title: string; kind?: string } {
   const i = (input ?? {}) as { command?: string; target?: string };
   const kinds: Record<string, [string, string]> = {
     push: ['推送', 'Push'],
@@ -373,8 +386,10 @@ function externalLabel(input: unknown): { name: string; title: string } {
     release: ['發布版本', 'Publish a release'],
     deploy: ['部署', 'Deploy'],
   };
-  const k = kinds[i.command ?? ''] ?? ['對外動作', 'External action'];
-  return { name: L('對外動作', 'External action'), title: `${L(k[0], k[1])}：${i.target ?? ''}` };
+  const k = kinds[i.command ?? ''];
+  const name = L('對外動作', 'External action');
+  const kind = k && L(k[0], k[1]);
+  return { name, title: `${kind ?? name}：${i.target ?? ''}`, kind };
 }
 
 /** Model and effort names an agent may pick for a sub-agent: they end up on a command line. */
@@ -2122,11 +2137,11 @@ export class Orchestrator {
   private lateNews = new Map<string, Map<string, string>>();
 
   /** What a request for approval says on its card. */
-  private cardOf(run: WorkflowRun, tool: string, input: unknown): Pick<ApprovalRequest, 'tool' | 'summary' | 'input' | 'external'> {
+  private cardOf(run: WorkflowRun, tool: string, input: unknown): Pick<ApprovalRequest, 'tool' | 'summary' | 'input' | 'always' | 'external'> {
     const ask = tool === 'ask_role' ? (input as { to: string; question: string }) : undefined;
     const c = tool === 'external_action' ? externalLabel(input) : ask ? { name: L('向其他角色提問', 'Ask another role'), title: `${ask.to}：${oneLine(ask.question, 300)}` } : classifyTool(tool, input, run.config.cwd);
     const x = input as { command: string; target: string; details: string };
-    return { tool: c.name, summary: c.title, input: JSON.stringify(input ?? {}, null, 2).slice(0, 4000), external: tool === 'external_action' ? { kind: x.command, target: x.target, details: x.details } : undefined };
+    return { tool: c.name, summary: c.title, always: alwaysWords(tool, input, c.name), input: JSON.stringify(input ?? {}, null, 2).slice(0, 4000), external: tool === 'external_action' ? { kind: x.command, target: x.target, details: x.details } : undefined };
   }
 
   /**

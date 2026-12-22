@@ -402,6 +402,32 @@ test('工作流設定收起來的段落：裡面有要你看的事就自己展�
   await p.until(`${ROWS}[7] === '+預檢與試跑：1 個錯誤' && ${ROWS}[1] === '+額外資料夾：1 個，和預設不同'`);
 });
 
+test('核准沒有生效時，原因留在卡片那裡，卡片收掉後也看得到是哪一個，自己關掉才消失；一張卡片只回覆一次，連按兩下不會變成錯誤', onPage, async () => {
+  const agent = { id: 'x1', role: 'executor', provider: 'codex', stage: 'implement', round: 1, depth: 0, status: 'running', task: '', startedAt: NOW, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] } };
+  const card = (id, summary) => ({ id, agentId: 'x1', provider: 'codex', tool: '對外動作', always: '推送', summary, ts: NOW });
+  const live = (id, ...approvals) => chat(id, id, { run: { ...LIVE, agents: { x1: agent }, approvals } });
+  const p = await open({ runs: [live('a', card('k1', '推送：origin main'), card('k2', '留言：#12'))] }, { hash: '#/run/a' });
+  const decided = asked('workflows.approve', "c.approvalId + ' ' + c.decision");
+  const button = (n, i) => `.approval:nth-child(${n}) .row .btn:nth-child(${i})`;
+  await p.until("document.querySelectorAll('.approval').length === 2");
+  // Accepted; the card goes a moment later. Pressed twice, it is still one decision.
+  await p.click(button(2, 1));
+  await p.click(button(2, 1), 2);
+  await new Promise((r) => setTimeout(r, 100));
+  await p.click(button(2, 3));
+  assert.equal(await p.at(decided), '["k2 allow"]');
+  assert.equal(await p.at("document.querySelector('.approvals .note.err')"), null);
+  // Answered in another window: the reason stands at the card, and stays once the card is gone.
+  await p.at("window.refused['workflows.approve'] = '這個核准請求已經失效'");
+  await p.click(button(1, 2));
+  assert.match(await p.until("document.querySelector('.approval:nth-child(1) .note.err')?.textContent"), /沒有生效：這個核准請求已經失效/);
+  assert.equal(await p.at(`document.querySelector('${button(1, 2)}').disabled`), false, 'it can be tried again');
+  await p.at("window.show('a', { approvals: [] })");
+  assert.match(await p.until("!document.querySelector('.approval') && document.querySelector('.approvals .note.err')?.textContent"), /推送：origin main[\s\S]*這個核准請求已經失效/);
+  await p.click('.approvals .note.err button');
+  await p.until("!document.querySelector('.approvals')");
+});
+
 /** Deletes the conversation of a row through its ⋯ menu, by keyboard, up to the question (then `yes`). */
 const askDelete = async (p, id) => {
   await p.at(`document.querySelector('[href="#/run/${id}"]').focus()`);

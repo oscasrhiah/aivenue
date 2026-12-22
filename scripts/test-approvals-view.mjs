@@ -76,6 +76,11 @@ test('agent 已經沒有在等的核准卡：寫明允許之後會怎樣，agent
   assert.doesNotMatch(html(inBatch), /推送：origin main/);
 });
 
+test('核准卡的「這次對話都允許」寫出涵蓋什麼；舊紀錄沒有這項的，照舊寫工具名稱', () => {
+  assert.match(html(run([], [card({ always: '推送' })])), /這次對話都允許「推送」/);
+  assert.match(html(run([], [card({})])), /這次對話都允許「對外動作」/);
+});
+
 test('沒有執行的對外動作：只有你拒絕的，標題照舊；有沒等到你回覆、或你太晚才允許的，換標題並逐項寫明原因，都能「改成允許並繼續」', () => {
   const list = (status, ...deniedActions) => renderToStaticMarkup(React.createElement(mod.exports.DeniedActions, { run: { ...run([]), status, deniedActions }, providers: [] }));
   const item = (id, o) => ({ id, agentId: 'main', kind: 'push', target: `t-${id}`, details: 'd', ts: 1, ...o });

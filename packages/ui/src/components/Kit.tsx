@@ -278,6 +278,19 @@ export function Hint({ text, className, full }: { text: string; className?: stri
   );
 }
 
+/** What did not work, and why, until it does or the user closes it. */
+export function ErrorNote({ children, onClose }: { children: ReactNode; onClose: () => void }) {
+  const t = useT();
+  return (
+    <div className="note err closable" role="alert">
+      <div>{children}</div>
+      <button type="button" className="icon-btn tiny" onClick={onClose} aria-label={t('關閉', 'Close')} title={t('關閉', 'Close')}>
+        <Ico i={X} size={13} />
+      </button>
+    </div>
+  );
+}
+
 /** A long list: its first `limit` rows, then 「顯示全部 N 個」 (a button with its state) for the rest. */
 export function ShowAll<T>({ list, limit = 5, children }: { list: T[]; limit?: number; children: (shown: T[]) => ReactNode }) {
   const t = useT();

@@ -5252,6 +5252,46 @@ test('對外動作等你核准時 agent 不等了：呼叫立刻結束，不算�
   assert.equal(r.log.filter((l) => l.text.startsWith('你拒絕了')).length, 1);
 });
 
+test('「這次對話都允許」說的範圍就是它真正放行的：對外動作是那一種，指令是那個程式，串接的指令只有同一行，其他是那個工具；沒說到的照樣問', async () => {
+  const { orch, cwd } = setup();
+  const seen = [];
+  const outside = (kind, target = 'one') => ['confirm_external_action', { kind, target, details: 'd' }];
+  const bash = (command) => ['approval_prompt', { tool_name: 'Bash', input: { command } }];
+  // Each: allowed for good, then what that covers, then what it does not.
+  const steps = [
+    [outside('git push'), outside('push', 'two'), outside('comment')],
+    [outside('other'), outside('other', 'two'), outside('deploy')],
+    [outside('send email'), outside('send email', 'two'), outside('send money')],
+    [bash('npm test'), bash('npm run build'), bash('npx tsc')],
+    [bash('cd app && npm test'), bash('cd app && npm test'), bash('cd app && npm publish')],
+    [bash('/home/someone/with/a/long/path/to/a/script.sh --all'), bash('/home/someone/with/a/long/path/to/a/script.sh'), bash('/home/someone/else.sh')],
+    [['approval_prompt', { tool_name: 'Write', input: { file_path: 'a.txt' } }], ['approval_prompt', { tool_name: 'Write', input: { file_path: 'b.txt' } }], ['approval_prompt', { tool_name: 'WebFetch', input: { url: 'https://example.com' } }]],
+  ];
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret) => {
+        const run = [...o.runs.values()].at(-1);
+        for (const [first, covered, not] of steps) {
+          const a = o.callTool(secret, ...first);
+          const card = await until(() => run.approvals?.[0]);
+          o.approve(run.id, card.id, 'always');
+          await a;
+          const went = await orSoon(o.callTool(secret, ...covered), 1000);
+          const b = o.callTool(secret, ...not);
+          const asks = await until(() => run.approvals[0]);
+          o.approve(run.id, asks.id, 'deny');
+          await b;
+          seen.push([card.always, /approved|allow/.test(went)]);
+        }
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  const r = await settle(orch, orch.start(withSubs(cwd, { permission: 'ask' })).id);
+  assert.equal(r.status, 'completed', r.error);
+  assert.deepEqual(seen, [['推送', true], ['其他對外動作', true], ['send email', true], ['npm', true], ['同一行指令', true], ['…th/a/long/path/to/a/script.sh', true], ['Write', true]]);
+});
+
 test('手動核准的指令、派出子 agent、向其他角色提問，agent 不等了：什麼都不做，也不算拒絕；之後的「允許」讓同一個要求直接通過一次，「拒絕」只收掉卡片', async () => {
   const { orch, cwd } = setup({ ids: roleIds });
   const got = {};
@@ -5561,7 +5601,7 @@ test('等你核准時 Aivenue 重新啟動：對外動作的卡片還在也按�
     });
     const run = orch.runs.get(id);
     const push = saved.approvals.find((a) => a.external)?.id;
-    assert.deepEqual(run.approvals.map((a) => [a.id, a.abandoned]), push ? [[push, true]] : [], then);
+    assert.deepEqual(run.approvals.map((a) => [a.id, a.abandoned, a.always]), push ? [[push, true, '推送']] : [], then);
     if (then === 'message' || then === 'edited') {
       const next = await settle(orch, then === 'message' ? orch.start(withSubs(first.cwd, { continueFrom: id })).id : await orch.editAndResend(id, 'another goal'));
       assert.equal(next.status, 'completed', next.error);

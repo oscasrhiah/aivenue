@@ -1837,6 +1837,13 @@ details[open] > summary .fold-chev {
   word-break: break-all;
 }
 
+/* (What it covers may be long: a program by its path.) */
+.approval .btn {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .approval-input {
   margin: 0;
   font-size: var(--fs-12);
@@ -3136,6 +3143,24 @@ textarea.code {
 .note.warn {
   color: var(--warn);
   background: var(--warn-bg);
+}
+
+/* What went wrong, with its ✕ at the right. */
+.note.closable {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-2);
+}
+
+.note.closable > :first-child {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.note.closable > .icon-btn {
+  color: inherit;
 }
 
 .ok-text {
