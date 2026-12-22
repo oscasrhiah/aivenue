@@ -1,4 +1,4 @@
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -236,6 +236,25 @@ export function findGitBash(): string | undefined {
   }
   gitBash = candidates.find((c) => c && fs.existsSync(c)) ?? null;
   return gitBash ?? undefined;
+}
+
+/**
+ * The Windows PID of a program Git Bash numbers in its own way (`$!` gives that number). Undefined: it has no such
+ * program (any more), or this is not Windows.
+ */
+export async function gitBashPid(n: number): Promise<number | undefined> {
+  const bash = isWin ? findGitBash() : undefined;
+  if (!bash) return undefined;
+  let was: number | undefined;
+  // The same answer twice: a job that is only just starting still runs under its shell's PID for a moment.
+  for (let i = 0; i < 10; i++) {
+    const out = await new Promise<string>((done) => execFile(bash, ['-c', `cat /proc/${Math.round(n)}/winpid`], { encoding: 'utf8', timeout: 5000, windowsHide: true, env: childEnv() }, (e, stdout) => done(e ? '' : stdout)));
+    const pid = Number(out.trim()) || undefined;
+    if (!pid || pid === was) return pid;
+    was = pid;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  return was;
 }
 
 const POWERSHELL_SYNTAX = /\b(Test-Path|Get-[A-Z]\w+|Select-String|Where-Object|ForEach-Object|Start-Sleep|Write-(Output|Host)|Measure-Object)\b|\$env:|\$\w+\.\w+\(|\s-(match|notmatch|like|notlike|contains)\s|\$(true|false|null)\b/i;

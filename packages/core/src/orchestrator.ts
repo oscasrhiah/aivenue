@@ -77,7 +77,7 @@ import { differsFromCommit, normalizeReview, resolveReviewTarget, workspaceChang
 import { extractJson, parsePlan, parseReview, parseRulings, parseSkillUse, parseVerification, parseWork, planFromText, GRAPH_TOOLS, TOOL_DEFS, toolsForRole, unclassifiedNotice, OPTIONAL_CORRECTION, type ToolDef } from './hubTools';
 import { disputedIssues, limitHit, nextPhase, repeatedIssues, routeVerification } from './router';
 import { buildHandoff, evidenceStamp, markStale, searchRecords, type RecordQuery } from './records';
-import { killPid, pidAlive, ResourceManager } from './resources';
+import { gitBashPid, killPid, pidAlive, ResourceManager } from './resources';
 import { allEnded } from './endProcesses';
 import { inspectProcess, parseSize, stillRuns } from './procstat';
 import { backgroundLaunch, commandOf, findProcesses, isInside, launchFolder, logOf, processCwd, processInfo, sameScript, scriptToken, startMark, type Launch } from './procdetect';
@@ -2938,8 +2938,10 @@ export class Orchestrator {
         return freed.length ? `Released GPU ${freed.join(', ')}.` : 'You held no GPU.';
       }
       case 'track_process': {
-        const pid = Math.round(Number(args.pid));
-        if (!pid || pid <= 0) throw new Error('pid must be a process id');
+        const said = Math.round(Number(args.pid));
+        if (!said || said <= 0) throw new Error('pid must be a process id');
+        const pid = await this.jobPid(run, info, said);
+        if (!pid) throw new Error(`Process ${said} started before you did, so it is not a job of yours; nothing was registered. If ${said} is what $! gave in Git Bash, that job has ended (it is a number of Git Bash's own, not a Windows PID); otherwise find its PID with Get-Process. To wait for a program you did not start, use wait_for.`);
         const cleanup = ['aivenue', 'agent', 'keep'].includes(String(args.cleanup)) ? (String(args.cleanup) as 'aivenue') : 'agent';
         const list = (run.processes ??= []).filter((p) => p.pid !== pid);
         // Long runs start many: the oldest ended ones make room.
@@ -5223,8 +5225,31 @@ export class Orchestrator {
    * Background launches seen in an agent's commands whose process is not registered or found yet (agent id → launches).
    * `key` and `pid` are what Aivenue can confirm a process by: what the line runs, and the PID it printed.
    */
-  private launches = new Map<string, { id: string; cmd: string; ts: number; key?: string; pid?: number; script?: string; cwd?: string }[]>();
+  private launches = new Map<string, { id: string; cmd: string; ts: number; key?: string; pid?: number; script?: string; cwd?: string; ready?: Promise<void> }[]>();
   private launchSeq = 0;
+
+  /** The Windows PIDs of Git Bash's numbers (run|number), found while the job ran: it is still known by it afterwards. */
+  private bashPids = new Map<string, number>();
+
+  /**
+   * The PID of a job of this agent, from the number it gives or its command printed: on Windows that may be one of Git
+   * Bash's own (gitBashPid). Undefined: a program that started before the agent did has it, so it is not its job.
+   */
+  private async jobPid(run: WorkflowRun, info: AgentRunInfo, said: number): Promise<number | undefined> {
+    if (process.platform !== 'win32') return said;
+    // One this conversation tracks already (an agent of an earlier round or message started it).
+    const thread = run.config.threadId ?? run.id;
+    if ([...this.runs.values()].some((r) => (r.config.threadId ?? r.id) === thread && r.processes?.some((p) => p.pid === said && !p.endedAt))) return said;
+    const mine = info.sessionId ? this.conversationIds(run, info.sessionId) : new Set<string>();
+    const since = Math.min(...[...mine, info.id].map((id) => run.agents[id]?.startedAt ?? now()));
+    const older = async (pid: number) => ((await processInfo(pid))?.startedAt ?? since) < since;
+    const pid = await gitBashPid(said);
+    if (pid && !(await older(pid))) {
+      this.bashPids.set(`${run.id}|${said}`, pid);
+      return pid;
+    }
+    return this.bashPids.get(`${run.id}|${said}`) ?? (pidAlive(said) && (await older(said)) ? undefined : said);
+  }
 
   /** The open launches of this agent's conversation (its earlier turns are other agent ids). */
   private openLaunches(run: WorkflowRun, info: AgentRunInfo) {
@@ -5239,6 +5264,7 @@ export class Orchestrator {
    * ended PID) never closes one. Returns what to tell the agent about the launch it named.
    */
   private async matchLaunch(run: WorkflowRun, info: AgentRunInfo, pid: number, want?: string): Promise<string> {
+    await Promise.all(this.openLaunches(run, info).map((x) => x.l.ready));
     const open = this.openLaunches(run, info);
     if (!open.length) return want ? ` There is no open launch ${want}.` : '';
     const alive = pidAlive(pid);
@@ -5260,7 +5286,7 @@ export class Orchestrator {
     const token = proc && named.l.key ? scriptToken(proc.command, named.l.key) : undefined;
     const why = !alive
       ? `process ${pid} is not running, so Aivenue cannot tell it is \`${short(named.l.cmd)}\``
-      : !proc
+      : !proc?.command
         ? `Aivenue cannot read what process ${pid} runs, so it cannot tell it is \`${short(named.l.cmd)}\``
         : !recent(named.l)
           ? `process ${pid} started before that launch (or its start time cannot be read), so it is not \`${short(named.l.cmd)}\``
@@ -6243,9 +6269,11 @@ export class Orchestrator {
     if (launch) {
       // Where it ran: a relative script is only told apart from one of the same name elsewhere by its full path.
       launch.cwd = launchFolder(launch.command, t.input, run.config.cwd, process.platform, launch.script ?? launch.key);
-      const entry = { id: `L${++this.launchSeq}`, cmd: launch.command, ts: e.ts, key: launch.key, pid: launch.pid, script: launch.script, cwd: launch.cwd };
+      const entry = { id: `L${++this.launchSeq}`, cmd: launch.command, ts: e.ts, key: launch.key, pid: launch.pid, script: launch.script, cwd: launch.cwd, ready: undefined as Promise<void> | undefined };
+      if (launch.pid) entry.ready = this.jobPid(run, info, launch.pid).then((pid) => void (launch.pid = entry.pid = pid));
       this.launches.set(info.id, [...(this.launches.get(info.id) ?? []), entry]);
-      void this.adoptProcess(run, info, launch)
+      void Promise.resolve(entry.ready)
+        .then(() => this.adoptProcess(run, info, launch))
         .then((pid) => pid && this.launches.set(info.id, (this.launches.get(info.id) ?? []).filter((x) => x !== entry)))
         .catch(() => undefined);
       return;

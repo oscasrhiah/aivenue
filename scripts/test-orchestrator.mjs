@@ -912,6 +912,7 @@ test('背景啟動找不到 PID：登記無關或已結束的程序不能抵銷�
   const ended = spawn(process.execPath, ['-e', '0'], { stdio: 'ignore' });
   await new Promise((res) => ended.on('exit', res));
   let bgRun;
+  let other;
   const seen = {};
   fakeAgents(orch, {
     executor: [
@@ -922,10 +923,11 @@ test('背景啟動找不到 PID：登記無關或已結束的程序不能抵銷�
         // L2: it printed its PID, and that job has ended.
         launch(2, 'nohup node aivenue-short-job.js > short.log 2>&1 & echo $!', String(ended.pid));
         const run = o.runs.get(bgRun);
+        other = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
         seen.first = await o.callTool(secret, 'submit_work', { summary: 'done' }).then(() => '', (e) => e.message);
-        // Unrelated processes: a running one (this test's own) named for L1, an ended one, one with no launch named.
-        seen.unrelated = await o.callTool(secret, 'track_process', { pid: process.pid, purpose: 'unrelated, only to pass', cleanup: 'keep', launch: 'L1' });
-        seen.noLaunch = await o.callTool(secret, 'track_process', { pid: process.pid, purpose: 'unrelated again', cleanup: 'keep' });
+        // Unrelated processes: a running one named for L1, an ended one, one with no launch named.
+        seen.unrelated = await o.callTool(secret, 'track_process', { pid: other.pid, purpose: 'unrelated, only to pass', cleanup: 'keep', launch: 'L1' });
+        seen.noLaunch = await o.callTool(secret, 'track_process', { pid: other.pid, purpose: 'unrelated again', cleanup: 'keep' });
         seen.wrongId = await o.callTool(secret, 'dismiss_launch', { launch: 'L9', reason: 'foreground', note: 'x' }).then(() => '', (e) => e.message);
         seen.noNote = await o.callTool(secret, 'dismiss_launch', { launch: 'L1', reason: 'foreground' }).then(() => '', (e) => e.message);
         seen.second = await o.callTool(secret, 'submit_work', { summary: 'done' }).then(() => '', (e) => e.message);
@@ -939,6 +941,7 @@ test('背景啟動找不到 PID：登記無關或已結束的程序不能抵銷�
   });
   bgRun = orch.start(config(cwd, { verify: undefined, plan: { enabled: false, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id;
   const r = await settle(orch, bgRun, 60000);
+  other?.kill();
   assert.equal(r.status, 'completed', r.error);
   assert.match(seen.first, /L1: started `nohup node aivenue-ghost-job\.js[\s\S]*L2: started[\s\S]*dismiss_launch[\s\S]*Never register an unrelated process/);
   assert.match(seen.unrelated, /does not close launch L1: process \d+ runs `/);
@@ -958,11 +961,55 @@ test('背景啟動找不到 PID：登記無關或已結束的程序不能抵銷�
   assert.ok(!r.log.some((l) => /still unregistered|沒有登記/.test(l.text)));
 });
 
+// Git for Windows' bash, where the product looks for it.
+const gitBash = process.platform === 'win32' ? [process.env.CLAUDE_CODE_GIT_BASH_PATH, path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git', 'bin', 'bash.exe')].find((f) => f && fs.existsSync(f)) : undefined;
+test('Windows：Git Bash 的 $! 是它自己的編號，登記時換成真正的 PID：列出來的是那個工作，停得掉；比 agent 還早開始的程式不會被當成它的工作', { exclusive: true, skip: !gitBash }, async () => {
+  const { orch, cwd } = setup();
+  const tick = path.join(cwd, 'tick.txt');
+  fs.writeFileSync(path.join(cwd, 'aivenue-tick-job.js'), "setInterval(() => require('fs').writeFileSync('tick.txt', String(Date.now())), 100); setTimeout(() => process.exit(), 60000);");
+  const works = () => fs.existsSync(tick) && Date.now() - Number(fs.readFileSync(tick, 'utf8')) < 1000;
+  const before = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  const seen = {};
+  let id;
+  fakeAgents(orch, {
+    executor: [
+      async (o, secret, a) => {
+        const line = 'nohup node aivenue-tick-job.js > job.log 2>&1 & echo $!';
+        seen.printed = Number(execFileSync(gitBash, ['-c', line], { cwd, encoding: 'utf8' }));
+        a.onEvent({ seq: 1, ts: Date.now(), kind: 'tool', tool: { id: 'bg1', name: 'Bash', category: 'command', title: line, output: String(seen.printed), status: 'ok' } }, false);
+        // Aivenue finds it by the number that was printed; registering that number then names the same process.
+        seen.found = await until(() => o.runs.get(id).processes?.[0]);
+        seen.answer = await o.callTool(secret, 'track_process', { pid: seen.printed, purpose: 'ticks', cleanup: 'keep' });
+        seen.older = await o.callTool(secret, 'track_process', { pid: before.pid, purpose: 'not mine', cleanup: 'aivenue' }).then(() => '', (e) => e.message);
+        await o.callTool(secret, 'submit_work', { summary: 'done' });
+      },
+    ],
+  });
+  try {
+    id = orch.start(config(cwd, noPlan)).id;
+    const r = await finished(orch, id);
+    assert.equal(r.status, 'completed', r.error);
+    assert.equal(r.processes.length, 1);
+    const [p] = r.processes;
+    assert.deepEqual([p.pid, p.purpose, p.alive, p.pid === seen.printed], [seen.found.pid, 'ticks', true, false]);
+    assert.match(seen.answer, new RegExp(`Tracking process ${p.pid}\\.`));
+    assert.match(seen.older, /started before you did/);
+    assert.equal(before.exitCode, null);
+    await until(works);
+    await orch.stopProcess(id, p.pid);
+    await new Promise((res) => setTimeout(res, 1200));
+    assert.equal(works(), false, 'the job itself was stopped');
+  } finally {
+    before.kill();
+    for (const p of orch.runs.get(id)?.processes ?? []) try { process.kill(p.pid); } catch {}
+  }
+});
+
 test('背景啟動只由真的執行它的程序抵銷：命令列只是提到腳本名稱的無關程序不算；比啟動早很多的程序不算；真的跑那個腳本的才算', { exclusive: true }, async () => {
   const { orch, cwd } = setup();
   fs.writeFileSync(path.join(cwd, 'aivenue-real-job.js'), 'setTimeout(() => {}, 60000);');
   // Not the job: inline code whose arguments only mention the script's name (the case from the review of c3e41d7).
-  const unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'unrelated-aivenue-review-job.js'], { stdio: 'ignore' });
+  let unrelated;
   let real;
   let bgRun;
   const seen = {};
@@ -970,6 +1017,7 @@ test('背景啟動只由真的執行它的程序抵銷：命令列只是提到�
     executor: [
       async (o, secret, a) => {
         const launch = (n, title, ts = Date.now()) => a.onEvent({ seq: n, ts, kind: 'tool', tool: { id: `bg${n}`, name: 'bash', category: 'command', title, output: '', status: 'ok' } }, false);
+        unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'unrelated-aivenue-review-job.js'], { stdio: 'ignore' });
         launch(1, 'nohup node aivenue-review-job.js > r.log 2>&1 &');
         seen.unrelated = await o.callTool(secret, 'track_process', { pid: unrelated.pid, purpose: 'mentions the name', cleanup: 'keep', launch: 'L1' });
         // A launch reported as 11 minutes from now: every running process started long before it.
