@@ -372,7 +372,7 @@ export function Approvals({ run, providers, from }: { run: WorkflowRun; provider
               {t('允許', 'Allow')}
             </button>
             <button className="btn" disabled={decided.includes(a.id)} onClick={() => decide(a, 'always')}>
-              {t(`這次對話都允許「${a.always ?? a.tool}」`, `Always allow "${a.always ?? a.tool}" in this chat`)}
+              {t(`這則訊息都允許「${a.always ?? a.tool}」`, `Allow "${a.always ?? a.tool}" for this message`)}
             </button>
             <button className="btn danger" disabled={decided.includes(a.id)} onClick={() => decide(a, 'deny')}>
               {t('拒絕', 'Deny')}

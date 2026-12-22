@@ -6799,7 +6799,7 @@ test('對外動作等你核准時 agent 不等了：呼叫立刻結束，不算�
   assert.equal(r.log.filter((l) => l.text.startsWith('你拒絕了')).length, 1);
 });
 
-test('「這次對話都允許」說的範圍就是它真正放行的：對外動作是那一種，指令是那個程式，串接的指令只有同一行，其他是那個工具；沒說到的照樣問', async () => {
+test('「這則訊息都允許」說的範圍就是它真正放行的：對外動作是那一種，指令是那個程式，串接的指令只有同一行，其他是那個工具；沒說到的照樣問', async () => {
   const { orch, cwd } = setup();
   const seen = [];
   const outside = (kind, target = 'one') => ['confirm_external_action', { kind, target, details: 'd' }];
