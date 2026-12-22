@@ -97,7 +97,7 @@ export function flowEntries(t: T, draft: Settings, before: Setup | undefined, pr
       whoWorks(t, next, providers),
       level(next) !== level(draft) && t(`權限改成「${permissionLabel(t, level(next))}」`, `permission becomes "${permissionLabel(t, level(next))}"`),
       // (A workflow at work keeps the one it started with.)
-      !running && apart !== (draft.isolation === 'worktree') && (apart ? t('改用隔離模式', 'turns isolation on') : t('不用隔離模式', 'turns isolation off')),
+      apart !== (draft.isolation === 'worktree') && (running ? t('下一則訊息起', 'from the next message on, ') : '') + (apart ? t('改用隔離模式', 'turns isolation on') : t('不用隔離模式', 'turns isolation off')),
     ]
       .filter(Boolean)
       .join(t('；', '; '));
@@ -141,7 +141,7 @@ export function useFitsRight(open: boolean, menu: RefObject<HTMLElement | null>,
  * like the permission list beside it, and the settings window as the last entry. Without `onChange` it opens that
  * window directly.
  */
-export function FlowButton({ className, title, label, draft, before, providers, running, onChange, onOpen, children }: { className?: string; title: string; label: string; draft: Settings; before?: Setup; providers: ProviderInfo[]; running?: 'build' | 'review'; onChange?: (d: Settings, own?: Settings) => void; onOpen: () => void; children: ReactNode }) {
+export function FlowButton({ className, title, label, draft, from = draft, before, providers, running, onChange, onOpen, children }: { className?: string; title: string; label: string; draft: Settings; from?: Settings; before?: Setup; providers: ProviderInfo[]; running?: 'build' | 'review'; onChange?: (d: Settings, own?: Settings) => void; onOpen: () => void; children: ReactNode }) {
   const t = useT();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLSpanElement>(null);
@@ -149,7 +149,7 @@ export function FlowButton({ className, title, label, draft, before, providers, 
   const list = useRef<HTMLDivElement>(null);
   const note = useId();
   const [presets] = usePresets(open);
-  const { pick, dialog } = useFlowPick(draft, before, providers, (d, own) => onChange?.(d, own));
+  const { pick, dialog } = useFlowPick(from, before, providers, (d, own) => onChange?.(d, own));
   useEffect(() => {
     if (!open) return;
     const close = (e: MouseEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);

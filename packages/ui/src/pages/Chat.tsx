@@ -1427,20 +1427,29 @@ export function Chat({ id }: { id?: string }) {
   // An isolated run's config points at its temporary copy; follow-ups start from the user's project (see send), so
   // the composer and the settings show that folder too, unless another one was picked.
   const origCwd = run?.worktree?.origCwd;
-  const shown: RoleDraft | null = useMemo(
+  const chosen: RoleDraft | null = useMemo(
     () => (run && runShown && origCwd && runShown.cwd === run.config.cwd ? { ...runShown, cwd: origCwd } : runShown),
     [run, runShown, origCwd],
+  );
+  // Where its agents work is fixed while a workflow runs: that folder and isolation are shown. Others chosen here are for
+  // the next message, so every change starts from `chosen`, which has them.
+  const fixed = run && { cwd: origCwd ?? run.config.cwd, isolation: run.config.isolation };
+  const shown = active && chosen ? { ...chosen, ...fixed } : chosen;
+  const waits = fixed && chosen ? [(chosen.isolation === 'worktree') !== (fixed.isolation === 'worktree') && t('隔離模式', 'isolation'), chosen.cwd !== fixed.cwd && t('工作資料夾', 'the working folder')].filter(Boolean) : [];
+  // Beside the button that takes the workflow up again.
+  const waitsNote = waits.length > 0 && (
+    <div role="status">{t(`${waits.join('和')}的改動從下一則訊息起生效，這個工作流照原來的設定接續。`, `Your change of ${waits.join(' and ')} applies from the next message; this workflow goes on as it was set up.`)}</div>
   );
   // Who automatic assignment would pick for the next message: a new one, or the follow-up of one that is over.
   const preview = useAssignPreview(active ? null : shown, providers);
   const changeSettings = (d: RoleDraft, own?: RoleDraft) => {
-    if (!run || !shown) return void updateDraft(d, own);
+    if (!run || !chosen) return void updateDraft(d, own);
     setError(undefined);
     const later = forNextMessage(d, run.config, active);
     // (Whole-computer access for the next message shows here only: it is not kept.)
     setNext(!active && d.permission === 'full' ? { ...later, permission: 'full' } : later);
     keepUnsent(draftKey, () => ({ settings: later, picked: d, ...(own ? { own: setupOf(own) } : {}) }));
-    const patch = active ? runChange(shown, d, run.config) : {};
+    const patch = active ? runChange(chosen, d, run.config) : {};
     if (!Object.keys(patch).length) return;
     const change = { settings: Object.fromEntries(Object.keys(patch).map((k) => [k, d[k as keyof RoleDraft]])) };
     setTold((list) => [...list, change]);
@@ -1742,10 +1751,10 @@ export function Chat({ id }: { id?: string }) {
         onOpenRoles={() => setRolesOpen(true)}
         // VS Code keeps the composer minimal: attach, permission, roles.
         compact={host?.host === 'vscode'}
-        onAdvisor={(advisor) => changeSettings({ ...shown, advisor })}
-        flow={{ before, running: active ? (run.config.review ? 'review' : 'build') : undefined, onChange: changeSettings }}
+        onAdvisor={(advisor) => changeSettings({ ...chosen!, advisor })}
+        flow={{ before, running: active ? (run.config.review ? 'review' : 'build') : undefined, from: chosen!, onChange: changeSettings }}
         extra={run ? <ContextPie run={run} providers={providers} /> : undefined}
-        onSafety={(v) => changeSettings({ ...shown, ...(v.permission ? { permission: v.permission } : {}), ...(v.isolation !== undefined && !active ? { isolation: v.isolation ? 'worktree' : 'none' } : {}) })}
+        onSafety={(v) => changeSettings({ ...chosen!, ...(v.permission ? { permission: v.permission } : {}), ...(v.isolation !== undefined && !active ? { isolation: v.isolation ? 'worktree' : 'none' } : {}) })}
         placeholder={
           active
             ? run!.status === 'waiting_human'
@@ -2017,6 +2026,7 @@ export function Chat({ id }: { id?: string }) {
                 !summaries.some((s) => (s.threadId ?? s.id) === threadKey && s.createdAt > run.createdAt) && (
                   <div className="note">
                     {t('這個工作流已停止。按「接續原工作流」會從停下的階段與輪次繼續，計畫、步驟進度、審查與共用上下文都保留。在下方送出新訊息會用相同設定開始下一段工作流，之後就不能再接續這一個。', 'This workflow was stopped. "Resume this workflow" continues it from the stage and round it stopped in, keeping the plan, step progress, reviews and shared context. A new message below starts the next workflow with the same setup, after which this one can no longer be resumed.')}
+                    {waitsNote}
                     <div className="row gap" style={{ marginTop: 8 }}>
                       <button className="btn small" onClick={() => void resumeStopped()}>
                         {t('接續原工作流', 'Resume this workflow')}
@@ -2043,6 +2053,7 @@ export function Chat({ id }: { id?: string }) {
                     )}
                   {Object.entries(run.resets ?? {}).map(([id, r]) => t(` 中斷時在等 ${providerName(providers, id)} 的額度重置（${msgTime(r.at)}），接續後還沒到就繼續等。`, ` It was waiting for ${providerName(providers, id)}'s quota to reset (${msgTime(r.at)}); if that is still to come, it waits on.`))}
                   {!!doneOutside && t(` 已做過的 ${doneOutside} 個對外動作不會重做。`, ` The ${doneOutside} external action(s) already done will not be repeated.`)}
+                  {!!run.interruptedFrom && waitsNote}
                   {!!run.interruptedFrom && (
                     <div className="row gap" style={{ marginTop: 8 }}>
                       <button className="btn primary small" onClick={() => void resumeStopped()}>
@@ -2081,6 +2092,7 @@ export function Chat({ id }: { id?: string }) {
       {rolesOpen && (
         <RoleSettings
           draft={shown}
+          from={chosen!}
           providers={providers}
           lockFolder={active}
           lockSecurity={active}

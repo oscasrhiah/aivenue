@@ -25,6 +25,8 @@ export type RoleDraft = Omit<WorkflowConfig, 'goal' | 'title'>;
 export interface FlowControl {
   before?: Setup;
   running?: 'build' | 'review';
+  /** What a pick starts from, when that is not what is shown: see RoleSettings. */
+  from?: RoleDraft;
   onChange: (d: RoleDraft, own?: RoleDraft) => void;
 }
 
@@ -1103,6 +1105,7 @@ const sharingLabel = (t: ReturnType<typeof useT>, s: ContextSharing) => ({ summa
 
 export function RoleSettings({
   draft,
+  from = draft,
   providers,
   onChange,
   onClose,
@@ -1121,6 +1124,8 @@ export function RoleSettings({
   onErrorClose,
 }: {
   draft: RoleDraft;
+  /** What a change starts from, when that is not `draft`: a running workflow's folder and isolation are shown, others are chosen for the next message. */
+  from?: RoleDraft;
   providers: ProviderInfo[];
   /** `own`: the user's own setup, left for another flow (see FlowControl). */
   onChange: (d: RoleDraft, own?: RoleDraft) => void;
@@ -1164,8 +1169,8 @@ export function RoleSettings({
     );
   const presetAlert = (method: string) => presetError?.method === method && <div className="err-text small" role="alert">{presetError.text}</div>;
   // A change away from the standard layout drops the mode mark, so the settings then show as custom.
-  const set = (patch: Partial<RoleDraft>) => onChange(editFlow(draft, patch));
-  const { pick, dialog } = useFlowPick(draft, before, providers, onChange);
+  const set = (patch: Partial<RoleDraft>) => onChange(editFlow(from, patch));
+  const { pick, dialog } = useFlowPick(from, before, providers, onChange);
   const mode = flowModeOf(draft);
   const sub = draft.subagents;
   const auto = isAuto(draft) && !readOnly;
