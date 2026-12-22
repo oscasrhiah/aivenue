@@ -34,10 +34,10 @@ const alive = (pid) => {
     return e.code === 'EPERM';
   }
 };
-/** Every process as [pid, parent, command]. */
+/** Every process as [pid, parent, command]; on Windows its name and when it started (a PID is soon another program's there). */
 function processes() {
   if (!win) return execFileSync('ps', ['-eo', 'pid=,ppid=,args='], { encoding: 'utf8' }).trim().split('\n').map((l) => l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter(Boolean).map((m) => [Number(m[1]), Number(m[2]), m[3]]);
-  const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, $_.Name }"], { encoding: 'utf8', windowsHide: true });
+  const out = execFileSync('powershell.exe', ['-NoProfile', '-Command', "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2} {3:o}' -f $_.ProcessId, $_.ParentProcessId, $_.Name, $_.CreationDate }"], { encoding: 'utf8', windowsHide: true });
   return out.trim().split(/\r?\n/).map((l) => l.match(/^(\d+) (\d+) (.*)$/)).filter(Boolean).map((m) => [Number(m[1]), Number(m[2]), m[3]]);
 }
 /** Which of these (from below()) still run: by PID and command, so no other program that got the PID meanwhile. */
@@ -78,6 +78,18 @@ const beatOf = (dir, name) => {
     // not there yet
   }
   return beats.get(file);
+};
+
+const end = (pid) => {
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // gone just now
+  }
+};
+/** Ends the agent's programs that still write their beat: the PID in it is theirs then, not a later program's. */
+const endBeating = (dir) => {
+  for (const b of ['keep', 'hold', 'shared', 'stubborn']) if (Date.now() - (beatOf(dir, b)?.at ?? 0) < 1000) end(beatOf(dir, b).pid);
 };
 
 const GOAL = [
@@ -130,7 +142,6 @@ const call = (method, params) => new Promise((resolve, reject) => (pending.set(+
 
 const info = await call('host.info').catch(() => ({}));
 log('hub', port, 'version', info.version, 'build', info.build, CONTROL ? '(control)' : '');
-const started = new Set();
 let leftOver = [];
 let judged = false;
 for (let n = 1; n <= TRIES && !judged; n++) {
@@ -144,17 +155,16 @@ for (let n = 1; n <= TRIES && !judged; n++) {
   while (Date.now() - t0 < 180_000) {
     await sleep(1000);
     run = await call('workflows.get', { id });
-    for (const b of ['keep', 'hold', 'shared', 'stubborn']) if (beatOf(dir, b)) started.add(beatOf(dir, b).pid);
     ready = ['hold', 'shared', 'stubborn'].every((b) => beatOf(dir, b)) && (run.processes ?? []).some((p) => p.cleanup === 'keep' && p.pid === beatOf(dir, 'keep')?.pid);
     // (Nothing here asks the user anything: a question means that OpenCode is missing or cannot answer.)
     if (ready || run.status !== 'running') break;
   }
   if (!ready) {
-    const why = [...(run.log ?? [])].reverse().find((l) => l.level === 'error' || l.level === 'warn')?.text ?? '';
+    const why = run.pending?.message ?? [...(run.log ?? [])].reverse().find((l) => l.level === 'error' || l.level === 'warn')?.text ?? '';
     log(`attempt ${n}: the agent did not follow the steps (${run.status}${why && `: ${why.slice(0, 200)}`}); stopping it`);
     await call('workflows.cancel', { id }).catch(() => undefined);
     await sleep(6000);
-    for (const pid of started) if (alive(pid)) process.kill(pid, 'SIGKILL');
+    endBeating(dir);
     continue;
   }
   judged = true;
@@ -176,11 +186,12 @@ for (let n = 1; n <= TRIES && !judged; n++) {
   await sleep(Math.max(0, 12_000 - (Date.now() - at)));
   const first = Object.fromEntries(['keep', 'hold', 'shared', 'stubborn'].map((b) => [b, beatOf(dir, b)]));
   await sleep(2500);
-  const goesOn = (b) => beatOf(dir, b).at > first[b].at || alive(beatOf(dir, b).pid);
-  const left = ['hold', 'shared', 'stubborn'].filter(goesOn);
+  const goesOn = (b) => beatOf(dir, b).at > first[b].at;
   const keep = beatOf(dir, 'keep').pid;
   // Also what is no longer below Aivenue: a CLI whose launcher has ended belongs to the system on Linux.
-  const rest = [...below(hub.pid), ...still(before)].filter((p, i, all) => p.pid !== keep && !/conhost/i.test(p.cmd) && all.findIndex((x) => x.pid === p.pid) === i);
+  const there = [...below(hub.pid), ...still(before)];
+  const left = ['hold', 'shared', 'stubborn'].filter((b) => goesOn(b) || there.some((p) => p.pid === beatOf(dir, b).pid));
+  const rest = there.filter((p, i, all) => p.pid !== keep && !/conhost/i.test(p.cmd) && all.findIndex((x) => x.pid === p.pid) === i);
   leftOver = rest;
   fs.writeFileSync(path.join(OUT, `stop-attempt-${n}.json`), JSON.stringify({ workflow: id, control: CONTROL, statusMs, left, rest, before, keepAlive: goesOn('keep'), version: info }, null, 1));
   fs.writeFileSync(path.join(OUT, `stop-run-${n}.json`), JSON.stringify(run, null, 1));
@@ -199,9 +210,10 @@ for (let n = 1; n <= TRIES && !judged; n++) {
   }
 }
 if (!judged) say(false, `the agent followed the steps within ${TRIES} attempts (nothing about Aivenue was tested)`);
-for (const pid of [...still(leftOver).map((p) => p.pid), ...started]) if (alive(pid)) process.kill(pid, 'SIGKILL');
 ws.close();
 hub.kill('SIGTERM');
 await sleep(1500);
 if (hub.exitCode === null) hub.kill('SIGKILL');
+for (const p of still(leftOver)) end(p.pid);
+for (let n = 1; n <= TRIES; n++) endBeating(path.join(OUT, `stop-work-${n}`));
 process.exit(fails ? 1 : 0);
