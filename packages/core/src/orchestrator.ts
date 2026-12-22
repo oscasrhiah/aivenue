@@ -498,6 +498,7 @@ export class Orchestrator {
 
   constructor(private d: OrchestratorDeps) {
     this.tmpDir = openTmp(d.dataDir, d.store.host);
+    d.store.onUnsaved = (run, error) => this.noteUnsaved(run, error);
     for (const r of d.store.loadAll()) {
       this.runs.set(r.id, r);
       this.loadApprovals(r);
@@ -2085,8 +2086,7 @@ export class Orchestrator {
   /** Dry run: the checks, a save-and-reload of the run, and the routes the controller would take. Runs no agent. */
   private dryRun(run: WorkflowRun) {
     run.dryRun = true;
-    this.d.store.saveNow(run);
-    (run.preflight ??= []).push(this.d.store.readable(run.id) ? { level: 'ok', area: 'recovery', message: L('存檔後可重新載入（中斷可恢復）', 'Saved and reloaded (an interruption can be recovered)') } : { level: 'error', area: 'recovery', message: L('存檔後無法重新載入', 'The run could not be reloaded after saving') });
+    (run.preflight ??= []).push(this.saveNow(run) && this.d.store.readable(run.id) ? { level: 'ok', area: 'recovery', message: L('存檔後可重新載入（中斷可恢復）', 'Saved and reloaded (an interruption can be recovered)') } : { level: 'error', area: 'recovery', message: L('存檔後無法重新載入', 'The run could not be reloaded after saving') });
     const stages = run.config.review ? [L('只做獨立審查，不實作', 'independent review only, no implementation')] : [run.config.plan.enabled && L('撰寫計畫、審查計畫', 'plan, plan review'), run.config.implement.enabled && L('實作、審查程式碼', 'implement, code review'), run.config.verify?.enabled && L(`目標驗收，由${run.config.verify.by === 'planner' ? '計畫者' : '獨立驗收者'}進行`, `goal verification by the ${run.config.verify.by === 'planner' ? 'planner' : 'independent verifier'}`)].filter(Boolean);
     this.log(run, L(`試跑：流程依序是 ${stages.join('，再')}`, `Dry run, in order: ${stages.join('; then ')}`), 'info', true);
     if (run.config.verify?.enabled) {
@@ -2853,14 +2853,15 @@ export class Orchestrator {
   /**
    * App shutdown (an update, a reload of VS Code): workflows still running, paused or waiting for an answer are saved as
    * they are, with the time, so the next start can go on with them (running ones by themselves, paused ones when the user
-   * continues); only then are their agents stopped, without that being saved as a cancel.
+   * continues); only then are their agents stopped, without that being saved as a cancel. One that cannot be saved keeps
+   * neither the others from being saved nor any agent from being stopped.
    */
   suspendAll(): void {
     this.closing = true;
     const live = [...this.runs.values()].filter((r) => r.status === 'running' || r.status === 'paused' || r.status === 'waiting_human');
     for (const r of live) {
       r.stoppedAt = now();
-      this.d.store.saveNow(r);
+      this.saveNow(r);
     }
     this.d.store.freeze([...this.runs.values()]);
     for (const r of live) this.cancel(r.id);
@@ -3067,7 +3068,7 @@ export class Orchestrator {
         this.aborts.delete(run.id);
         this.log(run, run.error, 'error', true);
         this.touch(run);
-        this.d.store.saveNow(run);
+        this.saveNow(run);
         return;
       }
     }
@@ -3145,7 +3146,7 @@ export class Orchestrator {
       run.endedAt = now();
       this.aborts.delete(run.id);
       this.touch(run);
-      this.d.store.saveNow(run);
+      this.saveNow(run);
       // Only a stopped one can go on from here (the list is up to 5 MB in a folder of many files).
       if (run.status !== 'cancelled') fs.rm(this.startList(run), { force: true }, () => undefined);
       // Not a reason to keep the process alive (a hub that is stopping has nothing left to release).
@@ -6322,6 +6323,34 @@ export class Orchestrator {
     run.log.push({ ts: now(), text, level, chat });
     if (run.log.length > 500) run.log.splice(0, run.log.length - 500);
     this.touch(run);
+  }
+
+  /** False when it could not be saved: the conversation says so, and it is tried again (RunStore.saveNow). */
+  private saveNow(run: WorkflowRun): boolean {
+    try {
+      this.d.store.saveNow(run);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The line in a conversation that cannot be saved: one for each, which then says that it is saved again. */
+  private unsavedLines = new Map<string, WorkflowRun['log'][number]>();
+  private noteUnsaved(run: WorkflowRun, error?: Error) {
+    let line = this.unsavedLines.get(run.id);
+    if (!line) {
+      if (!error) return;
+      this.unsavedLines.set(run.id, (line = { ts: now(), text: '', level: 'warn', chat: true }));
+      run.log.push(line);
+    }
+    line.level = error ? 'warn' : 'info';
+    const why = (error as NodeJS.ErrnoException | undefined)?.code === 'ENOSPC' ? L('硬碟空間不足', 'no space left') : error?.message;
+    line.text = error
+      ? L(`這段對話存不到硬碟（${why}），每隔幾秒會再試一次。在存好之前關閉 Aivenue，會少掉最近的內容`, `This chat cannot be saved to the disk (${why}); it is tried again every few seconds. Closing Aivenue before it is saved loses the latest part`)
+      : L('這段對話有一陣子存不到硬碟，現在已經存好', 'This chat could not be saved to the disk for a while; it is saved now');
+    // (The disk's trouble, nothing new in the conversation: an old one must not look like a recent one.)
+    this.touch(run, run.updatedAt);
   }
 
   private touch(run: WorkflowRun, at = now()) {

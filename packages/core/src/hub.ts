@@ -711,7 +711,7 @@ export async function startHub(opts: HubOptions): Promise<Hub> {
             if (op) store.endOp(op, { error: (e as Error).message });
             throw e;
           } finally {
-            if (change) store.flush();
+            if (change) store.flush(op);
           }
         };
         // A kept answer that stands for a workflow is answered with that workflow as it is now.

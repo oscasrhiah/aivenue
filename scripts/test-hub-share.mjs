@@ -905,6 +905,43 @@ test(
   },
 );
 
+test('另一段對話存不進硬碟時，這一段的操作照樣成功；存不進去的那一段，你的操作會收到原因，hub 照常執行', async () => {
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { renameSync } = nfs;
+  const dir = tmp('unsaved');
+  const { hub, ep } = await sharedHub(dir);
+  const a = await windowOf(ep, 'win-a', path.join(dir, 'projA'));
+  const va = new View(ep, a.id);
+  const fake = agents(hub, { hold: true });
+  try {
+    const [bad, good] = [await va.call('workflows.start', { config: cfg(a.cwd) }), await va.call('workflows.start', { config: cfg(a.cwd) })];
+    await until(() => fake.turns.length === 2, 'both agents to work');
+    const title = (id) => JSON.parse(fs.readFileSync(path.join(dir, 'runs', id, 'run.json'), 'utf8')).config.title;
+    nfs.renameSync = (from, to) => {
+      if (String(to).includes(bad)) throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' });
+      return renameSync(from, to);
+    };
+    // The one that cannot be saved has a change waiting when something is done to the other.
+    hub.orchestrator.d.store.save(hub.orchestrator.runs.get(bad));
+    assert.equal((await va.call('workflows.rename', { id: good, title: 'renamed' })).title, 'renamed');
+    assert.equal(title(good), 'renamed');
+    // A run that was fine until this very operation.
+    hub.orchestrator.d.store.unsaved.clear();
+    clearTimeout(hub.orchestrator.d.store.saveTimers.get(bad));
+    hub.orchestrator.d.store.saveTimers.delete(bad);
+    await assert.rejects(va.call('workflows.rename', { id: bad, title: 'not saved' }), /EPERM/);
+    assert.equal((await va.call('workflows.get', { id: bad })).config.title, 'not saved');
+    nfs.renameSync = renameSync;
+    fake.release();
+    await until(() => ['completed', 'completed'].join() === [bad, good].map((id) => hub.orchestrator.runs.get(id).status).join(), 'both to end');
+    await hub.close();
+    assert.equal(title(bad), 'not saved', 'saved with what came meanwhile');
+  } finally {
+    nfs.renameSync = renameSync;
+    await hub.close();
+  }
+});
+
 test('回覆成功的那一刻，改變已經在磁碟上（不等 400 ms 後的存檔）：執行中追加的訊息、改名', async () => {
   const dir = tmp('answered-on-disk');
   const { hub, ep } = await sharedHub(dir);

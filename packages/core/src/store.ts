@@ -76,8 +76,9 @@ export class RunStore {
    * run their own hub on the same data folder; each lists, resumes and writes only its own workflows, so neither shows
    * the other's chats nor marks the other's running ones as interrupted. A workflow saved before this was recorded
    * belongs to the app.
+   * `retryMs`: how long after a save that failed it is tried again.
    */
-  constructor(dataDir: string, readonly host: RunHost = 'app') {
+  constructor(dataDir: string, readonly host: RunHost = 'app', private retryMs = 5_000) {
     this.runsDir = path.join(dataDir, 'runs');
     this.presetsFile = path.join(dataDir, 'presets.json');
     fs.mkdirSync(this.runsDir, { recursive: true });
@@ -127,7 +128,7 @@ export class RunStore {
     try {
       this.saveNow(run);
     } catch {
-      // its next change saves it
+      // tried again (saveNow)
     }
   }
 
@@ -189,14 +190,24 @@ export class RunStore {
     this.markOp(run);
     if (this.frozen || this.saveTimers.has(run.id)) return;
     this.waiting.set(run.id, run);
-    this.saveTimers.set(
-      run.id,
-      setTimeout(() => {
-        this.saveTimers.delete(run.id);
-        this.saveNow(run);
-      }, 400),
-    );
+    this.saveLater(run, 400);
   }
+
+  private saveLater(run: WorkflowRun, ms: number): NodeJS.Timeout {
+    const timer = setTimeout(() => {
+      try {
+        this.saveNow(run);
+      } catch {
+        // told and tried again (saveNow)
+      }
+    }, ms);
+    this.saveTimers.set(run.id, timer);
+    return timer;
+  }
+
+  /** Told when a run cannot be saved, once, and without `error` when it is saved again. */
+  onUnsaved?: (run: WorkflowRun, error?: Error) => void;
+  private unsaved = new Set<string>();
 
   // ---------- client operations, kept with the runs they changed ----------
   /*
@@ -269,21 +280,42 @@ export class RunStore {
   /**
    * Write now every run whose save is waiting. Before an operation is answered (and kept as done): what the user was
    * told happened must be on disk, so a hub that stops right after loses nothing a repeat of the operation would not
-   * bring back.
+   * bring back. Throws, once every run was tried, when one that `op` changed cannot be saved: another conversation's
+   * trouble is not this operation's. (One known not to be saved is not waiting here: it has its own next try.)
    */
-  flush(): void {
-    for (const run of [...this.waiting.values()]) this.saveNow(run);
+  flush(op?: string): void {
+    let failed: unknown;
+    for (const run of [...this.waiting.values()]) {
+      try {
+        this.saveNow(run);
+      } catch (e) {
+        if (!op || run.ops?.some((o) => o.op === op)) failed ??= e;
+      }
+    }
+    if (failed) throw failed;
   }
 
+  /** Throws when it cannot be written (a full disk, say): it is told then (onUnsaved), and tried again until it is. */
   saveNow(run: WorkflowRun): void {
     this.markOp(run);
     if (this.frozen) return;
-    const t = this.saveTimers.get(run.id);
-    if (t) {
-      clearTimeout(t);
-      this.saveTimers.delete(run.id);
-    }
+    clearTimeout(this.saveTimers.get(run.id));
+    this.saveTimers.delete(run.id);
     this.waiting.delete(run.id);
+    try {
+      this.write(run);
+    } catch (e) {
+      this.saveLater(run, this.retryMs).unref();
+      if (!this.unsaved.has(run.id)) {
+        this.unsaved.add(run.id);
+        this.onUnsaved?.(run, e as Error);
+      }
+      throw e;
+    }
+    if (this.unsaved.delete(run.id)) this.onUnsaved?.(run);
+  }
+
+  private write(run: WorkflowRun): void {
     fs.mkdirSync(this.runDir(run.id), { recursive: true });
     const file = path.join(this.runDir(run.id), 'run.json');
     const text = JSON.stringify(run);
@@ -308,7 +340,13 @@ export class RunStore {
 
   /** App shutdown: write what is waiting to be saved, then keep the files as they are. */
   freeze(runs: WorkflowRun[]): void {
-    for (const r of runs) if (this.saveTimers.has(r.id)) this.saveNow(r);
+    for (const r of runs) {
+      try {
+        if (this.saveTimers.has(r.id)) this.saveNow(r);
+      } catch {
+        // what is on disk stays as it is, and so do the others
+      }
+    }
     this.frozen = true;
   }
 
@@ -379,6 +417,7 @@ export class RunStore {
     if (t) clearTimeout(t);
     this.saveTimers.delete(runId);
     this.waiting.delete(runId);
+    this.unsaved.delete(runId);
     // The copy first: should the rest fail half way (a file in use), what is left does not open as this workflow again.
     fs.rmSync(path.join(this.runDir(runId), 'run.prev.json'), { force: true });
     fs.rmSync(this.runDir(runId), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });

@@ -4811,6 +4811,116 @@ test('存檔失敗也不會弄丟對話：run.json 不見了但備份還在，�
   }
 });
 
+/** The disk has no room for the records of these runs, until `free()`. */
+function fullDisk(...ids) {
+  const nfs = createRequire(import.meta.url)('node:fs');
+  const { renameSync } = nfs;
+  let tries = 0;
+  nfs.renameSync = (from, to) => {
+    if (ids.some((id) => String(to).includes(id)) && ++tries) throw Object.assign(new Error('ENOSPC: no space left on device, rename'), { code: 'ENOSPC' });
+    return renameSync(from, to);
+  };
+  return { tries: () => tries, free: () => (nfs.renameSync = renameSync) };
+}
+const NOT_SAVED = /存不到硬碟|cannot be saved|could not be saved/;
+
+test('工作到一半硬碟滿了：Aivenue 不會跟著結束，對話裡說一次存不進去，每隔幾秒再試；別的對話照常存檔、操作也不受影響；有空間之後補存到最新的狀態', async () => {
+  const { orch, cwd } = setup();
+  orch.d.store.retryMs = 60;
+  const pushed = [];
+  orch.d.push = (m) => m.topic === 'workflow' && pushed.push(structuredClone(m.data));
+  const turns = [];
+  let end;
+  const finish = new Promise((r) => (end = r));
+  fakeAgents(orch, { executor: [async (o, secret, a) => (turns.push(a), await finish, void (await o.callTool(secret, 'submit_work', { summary: 'done' })))] });
+  const [full, other] = [1, 2].map(() => orch.start(implOnly(cwd, { implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id);
+  await until(() => turns.length === 2);
+  const { store } = orch.d;
+  const disk = (id) => JSON.parse(fs.readFileSync(path.join(store.dirOf(id), 'run.json'), 'utf8'));
+  await until(() => fs.existsSync(path.join(store.dirOf(full), 'run.json')) && fs.existsSync(path.join(store.dirOf(other), 'run.json')));
+  const d = fullDisk(full);
+  try {
+    const [run, too] = [orch.runs.get(full), orch.runs.get(other)];
+    const said = () => run.log.filter((l) => NOT_SAVED.test(l.text));
+    orch.rename(full, 'renamed meanwhile');
+    await until(() => d.tries() > 3);
+    assert.deepEqual(said().map((l) => [l.level, l.chat]), [['warn', true]], 'said once, however often it is tried');
+    assert.match(said()[0].text, /硬碟空間不足|no space left/);
+    await until(() => pushed.some((r) => r.id === full && r.log.some((l) => NOT_SAVED.test(l.text))), 2000);
+    // What is done to another conversation, or anywhere else, is saved and does not fail for this one.
+    orch.rename(other, 'the other one');
+    store.flush();
+    assert.equal(disk(other).config.title, 'the other one');
+    // It ends while there is still no room.
+    end();
+    await finished(orch, full);
+    await finished(orch, other);
+    assert.deepEqual([run.status, too.status, disk(other).status, disk(full).status], ['completed', 'completed', 'completed', 'running']);
+    d.free();
+    await until(() => disk(full).status === 'completed' && !/每隔幾秒|every few seconds/.test(JSON.stringify(disk(full).log)));
+    assert.deepEqual([disk(full).config.title, disk(full).endedAt], ['renamed meanwhile', run.endedAt]);
+    assert.equal(said().length, 1);
+    assert.match(said()[0].text, /現在已經存好|is saved now/);
+    assert.ok(!too.log.some((l) => NOT_SAVED.test(l.text)));
+  } finally {
+    d.free();
+  }
+});
+
+test('存不進去的對話：你的操作第一次會收到原因；刪掉它之後不會又被寫回來；試跑說得出存不進去', async () => {
+  const { orch, cwd } = setup();
+  const { store } = orch.d;
+  store.retryMs = 60;
+  fakeAgents(orch, {});
+  const [a, b] = [await finished(orch, orch.start(implOnly(cwd)).id), await finished(orch, orch.start(implOnly(cwd)).id)];
+  store.flush();
+  let d = fullDisk(a.id);
+  try {
+    // Two are waiting: the one that can be saved is, and the reason of the other goes to who asked.
+    const { updatedAt } = a;
+    orch.rename(a.id, 'first');
+    orch.rename(b.id, 'second');
+    assert.throws(() => store.flush(), /ENOSPC/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(store.dirOf(b.id), 'run.json'), 'utf8')).config.title, 'second');
+    // Said in the conversation, which does not become a recent one by it.
+    assert.deepEqual([a.log.filter((l) => NOT_SAVED.test(l.text)).length, a.updatedAt], [1, updatedAt]);
+    await orch.delete(a.id);
+    d.free();
+    await new Promise((res) => setTimeout(res, 600));
+    assert.equal(fs.existsSync(store.dirOf(a.id)), false);
+  } finally {
+    d.free();
+  }
+  d = fullDisk(path.join('home', 'runs'));
+  try {
+    const r = await finished(orch, orch.start(implOnly(cwd, { dryRun: true })).id);
+    assert.equal(r.status, 'failed');
+    assert.ok(r.preflight.some((p) => p.area === 'recovery' && p.level === 'error'), JSON.stringify(r.preflight));
+  } finally {
+    d.free();
+  }
+});
+
+test('關閉 Aivenue 時有一段對話存不進去：其他對話照樣存好，每一個 agent 都會停下來，停下的樣子不會蓋掉存好的', async () => {
+  const { orch, cwd } = setup();
+  const turns = [];
+  fakeAgents(orch, { executor: [worksOn(turns)] });
+  const ids = [1, 2, 3].map(() => orch.start(implOnly(cwd)).id);
+  await until(() => turns.length === 3);
+  ids.forEach((id) => orch.d.store.saveNow(orch.runs.get(id)));
+  const d = fullDisk(ids[1]);
+  try {
+    orch.suspendAll();
+  } finally {
+    d.free();
+  }
+  assert.deepEqual(turns.map((a) => a.signal.aborted), [true, true, true]);
+  await Promise.all(ids.map((id) => orch.executions.get(id)));
+  await new Promise((res) => setTimeout(res, 600));
+  const saved = ids.map((id) => JSON.parse(fs.readFileSync(path.join(orch.d.store.dirOf(id), 'run.json'), 'utf8')));
+  assert.deepEqual(saved.map((r) => [r.status, typeof r.stoppedAt]), [['running', 'number'], ['running', 'undefined'], ['running', 'number']]);
+});
+
 test('run.json 和留下的那一份都讀不出來：對話留在清單上標成紀錄損壞（標題有日期），檔案原封不動，可以刪除；看得出是另一邊的就不列，看不出是誰的兩邊都列', () => {
   const { orch, dir } = setup();
   const runs = path.join(dir, 'home', 'runs');
