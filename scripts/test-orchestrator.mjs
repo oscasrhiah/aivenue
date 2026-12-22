@@ -2022,7 +2022,7 @@ test('用量上限的問題：知道何時重置才多一個「等到…重置�
   const { orch, id, r, asked, q, calls } = await atCap();
   assert.deepEqual(asked.options.map((o) => o.id), ['switch:fake2', 'raise', 'retry', 'wait', 'pause', 'abort']);
   const two = (n) => String(n).padStart(2, '0');
-  const time = (ts) => `${new Date(ts).toDateString() === new Date().toDateString() ? '' : `${new Date(ts).getMonth() + 1}/${new Date(ts).getDate()} `}${two(new Date(ts).getHours())}:${two(new Date(ts).getMinutes())}`;
+  const time = (ts) => `${new Date(ts).toDateString() === new Date().toDateString() ? '' : `${new Date(ts).getFullYear() === new Date().getFullYear() ? '' : `${new Date(ts).getFullYear()}/`}${new Date(ts).getMonth() + 1}/${new Date(ts).getDate()} `}${two(new Date(ts).getHours())}:${two(new Date(ts).getMinutes())}`;
   assert.equal(asked.options.find((o) => o.id === 'wait').label, `等到 ${time(q.at)} 重置後繼續`);
   // The question stays, changed: when it goes on, what must not happen until then, and the other options.
   assert.notEqual(r.pending.id, asked.id);
@@ -2145,7 +2145,7 @@ test('CLI 說額度用完：重新查這個帳號，等的是用完的那幾項�
   }
 });
 
-test('每一種「沒有交出結果」的問題，額度用完時都能等重置：計畫、計畫審查、程式碼審查、目標驗收、獨立審查，等到之後各自重做', async () => {
+test('每一種「沒有交出結果」的問題，額度用完時都能等重置：計畫、計畫審查、程式碼審查、目標驗收、獨立審查、裁定，等到之後各自重做', async () => {
   const review = { review: { target: '' }, implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } };
   const only = (stage) => ({ provider: 'fake', ...stage });
   for (const [who, over, options] of [
@@ -2154,10 +2154,19 @@ test('每一種「沒有交出結果」的問題，額度用完時都能等重�
     ['code_reviewer', { ...noPlan, implement: { enabled: true, author: only(), reviewer: only(), maxRounds: 3, humanGate: false } }, ['retry', 'switch:fake2', 'wait', 'accept', 'pause', 'abort']],
     ['verifier', { verify: { enabled: true, by: 'planner' } }, ['retry', 'switch:fake2', 'wait', 'incomplete', 'pause']],
     ['independent', review, ['retry', 'switch:fake2', 'wait', 'pause', 'abort']],
+    ['adjudicator', { ...noPlan, implement: { enabled: true, author: only(), reviewer: { provider: 'fake2' }, maxRounds: 4, humanGate: false } }, ['switch:fake2', 'retry', 'wait', 'keep', 'dismiss', 'pause', 'abort']],
   ]) {
     const { q, windows } = quota(100);
     const { orch, cwd } = setup({ windows });
-    const calls = fakeAgents(orch, { [who]: [{ error: LIMIT }, who === 'independent' ? { tool: 'submit_review', args: { verdict: 'approve', summary: 'ok', issues: [], checked: ['all'], not_checked: ['nothing'] } } : defaults[who]] });
+    const does = {
+      ...defaults,
+      independent: { tool: 'submit_review', args: { verdict: 'approve', summary: 'ok', issues: [], checked: ['all'], not_checked: ['nothing'] } },
+      adjudicator: { tool: 'submit_ruling', args: { rulings: [{ issue_id: 'R1', ruling: 'dismiss', reason: 'single-threaded' }] } },
+    };
+    // (A ruling is only asked for when an issue comes back after the author rebutted it.)
+    const rebut = { tool: 'submit_work', args: { summary: 'no change', responses: [{ issue_id: 'R1', action: 'rebutted', note: 'single thread' }] } };
+    const dispute = who === 'adjudicator' && { code_reviewer: [{ tool: 'submit_review', args: { verdict: 'revise', summary: 'no', issues: [{ id: 'R1', severity: 'major', title: 'use a mutex' }] } }], executor: [defaults.executor, rebut] };
+    const calls = fakeAgents(orch, { ...dispute, [who]: [{ error: LIMIT }, does[who]] });
     const id = orch.start(config(cwd, over)).id;
     const r = await waitPending(orch, id);
     assert.deepEqual(ofPending(r), options, who);
