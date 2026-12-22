@@ -3369,6 +3369,11 @@ test('時間線的一行結果與返工原因：只用紀錄裡的事實；送�
   // Round D: the checks before the files (the card shows the first two parts; the files are in its tooltip).
   assert.deepEqual(W.turnSummary(tr, run, agent()), ['Implemented', '1 check(s) passed, 1 check(s) failed', '2 file(s) changed']);
   assert.deepEqual(W.turnSummary(tr, run, agent({ id: 'r', role: 'code_reviewer', stats: { events: 1, tools: 1, commands: 0, filesChanged: [] } })), ['Changes requested · 2 issue(s)']);
+  // A question only answered, no file changed in the run: not "implemented", and no check to miss.
+  const asked = { agents: {}, outputs: [], stages: { implement: { status: 'approved', rounds: [{ n: 1, authorAgentId: 'a', submission: { summary: 'I am X', checks: [] } }] } } };
+  const quiet = agent({ stats: { events: 1, tools: 1, commands: 0, filesChanged: [] } });
+  assert.deepEqual(W.turnSummary((zh) => zh, asked, quiet), ['已回覆', '沒有檔案改動']);
+  assert.deepEqual(W.turnSummary((zh) => zh, { ...asked, outputs: [{ path: 'a.js', status: 'added' }] }, quiet), ['實作完成', '尚未執行檢查']);
   assert.deepEqual(W.turnSummary(tr, run, agent({ status: 'running' })), []);
   assert.deepEqual(W.turnSummary(tr, run, agent({ status: 'failed', round: 2, stats: { events: 0, tools: 0, commands: 0, filesChanged: [] } })), ['Failed']);
   // Work a review sent back: the round's heading says why (with the issue ids), the turn does not say it again.
@@ -3770,6 +3775,13 @@ test('最終結果附上交付物與驗證範圍：只用 Aivenue 的紀錄；�
   const none = { stages: { implement: { rounds: [{ n: 1, submission: { summary: 's', checks: [] } }] } } };
   assert.deepEqual(states(none).map((x) => x.slice(0, 3)), [['not_run', 'warn', 'No check run']]);
   assert.match(states(none)[0][3], /agent's own account/);
+  // Nothing changed in the whole run (a question answered): the same state, as a plain fact instead of a warning.
+  const idle = { ...none, outputs: [], agents: { a: { stats: { filesChanged: [] } } } };
+  assert.deepEqual(states(idle).map((x) => x.slice(0, 3)), [['not_run', 'muted', 'No check run']]);
+  assert.match(states(idle)[0][3], /No file changed/);
+  // Anything that says otherwise, or leaves it open, keeps the warning.
+  for (const o of [{ outputs: [{ path: 'a.js', status: 'added' }] }, { outputs: undefined }, { outputsTruncated: true }, { outsideChanges: ['/tmp/x'] }, { agents: { a: { stats: { filesChanged: ['a.js'] } } } }, { agents: { a: { stats: { filesChanged: [], filesMaybeChanged: ['a.js'] } } } }])
+    assert.equal(states({ ...idle, ...o })[0][1], 'warn', JSON.stringify(o));
   // Each kind apart: a failure (one changed after it), not known whether it ran, its result only in a longer command's
   // output, a failed edit after a pass; and an unmet goal.
   const mixed = {

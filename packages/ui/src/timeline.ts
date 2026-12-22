@@ -353,6 +353,20 @@ export function roundOf(run: WorkflowRun, a: AgentRunInfo): Round | undefined {
   return st?.rounds.find((r) => r.n === a.round);
 }
 
+/**
+ * No file change was seen in the whole run: a question answered, something looked up. False when that is not known (the
+ * folder was not compared, or the comparison was cut short).
+ */
+export function nothingChanged(run: WorkflowRun): boolean {
+  return (
+    !!run.outputs &&
+    !run.outputs.length &&
+    !run.outputsTruncated &&
+    !run.outsideChanges?.length &&
+    Object.values(run.agents).every((a) => !a.stats.filesChanged.length && !a.stats.filesMaybeChanged?.length)
+  );
+}
+
 /** The checks this turn ran, as Aivenue saw them: from its submission. */
 function checkCounts(round: Round | undefined) {
   const c = round?.submission?.checks;
@@ -397,10 +411,11 @@ export function turnSummary(t: Tr, run: WorkflowRun, a: AgentRunInfo): string[] 
       break;
     }
     case 'executor': {
-      head = round?.submission ? t('實作完成', 'Implemented') : '';
+      const idle = nothingChanged(run);
+      head = round?.submission ? (idle ? t('已回覆', 'Answered') : t('實作完成', 'Implemented')) : '';
       const c = checkCounts(round);
       // Every check once: passed and failed side by side (a pass is not hidden behind a failure, nor the reverse).
-      if (c) extra.push(c.passed || c.failed ? [c.passed ? t(`檢查通過 ${c.passed} 項`, `${c.passed} check(s) passed`) : '', c.failed ? t(`檢查失敗 ${c.failed} 項`, `${c.failed} check(s) failed`) : ''].filter(Boolean).join(t('、', ', ')) : c.all ? t('檢查要看輸出', 'checks: read the output') : t('尚未執行檢查', 'no check run'));
+      if (c) extra.push(c.passed || c.failed ? [c.passed ? t(`檢查通過 ${c.passed} 項`, `${c.passed} check(s) passed`) : '', c.failed ? t(`檢查失敗 ${c.failed} 項`, `${c.failed} check(s) failed`) : ''].filter(Boolean).join(t('、', ', ')) : c.all ? t('檢查要看輸出', 'checks: read the output') : idle ? t('沒有檔案改動', 'no file changed') : t('尚未執行檢查', 'no check run'));
       break;
     }
     case 'verifier': {
@@ -560,9 +575,17 @@ export function deliverables(run: WorkflowRun, max = 6): { shown: string[]; tota
  */
 export interface VerificationState {
   kind: 'failed' | 'not_run' | 'recheck' | 'weak' | 'passed' | 'goal';
-  cls: 'ok' | 'bad' | 'warn';
+  cls: 'ok' | 'bad' | 'warn' | 'muted';
   label: string;
   detail?: string;
+}
+
+/** Said when Aivenue saw no check run: a warning when files changed, a plain fact when there was nothing to check. */
+export function noCheckRun(t: Tr, run: WorkflowRun): VerificationState {
+  const label = t('尚未執行檢查', 'No check run');
+  return nothingChanged(run)
+    ? { kind: 'not_run', cls: 'muted', label, detail: t('沒有檔案改動，內容是 agent 自述', "No file changed; the content is the agent's own account") }
+    : { kind: 'not_run', cls: 'warn', label, detail: t('沒看到任何檢查執行，結果裡的「通過」是 agent 自述', 'No check was seen running; any "passed" in the result is the agent\'s own account') };
 }
 
 export function verificationStates(t: Tr, run: WorkflowRun): VerificationState[] {
@@ -585,8 +608,7 @@ export function verificationStates(t: Tr, run: WorkflowRun): VerificationState[]
     const failedChanged = failed.filter(changed).length;
     if (failed.length)
       out.push({ kind: 'failed', cls: 'bad', label: t(`檢查失敗 ${failed.length} 項`, `${failed.length} check(s) failed`), detail: failedChanged ? t(`其中 ${failedChanged} 項之後有改檔，要重跑才知道現在的結果`, `${failedChanged} of them changed after: run again to know the result now`) : undefined });
-    if (!checks.length)
-      out.push({ kind: 'not_run', cls: 'warn', label: t('尚未執行檢查', 'No check run'), detail: t('沒看到任何檢查執行，結果裡的「通過」是 agent 自述', 'No check was seen running; any "passed" in the result is the agent\'s own account') });
+    if (!checks.length) out.push(noCheckRun(t, run));
     if (recheck.length) {
       const sure = recheck.filter((c) => c.outdated).length;
       out.push({

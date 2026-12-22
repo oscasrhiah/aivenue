@@ -9,7 +9,7 @@ import { Clamp } from './Clamp';
 import { SwitchProvider } from './RunTools';
 import { LiveFeed, Transcript, visible } from './Transcript';
 import { Approvals, permissionLabel } from './Safety';
-import { activityCounts, activityLabel, batchCounts, batchesOf, isInternal, liveLine, readableError, reworkLine, roundOf, turnSummary, verdictWords, type Batch, type BatchState } from '../timeline';
+import { activityCounts, activityLabel, batchCounts, batchesOf, isInternal, liveLine, noCheckRun, readableError, reworkLine, roundOf, turnSummary, verdictWords, type Batch, type BatchState } from '../timeline';
 import { Markdown } from './Markdown';
 import { CopyButton } from './CopyButton';
 import { reviewMarkdown } from '../reviewText';
@@ -692,6 +692,7 @@ function Files({ files, maybe = [] }: { files: string[]; maybe?: string[] }) {
 function ObservedChecks({ run, checks }: { run: WorkflowRun; checks?: ObservedCheck[] }) {
   const t = useT();
   if (!checks) return null;
+  const none = noCheckRun(t, run);
   return (
     <div className="block">
       <div className="block-label">
@@ -701,10 +702,10 @@ function ObservedChecks({ run, checks }: { run: WorkflowRun; checks?: ObservedCh
         <CheckRows checks={checks} />
       ) : (
         <div className="vstate-row">
-          <span className="vstate state-word warn">
-            <Ico i={CircleDashed} size={14} /> {t('尚未執行檢查', 'No check run')}
+          <span className={cx('vstate', 'state-word', none.cls)}>
+            <Ico i={CircleDashed} size={14} /> {none.label}
           </span>
-          <span className="vstate-detail">{t('沒有看到任何檢查執行；摘要裡的「通過」或「完成」是 agent 自述', 'No check was seen running; any "passed" or "done" in the summary is the agent\'s own account')}</span>
+          <span className="vstate-detail">{none.detail}</span>
         </div>
       )}
     </div>

@@ -145,7 +145,7 @@ export const TOOL_DEFS: Record<string, ToolDef> = {
       type: 'object',
       properties: {
         verdict: { type: 'string', enum: ['approve', 'revise'] },
-        summary: { type: 'string' },
+        summary: { type: 'string', description: 'For the user, in plain words: your verdict and why.' },
         issues: issuesSchema,
         needs_validation: {
           type: 'array',
@@ -219,7 +219,7 @@ export const TOOL_DEFS: Record<string, ToolDef> = {
           enum: ['met', 'not_met', 'invalid_evidence', 'defect'],
           description: 'met: every metric meets its target. defect: bugs or missing work stop it. invalid_evidence: the measurement itself is wrong, missing or not trustworthy. not_met: the work is valid but the goal is missed (the approach must change).',
         },
-        summary: { type: 'string' },
+        summary: { type: 'string', description: 'For the user, in plain words: whether the goal is met, and what is missing if not.' },
         metrics: {
           type: 'array',
           items: {
@@ -420,7 +420,7 @@ export const TOOL_DEFS: Record<string, ToolDef> = {
     description: 'Tell Aivenue you finished implementing: summary of changes and verification, plus responses to review issues if any.',
     inputSchema: {
       type: 'object',
-      properties: { summary: { type: 'string' }, responses: responsesSchema, open_decisions: openDecisionsSchema, findings: findingsSchema, handoff: handoffSchema },
+      properties: { summary: { type: 'string', description: 'What the user reads as the result, in plain words: what changed and how you checked it, or the answer if they only asked something.' }, responses: responsesSchema, open_decisions: openDecisionsSchema, findings: findingsSchema, handoff: handoffSchema },
       required: ['summary'],
     },
   },

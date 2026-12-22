@@ -4,6 +4,9 @@ import { differsFromCommit } from './reviewTarget';
 import { flowModeOf } from './flowMode';
 
 const LANG = 'Write all human-readable text (plans, summaries, issue descriptions) in the same language as the GOAL.';
+/** The result card shows the summary or the last reply as it is: one written for the workflow is noise to the user. */
+const FOR_USER =
+  'WRITE FOR THE USER: they read your summary and your last reply as the result. Start with the answer, or with what is different for them now, in plain words; then what you checked, and anything that failed or is unfinished. If the GOAL only asks something, just answer it: do not explain that there was nothing to implement. Leave out workflow terms (GOAL, plan state, shared notes, names of roles, skills or levels).';
 const SHOT = 'If the work has a visible UI (web page, HTML file, app screen), check it with the Aivenue tool `capture_screenshot` {target: URL or HTML file path, width? (390 = phone), full_page?}; the user sees the screenshot in the conversation.';
 
 const FALLBACK = (tool: string, shape: string) =>
@@ -28,6 +31,7 @@ function header(role: string, cfg: WorkflowConfig): string {
     cfg.goal.trim(),
     '',
     LANG,
+    FOR_USER,
     DATA_RULE,
   ].join('\n');
 }
@@ -169,7 +173,7 @@ export function implementPrompt(cfg: WorkflowConfig, plan: PlanDoc | undefined, 
   return [
     header('IMPLEMENTER', cfg),
     '',
-    plan ? 'TASK: Implement the APPROVED PLAN below in the working directory.' : 'TASK: Implement the GOAL in the working directory.',
+    plan ? 'TASK: Implement the APPROVED PLAN below in the working directory.' : 'TASK: Implement the GOAL in the working directory. If it only asks something, answer it and change nothing.',
     plan ? 'Before starting each plan step call `report_progress` {step_id, status: "in_progress"}, and after finishing it {step_id, status: "done", note}. Use "blocked" or "skipped" with a note when needed.' : 'Report notable milestones with `report_progress`.',
     // Only in the standard mode, so the prompt of every other layout stays exactly as it was.
     ...(!plan && flowModeOf(cfg) === 'standard' ? ['There is no planning stage in this workflow. Before you change any file, write a short plan of your own (a few lines: what you will change and how you will check it), then follow it.'] : []),
@@ -181,7 +185,7 @@ export function implementPrompt(cfg: WorkflowConfig, plan: PlanDoc | undefined, 
     goalBlock(plan?.goal),
     plan?.goal ? 'Measure the metrics yourself before you submit, and say in your summary what you measured.' : '',
     '',
-    'When finished, call the Aivenue tool `submit_work` with a summary of what you changed and how you verified it.',
+    'When finished, call the Aivenue tool `submit_work` with a summary: what you changed and how you verified it, or the answer if the GOAL only asked something.',
     FALLBACK('submit_work', WORK_SHAPE),
   ].join('\n');
 }
