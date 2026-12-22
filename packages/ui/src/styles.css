@@ -7172,8 +7172,9 @@ label > input[type="radio"] {
 .cost-table th {
   font-weight: 400;
   color: var(--muted);
-  /* A long head wraps before the table has to scroll sideways. */
+  /* A long head wraps between words (never inside a Chinese one) before the table has to scroll sideways. */
   white-space: normal;
+  word-break: keep-all;
   vertical-align: bottom;
 }
 
