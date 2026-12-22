@@ -47,6 +47,7 @@ function standInHub(data) {
       return data.settings;
     },
     'update.get': () => data.update,
+    'usage.get': ({ refresh }) => (refresh ? data.usageNow : data.usage),
     'providers.list': () => data.providers ?? [],
     'providers.models': () => [],
     // What the capabilities page reads besides.
@@ -401,6 +402,22 @@ test('等額度重置的對話：標題列和清單的那一列寫等到幾點�
   const [status, actions] = await p.at("['.topbar .status', '.topbar-actions'].map((s) => { const r = document.querySelector(s).getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; })");
   assert.ok(status[2] <= actions[0] || status[1] >= actions[3] || status[3] <= actions[1], JSON.stringify({ status, actions }));
   assert.ok(await p.at('document.documentElement.scrollWidth <= 290'));
+});
+
+test('設定的用量頁剛讀到的額度，回到新對話就是同一個數字：輸入框下的額度提醒和供應商清單都是', onPage, async () => {
+  const draft = { cwd: '/work/app', plan: { ...stage, enabled: false }, implement: stage, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 }, assignment: { mode: 'manual' } };
+  const none = { runs: 0, input: 0, output: 0, cached: 0, costUsd: 0, errors: 0 };
+  const read = (used, checkedAt) => [{ providerId: 'codex', today: none, last7: none, daily: [], checkedAt, official: { updatedAt: checkedAt, windows: [{ minutes: 300, usedPercent: used, resetsAt: NOW + DAY }] } }];
+  const p = await open({ runs: [], providers: PROVIDERS, settings: { locale: 'zh-TW', theme: 'light', accent: '#3156c6', draft }, usage: read(97, NOW), usageNow: read(4, NOW + 1) });
+  const line = "document.querySelector('.quota-line')?.textContent.trim()";
+  assert.match(await p.until(line), /剩 3%/);
+  await p.at("location.hash = '#/settings/usage'");
+  await p.until("document.querySelector('.ucard')?.textContent.includes('96%')");
+  await p.at("location.hash = '#/new'");
+  await p.until("!!document.querySelector('.home-prov-btn')");
+  assert.equal(await p.at(`!!${line}`), false);
+  await p.click('.home-prov-btn');
+  assert.match(await p.until("[...document.querySelectorAll('.home-prov-list li')].map((l) => l.textContent).join()"), /Codex 已登入，5 小時剩 96%/);
 });
 
 test('進度面板記得上次的開合（桌面版和 VS Code 各自一份）：沒選過時寬視窗展開、窄視窗收合；工作流結束時自己收合不算選擇，看結束的工作流也不算；沒存成會恢復並說明', onPage, async () => {
