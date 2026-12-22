@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import type {
   AdvisorConfig,
   AgentEvent,
+  AgentMessage,
   AgentRole,
   ApprovalRequest,
   Attachment,
@@ -90,8 +91,8 @@ import { autoAssign, DEFAULT_AUTO } from './assign';
 import { diffSnapshots, snapshot, type Snapshot } from './outputs';
 import { captureScreenshot, isLoopbackUrl, resolveTarget } from './screenshot';
 import { CliPool } from './cliPool';
-import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
-import { agentsList } from './agentMessages';
+import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneLine, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
+import { agentsList, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
 import { applyWorktree, createWorktree, gitStamp, keepWorktree, removeWorktree, safeGit } from './worktree';
 import * as P from './prompts';
@@ -1973,7 +1974,11 @@ export class Orchestrator {
     // A CLI kept running after its turn (or a leftover background process) can't act on a finished conversation.
     if (!['running', 'paused', 'waiting_human'].includes(run.status) || !['running', 'queued', 'paused'].includes(info.status)) throw new Error('This agent turn has ended; Aivenue tools are no longer available to it');
     if (!this.toolsFor(secret).some((t) => t.name === name)) throw new Error(`Tool ${name} is not available to the ${info.role} role`);
+    const turn = this.agentAborts.get(info.id);
     let text = await this.runTool(run, info, name, args);
+    // The turn that made this call was stopped meanwhile (a message from the user, a pause): nobody reads its result, so
+    // what waits for the agent stays for the next one.
+    if (turn?.signal.aborted) return text;
     // Notices about its sub-agents ride along with the parent's next tool result.
     const notes = this.inbox.get(info.id);
     if (notes?.length) {
@@ -1984,7 +1989,8 @@ export class Orchestrator {
     const own = [...(this.notices.get(info.id) ?? []), this.takeJobNotice(run, info)].filter(Boolean);
     this.notices.delete(info.id);
     if (own.length) text += `\n\nAIVENUE NOTICE:\n${own.join('\n\n')}`;
-    return text;
+    const mail = this.takeMail(run, info);
+    return mail ? `${text}\n\n${mail}` : text;
   }
 
   /** The Aivenue review issues each author round was asked to address ("<run>|<stage>|<round>"). */
@@ -2337,7 +2343,9 @@ export class Orchestrator {
       case 'spawn_subagent':
         return this.spawnSubagent(run, info, args);
       case 'wait_subagent':
-        return this.waitSubagent(run, args);
+        return this.waitSubagent(run, info, args);
+      case 'send_message':
+        return this.sendMessage(run, info, args);
     }
     throw new Error(`Unknown tool ${name}`);
   }
@@ -3482,6 +3490,7 @@ export class Orchestrator {
     info.endedAt = now();
     info.activity = undefined;
     info.waiting = undefined;
+    this.closeMail(run, info);
     this.endAgentResources(run, info);
     this.cancelChildren(run, info.id);
     this.updateOutputs(run);
@@ -3935,6 +3944,7 @@ export class Orchestrator {
     const done = this.invokePausable(run, child, prompt, o.mode)
       // A sub-agent that ends its turn while a job it waits for runs is continued when the job ends, before it counts as done.
       .then((res) => this.continueAfterJobs(run, child, o.mode, res, () => false, prompt))
+      .then((res) => this.continueForMail(run, child, o.mode, res))
       .then((res) => {
         // A failed turn counts as failed when it left nothing, or when it was the one handing over the results of jobs it
         // waits for (they are still not delivered): its text is kept to read, but the parent must be able to retry it.
@@ -3954,6 +3964,7 @@ export class Orchestrator {
         if (child.status === 'running') child.status = 'cancelled';
         child.endedAt = now();
         child.activity = undefined;
+        this.closeMail(run, child);
         this.endAgentResources(run, child);
         this.cancelChildren(run, child.id);
         this.updateOutputs(run);
@@ -4070,13 +4081,129 @@ export class Orchestrator {
     );
   }
 
-  private async waitSubagent(run: WorkflowRun, args: Record<string, unknown>): Promise<string> {
+  // ---------- messages between agents ----------
+
+  /** Messages an agent has not read yet: handed over with its next tool result (callTool). */
+  private mail = new Map<string, AgentMessage[]>();
+
+  /** What waits for this agent, as it reads it; empties its mailbox. */
+  private takeMail(run: WorkflowRun, info: AgentRunInfo): string {
+    const mail = this.mail.get(info.id);
+    if (!mail?.length) return '';
+    this.mail.delete(info.id);
+    for (const m of mail) m.readAt = now();
+    this.touch(run);
+    return mailBlock(run, info, mail);
+  }
+
+  /**
+   * Wait for `done` or `ready`, at most `ms`. A message for the waiting agent ends the wait early: an agent that waits
+   * for a sub-agent still hears its question, and two that wait for each other do not hang.
+   */
+  private async waitOrMail(run: WorkflowRun, info: AgentRunInfo, ms: number, o: { done?: Promise<unknown>; ready?: () => boolean }) {
+    const until = now() + ms;
+    let over = false;
+    const watch = async () => {
+      while (!over && now() < until && !o.ready?.() && !this.mail.get(info.id)?.length && !this.aborted(run) && !this.stoppedByUser.has(info.id)) await sleep(Math.min(250, until - now()));
+    };
+    await Promise.race([watch(), ...(o.done ? [o.done] : [])]);
+    over = true;
+  }
+
+  /**
+   * `send_message`: one agent tells, asks or hands work to another it works with (agentMessages.ts relation). Only the
+   * new text goes over, never the context again. A running agent is not interrupted for it.
+   */
+  private async sendMessage(run: WorkflowRun, info: AgentRunInfo, args: Record<string, unknown>): Promise<string> {
+    const text = String(args.message ?? '').trim();
+    if (!text) throw new Error('message is required');
+    if (text.length > MESSAGE_CHARS) throw new Error(`The message has ${text.length} characters, the limit is ${MESSAGE_CHARS}: say the point, and name the file or record that has the rest.`);
+    if ((run.messages ?? []).filter((m) => m.from === info.id).length >= MESSAGES_PER_AGENT) throw new Error(`You already sent ${MESSAGES_PER_AGENT} messages, the limit. Go on with what you know.`);
+    const replyTo = String(args.reply_to ?? '').trim();
+    const asked = replyTo ? run.messages?.find((m) => m.id === replyTo && m.to === info.id) : undefined;
+    if (replyTo && !asked) throw new Error(`${replyTo.slice(0, 40)} is not a message sent to you.`);
+    const to = String(args.to ?? '').trim() || asked?.from || '';
+    const target = findAgent(run, info, to);
+    const rel = target && relation(info, target);
+    if (!target || !rel) {
+      const may = reachable(run, info).map((a) => `- ${describe(info, a)}`);
+      throw new Error(`You cannot message "${to.slice(0, 40)}". ${may.length ? `You may message:\n${may.join('\n')}` : 'No agent you may message is working now.'}`);
+    }
+    if (!['running', 'queued', 'paused'].includes(target.status))
+      throw new Error(
+        rel === 'child'
+          ? `Sub-agent ${target.id} has ended (${target.status}): wait_subagent has its report. For more work, start a new one with spawn_subagent and put what it needs in the task.`
+          : `${describe(info, target)}, has ended (${target.status}) and reads nothing more. Go on without it, and put what matters in your report.`,
+      );
+    const kind = args.kind === 'question' || args.kind === 'task' ? args.kind : 'note';
+    const msg: AgentMessage = { id: `m${(run.messages?.length ?? 0) + 1}`, from: info.id, to: target.id, kind, text, ts: now(), ...(asked ? { replyTo: asked.id } : {}) };
+    (run.messages ??= []).push(msg);
+    this.mail.set(target.id, [...(this.mail.get(target.id) ?? []), msg]);
+    // Work that moves between two sub-agents: the agent that divided it needs to know.
+    if (kind === 'task' && rel === 'sibling') this.notifyParent(run, info, `sub-agent ${info.id} handed work to sub-agent ${target.id}: ${oneLine(text, 300)}`);
+    this.touch(run);
+    return kind === 'question' ? this.waitAnswer(run, info, msg) : JSON.stringify({ message_id: msg.id, status: 'sent' });
+  }
+
+  /** Wait (up to ~50 s) for the answer to a question; the answer itself comes as mail, with this result (callTool). */
+  private async waitAnswer(run: WorkflowRun, info: AgentRunInfo, q: AgentMessage): Promise<string> {
+    const target = run.agents[q.to];
+    const answer = () => run.messages?.find((m) => m.replyTo === q.id);
+    if (!answer() && !target.endedAt) {
+      info.waiting = L(`等 ${this.label(target)} 回覆`, `Waiting for ${this.label(target)} to answer`);
+      this.touch(run);
+      try {
+        await this.waitOrMail(run, info, 50000, { ready: () => !!answer() || !!target.endedAt });
+      } finally {
+        info.waiting = undefined;
+        this.touch(run);
+      }
+    }
+    const a = answer();
+    if (a) return JSON.stringify({ message_id: q.id, status: 'answered', ...(a.readAt ? { answer: a.text } : {}) });
+    if (target.endedAt) return JSON.stringify({ message_id: q.id, status: 'no_answer', hint: 'It ended without answering.' });
+    const more = toolsForRole(info.role, false).some((t) => t.name === 'wait_for') ? `wait_for {"wait_id": "${q.id}"} waits longer; ` : '';
+    return JSON.stringify({ message_id: q.id, status: 'waiting', hint: `No answer yet. ${more}it also comes with any later tool result, so go on with what does not depend on it.` });
+  }
+
+  /** An agent ended: whoever still waits for its answer, or sent it something it never read, is told. */
+  private closeMail(run: WorkflowRun, info: AgentRunInfo) {
+    const unread = this.mail.get(info.id) ?? [];
+    this.mail.delete(info.id);
+    for (const m of run.messages ?? []) {
+      if (m.to !== info.id || !['running', 'queued', 'paused'].includes(run.agents[m.from]?.status)) continue;
+      const open = m.kind === 'question' && !run.messages!.some((x) => x.replyTo === m.id);
+      if (open || unread.includes(m)) this.notify(m.from, `${this.label(info)} ${info.id} ended ${open ? `without answering your ${m.id}` : `before it read your ${m.id}`} ("${oneLine(m.text, 160)}")${info.error ? `: ${oneLine(info.error, 200)}` : ''}`);
+    }
+  }
+
+  /**
+   * Mail that came in after a sub-agent's last tool call: its turn ended without it. When that mail asks for something
+   * (a question, work, anything from the agent that started it), it goes on in its own conversation with only the mail,
+   * and what it replies is added to its report.
+   */
+  private async continueForMail(run: WorkflowRun, info: AgentRunInfo, mode: 'write' | 'readonly', res: RunAgentResult): Promise<RunAgentResult> {
+    const spec = this.d.registry.get(info.provider);
+    if (!spec?.run.resume || spec.capabilities?.resume === false) return res;
+    while (!res.error && res.sessionId && !this.aborted(run) && !this.stoppedByUser.has(info.id) && this.mail.get(info.id)?.some((m) => m.kind !== 'note' || m.from === info.parentId)) {
+      const more = await this.invokePausable(run, info, P.lateMailPrompt(this.takeMail(run, info)), mode, res.sessionId, res.lastSeq);
+      if (more.error) this.log(run, `${this.label(info)}: ${more.error.slice(0, 300)}`, 'warn');
+      // Its report is done: a failure here does not take it back.
+      const finalText = [res.finalText, more.finalText].filter((t) => t.trim()).join('\n\n');
+      info.finalText = finalText;
+      if (more.error) return { ...res, finalText, lastSeq: more.lastSeq };
+      res = { ...more, finalText };
+    }
+    return res;
+  }
+
+  private async waitSubagent(run: WorkflowRun, info: AgentRunInfo, args: Record<string, unknown>): Promise<string> {
     const id = String(args.subagent_id ?? '');
     const child = run.agents[id];
     // Also used to collect advice that took longer than ask_advisor waits.
     if (!child || (child.role !== 'subagent' && child.role !== 'advisor')) throw new Error(`Unknown subagent_id ${id}`);
     const timeout = Math.min(Math.max(Number(args.timeout_sec) || 50, 1), 55) * 1000;
-    if (child.status === 'running' || child.status === 'queued') await Promise.race([this.agentDone.get(id), sleep(timeout)]);
+    if (child.status === 'running' || child.status === 'queued') await this.waitOrMail(run, info, timeout, { done: this.agentDone.get(id) });
     const finished = child.status !== 'running' && child.status !== 'queued';
     return JSON.stringify({
       subagent_id: id,
@@ -5133,6 +5260,8 @@ export class Orchestrator {
   /** wait_for: check a condition every interval until it holds (then lock GPUs if asked), up to ~50 s per call. */
   private async waitFor(run: WorkflowRun, info: AgentRunInfo, args: Record<string, unknown>): Promise<string> {
     const wid = typeof args.wait_id === 'string' ? args.wait_id.trim() : '';
+    const asked = wid ? run.messages?.find((m) => m.id === wid && m.from === info.id) : undefined;
+    if (asked) return this.waitAnswer(run, info, asked);
     let w = wid ? run.waits?.find((x) => x.id === wid) : undefined;
     if (wid && !w) throw new Error(`Unknown wait_id ${wid}`);
     if (!w) {
@@ -5179,8 +5308,8 @@ export class Orchestrator {
           }
           this.touch(run);
         }
-        if (w.state !== 'waiting' || now() >= until) break;
-        await this.sleepFor(run, info, Math.max(500, Math.min(until, (w.lastCheck ?? now()) + w.intervalSec * 1000, w.timeoutAt) - now()));
+        if (w.state !== 'waiting' || now() >= until || this.mail.get(info.id)?.length) break;
+        await this.waitOrMail(run, info, Math.max(500, Math.min(until, (w.lastCheck ?? now()) + w.intervalSec * 1000, w.timeoutAt) - now()), {});
       }
     } finally {
       info.waiting = undefined;

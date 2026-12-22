@@ -700,7 +700,7 @@ test('list_agents：正在做事的排前面，寫出誰派的、現在在做什
     W.agentsList(run, 'sub1', at),
     [
       'WORKING NOW:',
-      '- impl1 — implementer (codex), round 1: working for 12 min; on plan step 2 of 2 (Writer); now: ▶ npm test',
+      '- impl1 — implementer (codex), round 1: working for 12 min; on plan step 2 of 2 (Writer); now: ▶ npm test [you may message it]',
       '- sub1 — sub-agent (opencode) "Write expense tests", started by impl1: you',
       '',
       'ENDED (newest first):',

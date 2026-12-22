@@ -55,6 +55,7 @@ export const HUB_TITLES: Record<string, [string, string]> = {
   wait_subagent: ['等待子 agent', 'Wait for sub-agent'],
   stop_subagent: ['停止子 agent', 'Stop sub-agent'],
   list_agents: ['查看其他 agent 在做什麼', 'See what the agents are doing'],
+  send_message: ['傳訊息給其他 agent', 'Message another agent'],
   list_providers: ['查詢可用供應商', 'List providers'],
   capture_screenshot: ['拍截圖', 'Take screenshot'],
   read_context: ['查閱其他 agent 的紀錄', 'Read shared context'],
@@ -87,7 +88,7 @@ export const HUB_TITLES: Record<string, [string, string]> = {
 /** Other CLIs prefix MCP tools differently ("aivenue_rename_chat", "mcp_aivenue_ask_user"): every Aivenue tool. */
 const HUB_SUFFIX = new RegExp(`(?:^|[_:./-])(${Object.keys(HUB_TITLES).join('|')})$`);
 /** Names general enough that a CLI may have a tool of its own by them: Aivenue's only with the "aivenue" prefix. */
-const GENERIC = new Set(['ask_user', 'reply_user', 'wait_for', 'list_agents']);
+const GENERIC = new Set(['ask_user', 'reply_user', 'wait_for', 'list_agents', 'send_message']);
 
 export function classifyTool(rawName: string, input: unknown, cwd: string): { category: ToolCategory; title: string; name: string } {
   let name = rawName;
@@ -134,6 +135,7 @@ export function classifyTool(rawName: string, input: unknown, cwd: string): { ca
     if (lower === 'capture_screenshot') about(pick('target'), Infinity);
     if (lower === 'read_context') title += pick('agent_id') ? `: ${pick('agent_id')}` : L('：總覽', ': overview');
     if (lower === 'post_note') about(pick('text'));
+    if (lower === 'send_message') about(pick('message'));
     if (lower === 'ask_advisor') about(pick('question'));
     if (lower === 'confirm_external_action') about(pick('kind') || pick('target') ? L(`${pick('kind') ?? ''}，對象 ${(pick('target') ?? '').slice(0, 80)}`, `${pick('kind') ?? ''} on ${(pick('target') ?? '').slice(0, 80)}`) : undefined, Infinity);
     if (lower === 'rename_chat') about(pick('title'));

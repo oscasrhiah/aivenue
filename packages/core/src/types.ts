@@ -1251,6 +1251,22 @@ export interface AgentRunInfo {
   failure?: { kind: FailureKind; message: string; action: string };
 }
 
+/** What one agent told, asked or handed to another (the send_message tool). */
+export interface AgentMessage {
+  /** "m1", "m2"… in the order sent. */
+  id: string;
+  /** Agent ids. */
+  from: string;
+  to: string;
+  kind: 'question' | 'task' | 'note';
+  text: string;
+  ts: number;
+  /** The message it answers. */
+  replyTo?: string;
+  /** When its receiver got it. */
+  readAt?: number;
+}
+
 export type FailureKind = 'rate_limit' | 'quota' | 'network' | 'auth' | 'model_service' | 'logic' | 'unknown';
 
 export interface AgentSnapshot {
@@ -1627,6 +1643,8 @@ export interface WorkflowRun {
   earlierPlan?: EarlierPlan;
   /** Per CLI conversation (session id): the ids of the user's earlier words it was given and still holds. */
   wordsSeen?: Record<string, string[]>;
+  /** What the agents said to each other, oldest first. */
+  messages?: AgentMessage[];
   /** Messages the user sent while the workflow was running (handed to the working agents and every later one). */
   userMessages?: {
     ts: number;

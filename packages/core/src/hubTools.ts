@@ -304,7 +304,7 @@ export const TOOL_DEFS: Record<string, ToolDef> = {
     inputSchema: {
       type: 'object',
       properties: {
-        wait_id: { type: 'string', description: 'Continue an earlier wait.' },
+        wait_id: { type: 'string', description: 'Continue an earlier wait, or wait for the answer to a question you sent (its message id).' },
         check: { type: 'string', description: 'Shell command; the condition holds when it exits 0. Runs in bash (Git Bash on Windows) unless it is clearly PowerShell or cmd syntax, or you set shell.' },
         shell: { type: 'string', enum: ['auto', 'bash', 'powershell', 'cmd'], description: 'The shell for check (default auto).' },
         contains: { type: 'string', description: 'Also require this text in its output.' },
@@ -501,6 +501,21 @@ export const TOOL_DEFS: Record<string, ToolDef> = {
     description: 'List the agents of this workflow: who each one is, who started it, what it is doing right now, and how the ended ones ended.',
     inputSchema: { type: 'object', properties: {} },
   },
+  send_message: {
+    name: 'send_message',
+    description:
+      'Message another agent while it works: ask it, tell it something or hand it work. Only the agent that started you, sub-agents you started and sub-agents working beside you (list_agents marks them). It reads the message with its next Aivenue tool call. kind "question" waits up to ~50 s for the answer; one that comes later arrives with any of your tool results.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        to: { type: 'string', description: 'An agent id, or "parent" for the agent that started you. Leave it out with reply_to.' },
+        message: { type: 'string', description: 'All it needs to understand it: it does not see your conversation.' },
+        kind: { type: 'string', enum: ['question', 'task', 'note'], description: 'Default note: no answer expected.' },
+        reply_to: { type: 'string', description: 'The id of the message you answer, e.g. "m3".' },
+      },
+      required: ['message'],
+    },
+  },
   read_context: {
     name: 'read_context',
     description:
@@ -641,6 +656,8 @@ export function toolsForRole(role: AgentRole, canSpawn: boolean, shareContext = 
   if (role !== 'test' && role !== 'advisor') names.push('confirm_external_action');
   if (shareContext && role !== 'test') names.push('read_context', 'post_note');
   if (canSpawn) names.push('spawn_subagent', 'wait_subagent', 'stop_subagent', 'list_providers');
+  // Whoever has someone to talk to: a sub-agent (the agent that started it, those beside it) and an agent that starts them.
+  if (canSpawn || role === 'subagent') names.push('send_message');
   // The advisor itself does not consult another advisor.
   if (advisor && role !== 'test' && role !== 'advisor') names.push('ask_advisor', 'wait_subagent');
   return [...new Set(names)].map((n) => TOOL_DEFS[n]);
