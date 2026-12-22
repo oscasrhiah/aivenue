@@ -771,7 +771,7 @@ test('能力頁：另一邊存了別的角色的指示時，正在寫的那段�
 test('成本分解：角色表有「模型呼叫」，不完整的寫「至少」、沒回報的寫「未知」；另外兩列寫出工具說明和 CLI 自帶的內容，都標明是估算；以前的紀錄看起來和原本一樣；窄視窗的文字不會被切掉，表也不用左右捲', onPage, async () => {
   const seen = { uncachedInput: 100800, cachedInput: 519100, output: 12600, reasoning: 2700, events: 1, costUsd: 0 };
   const line = (role, calls) => ({ key: role, role, agents: 1, agentMs: 1000, observed: seen, promptTokens: 500, turns: 1, ...(calls ? { calls } : {}) });
-  const blocks = [...Array(14)].map((_, i) => ({ key: `shared.x${i}`, chars: 400, tokens: 100, turns: 2 }));
+  const blocks = [...Array(14)].map((_, i) => ({ key: i ? `shared.x${i}` : 'shared.separators', chars: 400, tokens: 100, turns: 2 }));
   const cost = (rows, starts) => ({ wallMs: 1000, agentMs: 1000, waitingMs: 0, rows, models: [], total: seen, blocks, cut: [], turns: 3, ...(starts ? { starts } : {}) });
   const costs = {
     now: cost([{ ...line('planner', { n: 14, unknown: 0 }), key: 'answer@planner' }, line('subagent', { n: 12, unknown: 1 }), line('verifier', { n: 0, unknown: 1 })], { turns: 3, tools: { tokens: 1500, turns: 3 }, cli: { tokens: 6900, turns: 2 } }),
@@ -791,7 +791,7 @@ test('成本分解：角色表有「模型呼叫」，不完整的寫「至少�
   const now = await shown('now');
   assert.deepEqual(now.head, ['角色', '次數', '模型呼叫']);
   assert.deepEqual(now.calls, ['14', '至少 12', '未知', '至少 26']);
-  assert.deepEqual([now.rows.length, ...now.rows.slice(0, 3)], [14, 'CLI 自帶的內容：約 6.9k tokens，佔 70%，2 次，另 1 次未知', 'Aivenue 的工具說明：最多 1.5k tokens，佔 15%，3 次', 'shared.x0：100 tokens，佔 1%，2 次']);
+  assert.deepEqual([now.rows.length, ...now.rows.slice(0, 3)], [14, 'CLI 自帶的內容：約 6.9k tokens，佔 70%，2 次，另 1 次未知', 'Aivenue 的工具說明：最多 1.5k tokens，佔 15%，3 次', '共用：分隔：100 tokens，佔 1%，2 次']);
   assert.match(now.note, /估算，不是計費/);
   await p.at("[...document.querySelectorAll('.cost-window .hint-more')].at(-1).click()");
   assert.match(await p.until("document.querySelector('.cost-window .hint-rest')?.textContent"), /每次呼叫模型都會再讀一次，大多來自快取，所以不是花費或額度的占比/);
@@ -803,7 +803,7 @@ test('成本分解：角色表有「模型呼叫」，不完整的寫「至少�
   assert.deepEqual([silent.calls, silent.rows.at(-1)], [['未知', '未知'], 'CLI 自帶的內容：未知']);
   await p.press('Escape');
   const before = await shown('before');
-  assert.deepEqual([before.head, before.calls, before.rows.length, before.rows[0]], [['角色', '次數', '耗時'], [], 12, 'shared.x0：100 tokens，佔 7%，2 次']);
+  assert.deepEqual([before.head, before.calls, before.rows.length, before.rows[0]], [['角色', '次數', '耗時'], [], 12, '共用：分隔：100 tokens，佔 7%，2 次']);
   assert.equal(before.note, 'Aivenue 組裝的估算');
   // The one column more fits a narrow window too, in the longer language. (A font of the same widths on every system.)
   p = await open({ ...data, settings: { locale: 'en', theme: 'light', accent: '#3156c6' } }, { width: 1000, hash: '#/run/now' });
