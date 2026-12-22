@@ -773,7 +773,8 @@ export function workFiles(runs: WorkflowRun[]): WorkFile[] {
     const own = new Set<string>();
     const from = { run: run.id, compared: !!run.changes && !run.changes.why };
     // Of the folders with nothing left in them the inner ones first: the outer one stands for them too.
-    const outputs = [...(run.outputs ?? [])].sort((a, b) => Number(!!a.emptied) - Number(!!b.emptied) || (a.emptied ? b.path.length - a.path.length : 0));
+    // (What was taken back with 還原 is as it was before this message.)
+    const outputs = (run.outputs ?? []).filter((o) => o.restore !== 'done').sort((a, b) => Number(!!a.emptied) - Number(!!b.emptied) || (a.emptied ? b.path.length - a.path.length : 0));
     for (const o of outputs) {
       const key = `${o.count ? `${o.status} ` : ''}${fullPath(o.abs, cwd)}`;
       const before = files.get(key);

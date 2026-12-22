@@ -1699,6 +1699,26 @@ details[open] > summary .fold-chev {
   min-width: 0;
 }
 
+.outputs-caption {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--sp-3);
+}
+
+.outputs-caption > div {
+  flex-basis: 100%;
+}
+
+/* After 「還原」: what went back, the way back from that, and what was left alone. */
+.restore-note {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--text-2);
+  line-height: var(--lh-body);
+  overflow-wrap: anywhere;
+}
+
 .out-row {
   display: flex;
   flex-direction: column;
@@ -1712,11 +1732,18 @@ details[open] > summary .fold-chev {
   border-top: none;
 }
 
+/* The name keeps its place beside how the file changed; what no longer fits beside it goes to the next line. */
 .out-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--sp-2);
+  gap: 2px var(--sp-2);
   min-width: 0;
+}
+
+.out-head > .tiny {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 /* How a file changed, as a quiet word; a deletion in the error colour. */
@@ -1745,6 +1772,7 @@ details[open] > summary .fold-chev {
   font-family: var(--mono);
   font-size: var(--fs-13);
   min-width: 0;
+  max-width: calc(100% - 40px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1758,8 +1786,9 @@ details[open] > summary .fold-chev {
 .out-actions {
   margin-left: auto;
   display: flex;
-  gap: var(--sp-3);
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 2px var(--sp-3);
 }
 
 .out-thumb {
@@ -6964,6 +6993,8 @@ label > input[type="radio"] {
   font-size: var(--fs-13);
   line-height: var(--lh-body);
   color: var(--text-2);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
 }
 
 .ucard.dragging {

@@ -4932,6 +4932,9 @@ test('工作面板的檔案：看差異時和最後改它的那則訊息比；�
   const files = W.workItems([run('m1', [file('a.ts', 'added'), file('b.ts', 'modified')], { changes: { why: 'not a git project' } }), run('m2', [file('a.ts', 'modified'), file('c.ts', 'deleted')], { changes: {}, agents: working })]).files;
   assert.deepEqual(files.map((f) => [f.path, f.run, f.compared]), [['d.ts', 'm2', true], ['a.ts', 'm2', true], ['b.ts', 'm1', false], ['c.ts', 'm2', true]]);
   assert.equal(W.workItems([run('old', [file('a.ts', 'deleted')])]).files[0].compared, false);
+  // Taken back with 還原: as it was before that message, so only what an earlier one did to it is listed.
+  const back = (path, status) => ({ ...file(path, status), restore: 'done' });
+  assert.deepEqual(W.workItems([run('m1', [file('a.ts', 'modified'), back('b.ts', 'added')]), run('m2', [back('a.ts', 'modified'), back('c.ts', 'deleted')])]).files.map((f) => [f.path, f.run]), [['a.ts', 'm1']]);
 });
 
 test('工作面板的 agent：卡在你這邊時說明在等什麼，不寫正在處理', () => {

@@ -1,15 +1,16 @@
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { ChangedFile, FileChange, OutputFile } from './types';
+import type { ChangedFile, FileChange, OutputFile, RestorePlan, RestoreResult, RestoreRow } from './types';
 import { L } from './i18n';
 import { SKIP, type Snapshot } from './outputs';
 import { decodeShellOutput } from './proc';
 import { assertIntact, gitStamp, noFilters, safeGit, type Worktree } from './worktree';
 
 /*
- * What a workflow changed, line by line. Everything here only looks at the user's repository: git works on a copy of
- * its index in the run's own folder, runs no filter program, and no object, reference or index of the user's is written.
+ * What a workflow changed, line by line, and taking it back. The user's repository is only looked at: git works on a
+ * copy of its index in the run's own folder, runs no filter program, and no object, reference or index of the user's is
+ * written. Only 還原 and 取消還原 write files of the user's: those of the working folder the workflow changed.
  */
 
 const fsp = fs.promises;
@@ -152,6 +153,7 @@ export function copyFileChange(wt: Copy, dir: string, file: { path: string; from
  *
  *   start.index, start.json   the start (Start), until the workflow is over
  *   end.json                  the changed files (End)
+ *   undo.json                 the last 還原 (Undo)
  *   bytes/<name>              the content of one file, before or after
  */
 
@@ -175,27 +177,42 @@ interface Start {
   kept: Record<string, State>;
   left: Record<string, Why>;
 }
-/** A file that changed. `why`: what is missing of `from` or `to`. `inexact`: `from` is its text as git has it, not byte for byte what was there. */
+/**
+ * A file that changed. `why`: what is missing of `from` or `to`. `inexact`: `from` is its text as git has it, not byte
+ * for byte what was there. `same`: only written again, with the same content. `done`: brought back by 還原.
+ */
 export interface Change {
   path: string;
+  status: OutputFile['status'];
   from?: State;
   to?: State;
   why?: Why;
   inexact?: boolean;
+  same?: boolean;
+  done?: boolean;
 }
+/** `dirs`: folders that were not there at the start. */
 interface End {
   cwd: string;
   changes: Change[];
+  dirs: string[];
+}
+/** The last 還原: each file as it was before it, and as it left it; `dirs`: the folders it made. In undo.json. */
+interface Undo {
+  cwd: string;
+  files: { path: string; was: State; now: State }[];
+  dirs: string[];
 }
 
 const whyText = (w: Why): string =>
   ({
-    ignored: L('這個檔案沒有納入 git，例如被 .gitignore 排除，沒有留下開始時的內容，所以沒有比較。', 'This file is not in git (.gitignore leaves it out, for example): its content at the start was not kept, so there is no comparison.'),
-    big: L('這個檔案太大，或沒有納入 git 的檔案太多，沒有留下它的內容，所以沒有比較。', 'This file is too big, or there are too many files outside git: its content was not kept, so there is no comparison.'),
-    unreadable: L('當時讀不到這個檔案，沒有留下它的內容，所以沒有比較。', 'This file could not be read then: its content was not kept, so there is no comparison.'),
-    filter: L('git 存這個檔案時會先轉換它，例如 Git LFS，沒有留下原本的內容，所以沒有比較。', 'Git converts this file when storing it (Git LFS, for example): its original content was not kept, so there is no comparison.'),
-    unsure: L('無法確定這個檔案開始時的內容，所以沒有比較。', 'Its content at the start is not known for certain, so there is no comparison.'),
+    ignored: L('這個檔案沒有納入 git，例如被 .gitignore 排除，沒有留下開始時的內容', 'This file is not in git (.gitignore leaves it out, for example): its content at the start was not kept'),
+    big: L('這個檔案太大，或沒有納入 git 的檔案太多，沒有留下它的內容', 'This file is too big, or there are too many files outside git: its content was not kept'),
+    unreadable: L('當時讀不到這個檔案，沒有留下它的內容', 'This file could not be read then: its content was not kept'),
+    filter: L('git 存這個檔案時會先轉換它，例如 Git LFS，沒有留下原本的內容', 'Git converts this file when storing it (Git LFS, for example): its original content was not kept'),
+    unsure: L('無法確定這個檔案開始時的內容', 'Its content at the start is not known for certain'),
   })[w];
+const noComparison = (w: Why): FileChange => ({ none: true, note: L(`${whyText(w)}，所以沒有比較。`, `${whyText(w)}, so there is no comparison.`) });
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 /** Paths are kept with forward slashes, as git writes them; the lists of files have the system's. */
@@ -212,7 +229,7 @@ async function readJson<T>(dir: string, name: string): Promise<T | undefined> {
   }
 }
 
-async function writeJson(dir: string, name: string, value: Start | End): Promise<void> {
+async function writeJson(dir: string, name: string, value: Start | End | Undo): Promise<void> {
   await fsp.writeFile(path.join(dir, `${name}.tmp`), JSON.stringify(value));
   await fsp.rename(path.join(dir, `${name}.tmp`), path.join(dir, name));
 }
@@ -242,10 +259,18 @@ async function keepFiles(dir: string, cwd: string, paths: string[], room: { byte
   const check = () => {
     if (late()) throw new Error(L('資料夾太大，開始前來不及讀完', 'The folder is too big to be read before the start'));
   };
+  // Below a folder that became a link nothing is in the working folder any more, whatever the link leads to.
+  const seen = new Map<string, Promise<boolean>>([['', Promise.resolve(false)]]);
+  const linked = (d: string): Promise<boolean> => {
+    const known = seen.get(d) ?? linked(d.slice(0, Math.max(0, d.lastIndexOf('/')))).then(async (up) => up || !!(await fsp.lstat(path.join(cwd, d)).catch(() => undefined))?.isSymbolicLink());
+    seen.set(d, known);
+    return known;
+  };
   await each(paths, async (p) => {
     check();
     const abs = path.join(cwd, p);
     try {
+      if (await linked(p.slice(0, Math.max(0, p.lastIndexOf('/'))))) return void (kept[p] = null);
       const st = await fsp.lstat(abs);
       if (st.isSymbolicLink()) kept[p] = { link: await fsp.readlink(abs) };
       else if (st.isFile()) files.push({ p, st });
@@ -278,8 +303,8 @@ async function keepFiles(dir: string, cwd: string, paths: string[], room: { byte
 
 /** Removes the contents nothing refers to any more. */
 async function trim(dir: string): Promise<void> {
-  const [start, end] = await Promise.all([readJson<Start>(dir, 'start.json'), readJson<End>(dir, 'end.json')]);
-  const used = new Set([...Object.values(start?.kept ?? {}), ...(end?.changes ?? []).flatMap((c) => [c.from, c.to])].map((s) => (s && 'copy' in s ? s.copy : undefined)));
+  const [start, end, undo] = await Promise.all([readJson<Start>(dir, 'start.json'), readJson<End>(dir, 'end.json'), readJson<Undo>(dir, 'undo.json')]);
+  const used = new Set([...Object.values(start?.kept ?? {}), ...(end?.changes ?? []).flatMap((c) => [c.from, c.to]), ...(undo?.files ?? []).map((f) => f.was)].map((s) => (s && 'copy' in s ? s.copy : undefined)));
   await each(await fsp.readdir(path.join(dir, 'bytes')).catch(() => []), async (f) => {
     if (!used.has(f)) await fsp.rm(path.join(dir, 'bytes', f), { force: true });
   });
@@ -297,9 +322,15 @@ export function recordStart(dir: string, cwd: string, o: { goesOn?: boolean } = 
     if (!stamp) return none('這個資料夾不是 git 專案', 'This folder is not a git project');
     let earlier: Change[] = [];
     if (o.goesOn) {
-      if ((await readJson<Start>(dir, 'start.json'))?.cwd === cwd) return {};
-      // In another folder than it began in (its isolated copy was applied): what is known of the files it changed stays.
       const end = await readJson<End>(dir, 'end.json');
+      // What it had changed when it stopped, and a 還原 since, are no longer the last word.
+      const goOn = async () => {
+        await Promise.all(['end.json', 'undo.json'].map((f) => fsp.rm(path.join(dir, f), { force: true })));
+        await trim(dir);
+        return {};
+      };
+      if ((await readJson<Start>(dir, 'start.json'))?.cwd === cwd) return goOn();
+      // In another folder than it began in (its isolated copy was applied): what is known of the files it changed stays.
       if (end?.cwd !== cwd) return none('這個工作流是先前開始的', 'This workflow had started earlier');
       earlier = end.changes;
     }
@@ -322,6 +353,7 @@ export function recordStart(dir: string, cwd: string, o: { goesOn?: boolean } = 
       for (const c of earlier) if (c.from !== undefined && !c.inexact) kept[c.path] = c.from;
       const left = { ...a.left, ...b.left };
       await writeJson(dir, 'start.json', { cwd, stamp: sha(stamp), kept, left });
+      await Promise.all(['end.json', 'undo.json'].map((f) => fsp.rm(path.join(dir, f), { force: true })));
       return { left: Object.keys(left).length };
     } catch (e) {
       await fsp.rm(path.join(dir, 'start.json'), { force: true });
@@ -342,7 +374,8 @@ function asWritten(blob: Buffer, size: number): { bytes: Buffer; exact: boolean 
  * What the files at these paths were at the start. Only this decides whether one is new: it was in no list then, neither
  * the folder's nor git's (one .gitignore left out then, and no longer does, was there all along).
  */
-async function before(dir: string, cwd: string, start: Start, base: Snapshot, paths: string[]): Promise<Change[]> {
+async function before(dir: string, cwd: string, start: Start, base: Snapshot, changed: Pick<Change, 'path' | 'status'>[]): Promise<Change[]> {
+  const paths = changed.map((c) => c.path);
   const env = { GIT_INDEX_FILE: path.join(dir, 'start.index') };
   const kept = lookup(Object.entries(start.kept));
   const left = lookup(Object.entries(start.left));
@@ -356,8 +389,8 @@ async function before(dir: string, cwd: string, start: Start, base: Snapshot, pa
   const free = lookup(zlist(others).map((p): [string, boolean] => [p, true]));
   const out: Change[] = [];
   let blobs: { c: Change; sha: string; mode: string; size: number }[] = [];
-  for (const p of paths) {
-    const c: Change = { path: p };
+  for (const { path: p, status } of changed) {
+    const c: Change = { path: p, status };
     out.push(c);
     const size = base.files.get(p.split('/').join(path.sep))?.size;
     const t = tracked(p);
@@ -432,26 +465,49 @@ export function recordEnd(dir: string, cwd: string, base: Snapshot, now: Snapsho
       await trim(dir);
       return CONFIG_CHANGED();
     }
-    const changed: { p: string; status: OutputFile['status'] }[] = [];
+    const changed: Pick<Change, 'path' | 'status'>[] = [];
     for (const [f, at] of now.files) {
       const was = base.files.get(f);
-      if (!was || was.size !== at.size || was.mtimeMs !== at.mtimeMs) changed.push({ p: slashed(f), status: was ? 'modified' : 'added' });
+      if (!was || was.size !== at.size || was.mtimeMs !== at.mtimeMs) changed.push({ path: slashed(f), status: was ? 'modified' : 'added' });
     }
-    for (const f of base.files.keys()) if (!now.files.has(f)) changed.push({ p: slashed(f), status: 'deleted' });
-    const changes = await before(dir, cwd, start, base, changed.map((c) => c.p));
+    for (const f of base.files.keys()) if (!now.files.has(f)) changed.push({ path: slashed(f), status: 'deleted' });
+    const changes = await before(dir, cwd, start, base, changed);
     const folders = rows.filter((r) => r.count);
-    const single = changed.filter((c) => !folders.some((r) => r.status === c.status && c.p.startsWith(r.path)));
-    const { kept, left } = await keepFiles(dir, cwd, single.map((c) => c.p), { bytes: MAX_KEPT, files: MAX_FILES });
+    const single = changed.filter((c) => !folders.some((r) => inRow(r, c)));
+    const { kept, left } = await keepFiles(dir, cwd, single.map((c) => c.path), { bytes: MAX_KEPT, files: MAX_FILES });
     for (const c of changes) {
       const at = now.files.get(c.path.split('/').join(path.sep));
       c.to = c.path in kept ? kept[c.path] : at ? { size: at.size, mtime: at.mtimeMs } : left[c.path] ? undefined : null;
       if (left[c.path]) c.why ??= left[c.path];
+      if (c.from !== undefined && c.to !== undefined && (await same(dir, c.from, c.to))) c.same = true;
     }
-    await writeJson(dir, 'end.json', { cwd, changes });
+    // The folders there were at the start: those of its files, and the empty ones.
+    const were = new Set([...[...base.files.keys()].flatMap((f) => above(slashed(f))), ...(base.empty ?? []).flatMap((d) => [slashed(d), ...above(slashed(d))])]);
+    const dirs = [...new Set(changed.filter((c) => c.status === 'added').flatMap((c) => above(c.path)))].filter((d) => !were.has(d));
+    await writeJson(dir, 'end.json', { cwd, changes, dirs });
+    markRows(rows, changes);
     if (!o.goesOn) await forget();
     await trim(dir);
     return undefined;
   });
+}
+
+/** The folders a path is in, the outermost first. */
+const above = (p: string) => p.split('/').slice(0, -1).map((_, i, all) => all.slice(0, i + 1).join('/'));
+/** Whether a changed file is what a row stands for: itself, or the files of a folder that changed the same way. */
+const inRow = (r: RestoreRow, c: Pick<Change, 'path' | 'status'>) => (r.count ? c.status === r.status && c.path.startsWith(r.path) : c.path === slashed(r.path));
+/** What was there is known byte for byte, and it is not there now as the workflow left it. */
+const canReturn = (c: Change) => c.from !== undefined && !c.inexact && !c.same;
+
+/** Says on each row of the list whether 還原 can bring it back, or did. */
+function markRows(rows: OutputFile[], changes: Change[]): void {
+  const of = new Map<string, Change[]>();
+  for (const c of changes) of.set(c.path, [c]);
+  for (const r of rows) {
+    const mine = (r.count ? changes.filter((c) => inRow(r, c)) : (of.get(slashed(r.path)) ?? [])).filter(canReturn);
+    if (mine.length) r.restore = mine.every((c) => c.done) ? 'done' : 'can';
+    else delete r.restore;
+  }
 }
 
 /** Whether two states hold the same: the same bytes, the same link, nothing on both sides. */
@@ -463,12 +519,12 @@ async function same(dir: string, a: State, b: State): Promise<boolean> {
 
 /** The changed lines between a file's two states, or a sentence. */
 async function compare(dir: string, c: Change): Promise<FileChange> {
-  if (c.from === undefined || c.to === undefined) return { none: true, note: whyText(c.why ?? 'unreadable') };
+  if (c.from === undefined || c.to === undefined) return noComparison(c.why ?? 'unreadable');
   const sides = [c.from, c.to];
   const [was, is] = sides.map((s) => (s && 'link' in s ? s.link : undefined));
   if (was !== undefined || is !== undefined)
     return { note: L(`${[was !== undefined && `開始時是指向 ${was} 的連結`, is !== undefined && `現在是指向 ${is} 的連結`].filter(Boolean).join('，')}。`, `${[was !== undefined && `At the start a link to ${was}`, is !== undefined && `now a link to ${is}`].filter(Boolean).join(', ')}.`) };
-  if (sides.some((s) => s && !('copy' in s && s.copy))) return { none: true, note: whyText(c.why ?? 'big') };
+  if (sides.some((s) => s && !('copy' in s && s.copy))) return noComparison(c.why ?? 'big');
   if (await same(dir, c.from, c.to)) return { note: L('內容和開始時相同，只有寫入時間變了。', 'Its content is the same as at the start: only the time it was written changed.') };
   const [a, b] = sides.map((s) => (s ? `bytes/${(s as { copy: string }).copy}` : '/dev/null'));
   return fileChange(await run(dir, ['-c', `core.bigFileThreshold=${MAX_TEXT}`, 'diff', '--no-index', '-U3', '--no-color', '--no-ext-diff', '--no-textconv', '--ignore-cr-at-eol', '--', a, b], { encoding: 'latin1', ok: [0, 1] }));
@@ -485,14 +541,15 @@ async function holds(dir: string, abs: string, s: State): Promise<boolean> {
 
 /**
  * One file's changes in a workflow that is over: from its start to its end (`later`: the file in `cwd` was changed again
- * since). Undefined: it changed nothing there.
+ * since, other than by 還原). Undefined: it changed nothing there.
  */
 export function savedChange(dir: string, cwd: string, p: string): Promise<FileChange | undefined> {
   return inTurn(dir, async () => {
     const end = await readJson<End>(dir, 'end.json');
     const c = end && lookup(end.changes.map((x): [string, Change] => [x.path, x]))(slashed(p));
     if (!c) return undefined;
-    const later = end.cwd === cwd && c.to !== undefined && !(await holds(dir, path.join(cwd, c.path), c.to));
+    const now = end.cwd !== cwd ? undefined : c.done ? c.from : c.to;
+    const later = now !== undefined && !(await holds(dir, path.join(cwd, c.path), now));
     return { ...(await compare(dir, c)), ...(later ? { later } : {}) };
   });
 }
@@ -501,9 +558,9 @@ export function savedChange(dir: string, cwd: string, p: string): Promise<FileCh
 export function liveChange(dir: string, cwd: string, base: Snapshot, p: string): Promise<FileChange> {
   return inTurn(dir, async () => {
     const start = await readJson<Start>(dir, 'start.json');
-    if (!start) return { none: true, note: whyText('unsure') };
+    if (!start) return noComparison('unsure');
     if (sha(gitStamp(cwd)) !== start.stamp) return { none: true, note: CONFIG_CHANGED() };
-    const [c] = await before(dir, cwd, start, base, [slashed(p)]);
+    const [c] = await before(dir, cwd, start, base, [{ path: slashed(p), status: 'modified' }]);
     const { kept } = await keepFiles(dir, cwd, [c.path], { bytes: MAX_KEPT, files: 1 });
     c.to = kept[c.path];
     try {
@@ -523,4 +580,217 @@ export function forgetStart(dir: string): Promise<void> {
     await Promise.all(['start.json', 'start.index'].map((f) => fsp.rm(path.join(dir, f), { force: true })));
     await trim(dir);
   });
+}
+
+// ---------- 還原: back to how the files were when the workflow started ----------
+
+const GONE = () => new Error(L('沒有留下可以還原的內容', 'Nothing was kept that could be brought back'));
+
+/**
+ * The folders above a path, from the working folder down, have to be real ones: a link could lead out of it. `made`:
+ * the missing ones are made, and named there.
+ */
+async function reach(cwd: string, p: string, made?: Set<string>): Promise<void> {
+  if (p.split('/').some((x) => !x || x === '.' || x === '..') || path.isAbsolute(p)) throw new Error(L('不在工作資料夾裡', 'It is not inside the working folder'));
+  for (const d of above(p)) {
+    const abs = path.join(cwd, d);
+    const st = await fsp.lstat(abs).catch(() => undefined);
+    if (st?.isSymbolicLink()) throw new Error(L(`${d} 現在是一個連結`, `${d} is a link now`));
+    if (st?.isDirectory()) continue;
+    if (!made) return;
+    if (st) throw new Error(L(`${d} 現在是一個檔案`, `${d} is a file now`));
+    await fsp.mkdir(abs).catch((e) => {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+    });
+    made.add(d);
+  }
+}
+
+/** Renames over what is there. On Windows a scanner may hold a file just written for a moment. */
+async function renameOver(from: string, to: string): Promise<void> {
+  for (let i = 1; ; i++) {
+    try {
+      return await fsp.rename(from, to);
+    } catch (e) {
+      if (process.platform !== 'win32' || i > 5 || !['EPERM', 'EACCES', 'EBUSY'].includes((e as NodeJS.ErrnoException).code ?? '')) throw e;
+      await new Promise((r) => setTimeout(r, 40 * i));
+    }
+  }
+}
+
+/** Puts one path into a state. A file is written beside it and renamed over it: whole or not at all, never through a link. */
+async function put(dir: string, cwd: string, p: string, to: State, made: Set<string>): Promise<void> {
+  const abs = path.join(cwd, p);
+  await reach(cwd, p, to ? made : undefined);
+  const st = await fsp.lstat(abs).catch(() => undefined);
+  if (st?.isDirectory()) {
+    if (to) throw new Error(L('那裡現在是一個資料夾', 'There is a folder there now'));
+    return;
+  }
+  if (!to) return st && fsp.unlink(abs);
+  const next = path.join(path.dirname(abs), `.aivenue-${newName()}`);
+  try {
+    if ('link' in to) await fsp.symlink(to.link, next);
+    else {
+      await fsp.writeFile(next, await fsp.readFile(bytesOf(dir, to)), { flag: 'wx' });
+      if (process.platform !== 'win32') {
+        // As it was; of a file git had, only whether it can be run is known: the rest stays as the file has it now.
+        const mode = (st?.isFile() ? st : await fsp.stat(next)).mode;
+        await fsp.chmod(next, (to.mode ?? (to.exec ? mode | ((mode & 0o444) >> 2) : mode & ~0o111)) & 0o777);
+      }
+    }
+    await renameOver(next, abs);
+  } catch (e) {
+    await fsp.rm(next, { force: true }).catch(() => undefined);
+    throw e;
+  }
+}
+
+/**
+ * Puts paths into these states: what is to go goes first (a file may stand where a folder was, or the other way round),
+ * with those folders of `fresh` it leaves empty. Returns the folders made, and the paths it could not do.
+ */
+async function bring(dir: string, cwd: string, items: { path: string; to: State }[], fresh: string[]): Promise<{ made: string[]; failed: RestoreResult['cannot'] }> {
+  const failed: RestoreResult['cannot'] = [];
+  const made = new Set<string>();
+  const one = (x: { path: string; to: State }) => put(dir, cwd, x.path, x.to, made).catch((e) => void failed.push({ path: x.path, why: (e as Error).message }));
+  const gone = items.filter((x) => !x.to);
+  await each(gone, one);
+  const left = new Set(gone.flatMap((x) => above(x.path)));
+  for (const d of fresh.filter((x) => left.has(x)).sort((a, b) => b.length - a.length)) {
+    // (Only an empty folder goes; Windows would take a link to one for it.)
+    if ((await fsp.lstat(path.join(cwd, d)).catch(() => undefined))?.isDirectory()) await reach(cwd, d).then(() => fsp.rmdir(path.join(cwd, d))).catch(() => undefined);
+  }
+  await each(items.filter((x) => x.to), one);
+  return { made: [...made], failed };
+}
+
+/** What 還原 would do for a row, or for the whole list. `back`: files somebody had already put back. */
+async function look(dir: string, cwd: string, end: End, row?: RestoreRow): Promise<{ todo: Change[]; back: Change[]; later: string[]; cannot: RestoreResult['cannot'] }> {
+  const todo: Change[] = [];
+  const back: Change[] = [];
+  const later: string[] = [];
+  const cannot: RestoreResult['cannot'] = [];
+  await each(end.changes.filter((c) => !c.done && !c.same && (!row || inRow(row, c))), async (c) => {
+    const no = (why: string) => void cannot.push({ path: c.path, why });
+    if (c.from === undefined) return no(whyText(c.why ?? 'unsure'));
+    if (c.inexact) return no(L('拿不回和開始時一模一樣的內容', 'It cannot be brought back exactly as it was'));
+    try {
+      await reach(cwd, c.path);
+    } catch (e) {
+      return no((e as Error).message);
+    }
+    const abs = path.join(cwd, c.path);
+    if (await holds(dir, abs, c.from)) return void back.push(c);
+    if (c.to === undefined || !(await holds(dir, abs, c.to))) later.push(c.path);
+    todo.push(c);
+  });
+  const byPath = (a: string, b: string) => a.localeCompare(b);
+  return { todo, back, later: later.sort(byPath), cannot: cannot.sort((a, b) => byPath(a.path, b.path)) };
+}
+
+/** The end recorded for this folder (an isolated copy's is not the project's). */
+async function endOf(dir: string, cwd: string): Promise<End> {
+  const end = await readJson<End>(dir, 'end.json');
+  if (end?.cwd !== cwd) throw GONE();
+  if (!fs.existsSync(cwd)) throw new Error(L('工作資料夾已經不在了', 'The working folder is no longer there'));
+  return end;
+}
+
+export function planRestore(dir: string, cwd: string, row?: RestoreRow): Promise<RestorePlan> {
+  return inTurn(dir, async () => {
+    const { todo, later, cannot } = await look(dir, cwd, await endOf(dir, cwd), row);
+    return { files: todo.length, later, cannot };
+  });
+}
+
+/**
+ * Brings files back to how they were when the workflow started. Files changed again since then and not named in
+ * `anyway` stop it before it does anything. What is there now is kept first, all of it; then `ready` is called, and
+ * only then a file is touched. `rows`: the list, marked with what was done.
+ */
+export function restore(dir: string, cwd: string, rows: OutputFile[], o: { row?: RestoreRow; anyway?: string[]; ready: (files: number) => void }): Promise<RestoreResult> {
+  return inTurn(dir, async () => {
+    const end = await endOf(dir, cwd);
+    const { todo, back, later, cannot } = await look(dir, cwd, end, o.row);
+    const known = new Set(o.anyway);
+    if (later.some((p) => !known.has(p))) return { files: 0, later, cannot };
+    const { kept, left } = await keepFiles(dir, cwd, todo.map((c) => c.path), { bytes: MAX_KEPT, files: MAX_FILES });
+    const items = todo.filter((c) => {
+      if (left[c.path]) cannot.push({ path: c.path, why: left[c.path] === 'big' ? L('太大或太多，沒辦法先留一份，所以沒有動', 'Too big or too many to keep a copy first, so it was left alone') : L('讀不到現在的內容，沒辦法先留一份，所以沒有動', 'What is there now could not be read to keep a copy first, so it was left alone') });
+      return !left[c.path];
+    });
+    for (const c of back) c.done = true;
+    if (!items.length) {
+      await writeJson(dir, 'end.json', end);
+      markRows(rows, end.changes);
+      return { files: 0, cannot };
+    }
+    const undo: Undo = { cwd, files: items.map((c) => ({ path: c.path, was: kept[c.path], now: c.from! })), dirs: [] };
+    await writeJson(dir, 'undo.json', undo);
+    o.ready(items.length);
+    const { made, failed } = await bring(dir, cwd, items.map((c) => ({ path: c.path, to: c.from! })), end.dirs);
+    const not = new Set(failed.map((f) => f.path));
+    for (const c of items) if (!not.has(c.path)) c.done = true;
+    await writeJson(dir, 'undo.json', { ...undo, files: undo.files.filter((f) => !not.has(f.path)), dirs: made });
+    await writeJson(dir, 'end.json', end);
+    markRows(rows, end.changes);
+    await trim(dir);
+    const files = items.length - failed.length;
+    return { files, undo: files, cannot: [...cannot, ...failed] };
+  });
+}
+
+/**
+ * Puts back what the last 還原 changed. A file changed again since is left alone and named; what it held before stays
+ * kept, and 取消還原 stays there for it.
+ */
+export function undoRestore(dir: string, cwd: string, rows: OutputFile[]): Promise<RestoreResult> {
+  return inTurn(dir, async () => {
+    const [undo, end] = await Promise.all([readJson<Undo>(dir, 'undo.json'), endOf(dir, cwd)]);
+    if (undo?.cwd !== cwd) throw GONE();
+    const cannot: RestoreResult['cannot'] = [];
+    const items: { path: string; to: State }[] = [];
+    const back = new Set<string>();
+    await each(undo.files, async (f) => {
+      const abs = path.join(cwd, f.path);
+      if (await holds(dir, abs, f.was)) back.add(f.path);
+      else if (await holds(dir, abs, f.now)) items.push({ path: f.path, to: f.was });
+      else cannot.push({ path: f.path, why: L('還原後又改過，所以沒有動', 'It was changed again since, so it was left alone') });
+    });
+    const { failed } = await bring(dir, cwd, items, undo.dirs);
+    const not = new Set(failed.map((f) => f.path));
+    for (const x of items) if (!not.has(x.path)) back.add(x.path);
+    for (const c of end.changes) if (back.has(c.path)) c.done = false;
+    await writeJson(dir, 'end.json', end);
+    const files = undo.files.filter((f) => !back.has(f.path));
+    if (files.length) await writeJson(dir, 'undo.json', { ...undo, files });
+    else await fsp.rm(path.join(dir, 'undo.json'), { force: true });
+    markRows(rows, end.changes);
+    await trim(dir);
+    return { files: items.length - failed.length, undo: files.length, cannot: [...cannot, ...failed].sort((a, b) => a.path.localeCompare(b.path)) };
+  });
+}
+
+/**
+ * An isolated copy is about to be applied: keeps the project's files it will change as they are before (`files`: their
+ * paths in `cwd`). The function returned keeps them as they are after it: from then on that is what the message
+ * changed, and 還原 brings the project back to how it was before the copy was applied.
+ */
+export async function aroundApply(dir: string, cwd: string, files: string[]): Promise<(rows: OutputFile[]) => Promise<void>> {
+  const was = await inTurn(dir, () => keepFiles(dir, cwd, files, { bytes: MAX_KEPT, files: MAX_FILES }));
+  const dirs = [...new Set(files.flatMap(above))].filter((d) => !fs.existsSync(path.join(cwd, d)));
+  return (rows) =>
+    inTurn(dir, async () => {
+      const is = await keepFiles(dir, cwd, files, { bytes: MAX_KEPT, files: MAX_FILES });
+      const changes: Change[] = [];
+      for (const p of files) {
+        const c: Change = { path: p, from: was.kept[p], to: is.kept[p], why: was.left[p] ?? is.left[p], status: was.kept[p] === null ? 'added' : is.kept[p] === null ? 'deleted' : 'modified' };
+        if (c.from === undefined || c.to === undefined || !(await same(dir, c.from, c.to))) changes.push(c);
+      }
+      await writeJson(dir, 'end.json', { cwd, changes, dirs });
+      await Promise.all(['start.json', 'start.index', 'undo.json'].map((f) => fsp.rm(path.join(dir, f), { force: true })));
+      markRows(rows, changes);
+      await trim(dir);
+    });
 }

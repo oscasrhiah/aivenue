@@ -285,3 +285,176 @@ test('還沒有任何 commit 的專案、檔案大小寫和 git 記的不同（W
   const cased = await workflow(cwd, path.join(dir, 'cased'), () => write(cwd, { 'A.txt': 'z\n' }));
   assert.deepEqual(await cased.lines('A.txt'), ['-b', '+z']);
 });
+
+// ---------- 還原 ----------
+
+/** Every file of a folder but git's, byte for byte, and its folders. */
+const state = (cwd) => Object.fromEntries(fs.readdirSync(cwd, { recursive: true }).map(String).filter((f) => !/^\.git([\\/]|$)/.test(f)).sort().map((f) => {
+  const st = fs.lstatSync(path.join(cwd, f));
+  return [f.replace(/\\/g, '/'), st.isDirectory() ? '(folder)' : st.isSymbolicLink() ? `(link) ${fs.readlinkSync(path.join(cwd, f))}` : fs.readFileSync(path.join(cwd, f), 'latin1')];
+}));
+const restoreAll = (changes, cwd, rows, o = {}) => C.restore(changes, cwd, rows, { ready: () => {}, ...o });
+
+test('全部還原：每個檔案回到工作流開始時的樣子，一個位元組都不差（換行字元、你自己沒 commit 的行、沒進版控的檔案都在），新的檔案和資料夾移除；取消還原後又回到還原前', async () => {
+  const { cwd, changes } = project({ 'x.txt': 'x\n' });
+  git(cwd, 'config', '--unset', 'core.autocrlf');
+  // As on Windows by default: in git with LF, in the folder with CRLF, and nothing in the project's own settings says so.
+  old(cwd, { 'crlf.txt': 'one\r\ntwo\r\n', 'gone/deep/crlf.txt': 'a\r\nb\r\n', 'logo.png': PNG, 'run.sh': '#!/bin/sh\n', '名稱 [1].md': '# 一\n' });
+  if (process.platform !== 'win32') fs.chmodSync(path.join(cwd, 'run.sh'), 0o755);
+  git(cwd, '-c', 'core.autocrlf=true', 'add', '-A');
+  git(cwd, '-c', 'core.autocrlf=true', 'commit', '-q', '-m', 'second');
+  write(cwd, { 'x.txt': 'x\nmine\n', 'mixed.txt': 'a\r\nb\nc', 'draft.bin': Buffer.from([0, 1, 255, 13, 10]) });
+  fs.mkdirSync(path.join(cwd, 'empty'));
+  const start = state(cwd);
+  const w = await workflow(cwd, changes, () => {
+    write(cwd, { 'x.txt': 'x\nmine\nagent\n', 'crlf.txt': 'one\nTWO\n', 'mixed.txt': 'a\nb\nc\n', 'draft.bin': 'text', 'logo.png': 'not a picture', '名稱 [1].md': '# 二\n', 'new/sub/a.js': '1', 'new/b.js': '2', 'empty/c.js': '3' });
+    for (const f of ['gone/deep/crlf.txt', 'run.sh']) fs.rmSync(path.join(cwd, f));
+    fs.rmdirSync(path.join(cwd, 'gone/deep'));
+    fs.rmdirSync(path.join(cwd, 'gone'));
+  });
+  const after = state(cwd);
+  assert.ok(w.rows.every((r) => r.restore === 'can'), JSON.stringify(w.rows));
+  assert.deepEqual(await C.planRestore(changes, cwd), { files: 11, later: [], cannot: [] });
+  const r = await restoreAll(changes, cwd, w.rows);
+  assert.deepEqual(r, { files: 11, undo: 11, cannot: [] });
+  assert.deepEqual(state(cwd), start);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(path.join(cwd, 'run.sh')).mode & 0o111, 0o111);
+  assert.ok(w.rows.every((x) => x.restore === 'done'));
+  // What the workflow did stays on record.
+  assert.deepEqual(await w.lines('x.txt'), ['+agent']);
+  assert.deepEqual(await C.planRestore(changes, cwd), { files: 0, later: [], cannot: [] });
+  assert.deepEqual(await C.undoRestore(changes, cwd, w.rows), { files: 11, undo: 0, cannot: [] });
+  assert.deepEqual(state(cwd), after);
+  assert.ok(w.rows.every((x) => x.restore === 'can'));
+  await assert.rejects(C.undoRestore(changes, cwd, w.rows), /沒有留下可以還原的內容/);
+});
+
+test('還原一個檔案：之後又改過的先問，沒問過就什麼都不動；同意後才蓋掉，現在的內容先留一份，取消還原拿得回來；還原後你又改了，取消還原不會蓋掉它', async () => {
+  const { cwd, changes } = project({ 'a.txt': 'a\n', 'b.txt': 'b\n', 'c.txt': 'c\n' });
+  const w = await workflow(cwd, changes, () => write(cwd, { 'a.txt': 'A\n', 'b.txt': 'B\n', 'c.txt': 'C\n' }));
+  const read = (f) => fs.readFileSync(path.join(cwd, f), 'utf8');
+  const row = (f) => ({ path: f, status: 'modified' });
+  // One: only that file.
+  assert.deepEqual(await restoreAll(changes, cwd, w.rows, { row: row('a.txt') }), { files: 1, undo: 1, cannot: [] });
+  assert.deepEqual([read('a.txt'), read('b.txt')], ['a\n', 'B\n']);
+  assert.deepEqual(w.rows.map((r) => r.restore), ['done', 'can', 'can']);
+  // Changed since by the user; and one the user had put back by hand.
+  write(cwd, { 'b.txt': 'by hand\n', 'c.txt': 'c\n' });
+  assert.deepEqual(await C.planRestore(changes, cwd), { files: 1, later: ['b.txt'], cannot: [] });
+  let ready = 0;
+  assert.deepEqual(await restoreAll(changes, cwd, w.rows, { ready: () => ready++ }), { files: 0, later: ['b.txt'], cannot: [] });
+  assert.deepEqual([read('b.txt'), ready], ['by hand\n', 0]);
+  assert.deepEqual(await restoreAll(changes, cwd, w.rows, { anyway: ['b.txt'] }), { files: 1, undo: 1, cannot: [] });
+  assert.equal(read('b.txt'), 'b\n');
+  assert.deepEqual(w.rows.map((r) => r.restore), ['done', 'done', 'done']);
+  // One step: the last one is undone, not the one before it.
+  write(cwd, { 'a.txt': 'later\n' });
+  await C.undoRestore(changes, cwd, w.rows);
+  assert.deepEqual([read('a.txt'), read('b.txt')], ['later\n', 'by hand\n']);
+  // Restored again, then changed: undoing leaves it alone, and what it held before is still there to get.
+  await restoreAll(changes, cwd, w.rows, { row: row('b.txt'), anyway: ['b.txt'] });
+  write(cwd, { 'b.txt': 'new idea\n' });
+  const left = await C.undoRestore(changes, cwd, w.rows);
+  assert.deepEqual([left.files, left.undo, left.cannot.map((x) => x.path), read('b.txt')], [0, 1, ['b.txt'], 'new idea\n']);
+  write(cwd, { 'b.txt': 'b\n' });
+  assert.equal((await C.undoRestore(changes, cwd, w.rows)).files, 1);
+  assert.equal(read('b.txt'), 'by hand\n');
+});
+
+test('還原不會碰到工作資料夾外面：上層資料夾變成連結、檔案變成連結或硬連結時，外面的檔案不變；檔案和資料夾互換也換得回來', async () => {
+  const { cwd, dir, changes } = project({ 'data/x.txt': 'x\n', 'swap': 'file\n', 'tree/y.txt': 'y\n', 'hard.txt': 'h\n', 'soft.txt': 's\n' });
+  const outside = path.join(dir, 'outside');
+  write(outside, { 'x.txt': 'outside\n', 'hard.txt': 'outside\n' });
+  const start = state(cwd);
+  const w = await workflow(cwd, changes, () => {
+    fs.rmSync(path.join(cwd, 'data'), { recursive: true });
+    fs.symlinkSync(outside, path.join(cwd, 'data'), 'junction');
+    fs.rmSync(path.join(cwd, 'swap'));
+    write(cwd, { 'swap/inner.txt': 'i\n' });
+    fs.rmSync(path.join(cwd, 'tree'), { recursive: true });
+    write(cwd, { tree: 'now a file\n' });
+    fs.rmSync(path.join(cwd, 'hard.txt'));
+    fs.linkSync(path.join(outside, 'hard.txt'), path.join(cwd, 'hard.txt'));
+    if (process.platform !== 'win32') {
+      fs.rmSync(path.join(cwd, 'soft.txt'));
+      fs.symlinkSync(path.join(outside, 'x.txt'), path.join(cwd, 'soft.txt'));
+    }
+  });
+  const plan = await C.planRestore(changes, cwd);
+  assert.deepEqual(plan.cannot.map((x) => x.path), ['data/x.txt']);
+  assert.match(plan.cannot[0].why, /data 現在是一個連結/);
+  const r = await restoreAll(changes, cwd, w.rows);
+  assert.deepEqual([r.files, r.cannot.map((x) => x.path)], [process.platform === 'win32' ? 5 : 6, ['data/x.txt']]);
+  assert.deepEqual(state(outside), { 'x.txt': 'outside\n', 'hard.txt': 'outside\n' });
+  const now = state(cwd);
+  assert.deepEqual([now.swap, now['tree/y.txt'], now['hard.txt'], now['soft.txt']], ['file\n', 'y\n', 'h\n', 's\n']);
+  await C.undoRestore(changes, cwd, w.rows);
+  assert.deepEqual(state(outside), { 'x.txt': 'outside\n', 'hard.txt': 'outside\n' });
+  assert.deepEqual([state(cwd)['swap/inner.txt'], state(cwd).tree], ['i\n', 'now a file\n']);
+  // The link gone, the rest can be brought back too.
+  fs.rmSync(path.join(cwd, 'data'), { recursive: true });
+  await restoreAll(changes, cwd, w.rows);
+  assert.deepEqual(state(cwd), start);
+});
+
+test('拿不回一模一樣內容的檔案不動，並說明原因：git 忽略的（中途才不忽略的也不會被當成新檔刪掉）、開始時換行字元混用而 git 只存了一種的', async () => {
+  const { cwd, changes } = project({ '.gitignore': '.env\n', 'a.txt': 'a\n' });
+  old(cwd, { 'mixed.txt': 'a\r\nb\nc\n' });
+  git(cwd, '-c', 'core.autocrlf=true', '-c', 'core.safecrlf=false', 'add', '-A');
+  git(cwd, 'commit', '-q', '-m', 'second');
+  write(cwd, { '.env': 'KEY=mine\n' });
+  const w = await workflow(cwd, changes, () => write(cwd, { '.gitignore': '', '.env': 'KEY=agent\n', 'mixed.txt': 'a\nB\nc\n', 'a.txt': 'A\n' }));
+  assert.deepEqual(w.rows.filter((r) => r.restore !== 'can').map((r) => r.path), ['.env', 'mixed.txt']);
+  assert.deepEqual(await w.lines('mixed.txt'), ['-b', '+B']);
+  const r = await restoreAll(changes, cwd, w.rows);
+  assert.deepEqual([r.files, r.cannot.map((x) => x.path)], [2, ['.env', 'mixed.txt']]);
+  assert.deepEqual([fs.readFileSync(path.join(cwd, '.env'), 'utf8'), fs.readFileSync(path.join(cwd, 'mixed.txt'), 'utf8')], ['KEY=agent\n', 'a\nB\nc\n']);
+  assert.match(r.cannot[1].why, /一模一樣/);
+});
+
+test('動到第一個檔案之前，現在的內容和取消還原的紀錄都已經存好；有一個檔案寫不進去時它維持原樣，其他的照樣還原', async () => {
+  const { cwd, changes } = project({ 'a.txt': 'a\n', 'b.txt': 'b\n' });
+  const w = await workflow(cwd, changes, () => write(cwd, { 'a.txt': 'A\n', 'b.txt': 'B\n', 'n.txt': 'n\n' }));
+  const real = fs.promises.rename;
+  fs.promises.rename = (from, to) => (String(to).endsWith(`${path.sep}b.txt`) ? Promise.reject(Object.assign(new Error('ENOSPC: no space left'), { code: 'ENOSPC' })) : real(from, to));
+  let r;
+  try {
+    r = await restoreAll(changes, cwd, w.rows, {
+      ready: (n) => {
+        const undo = JSON.parse(fs.readFileSync(path.join(changes, 'undo.json'), 'utf8'));
+        assert.deepEqual([n, undo.files.map((f) => f.path).sort()], [3, ['a.txt', 'b.txt', 'n.txt']]);
+        for (const f of undo.files) assert.equal(fs.readFileSync(path.join(changes, 'bytes', f.was.copy), 'utf8'), { 'a.txt': 'A\n', 'b.txt': 'B\n', 'n.txt': 'n\n' }[f.path]);
+        assert.deepEqual([fs.readFileSync(path.join(cwd, 'a.txt'), 'utf8'), fs.existsSync(path.join(cwd, 'n.txt'))], ['A\n', true]);
+      },
+    });
+  } finally {
+    fs.promises.rename = real;
+  }
+  assert.deepEqual([r.files, r.undo, r.cannot], [2, 2, [{ path: 'b.txt', why: 'ENOSPC: no space left' }]]);
+  assert.deepEqual(state(cwd), { 'a.txt': 'a\n', 'b.txt': 'B\n' });
+  assert.deepEqual(w.rows.map((x) => [x.path, x.restore]), [['n.txt', 'done'], ['a.txt', 'done'], ['b.txt', 'can']]);
+  // Aivenue stopped in the middle: done again, only what is left is done.
+  assert.deepEqual(await restoreAll(changes, cwd, w.rows), { files: 1, undo: 1, cannot: [] });
+  assert.deepEqual(state(cwd), { 'a.txt': 'a\n', 'b.txt': 'b\n' });
+});
+
+test('整個資料夾一列的檔案：這一列還原時只動它代表的那些檔案，刪掉的全部回來', async () => {
+  const { cwd, changes } = project(Object.fromEntries([...Array(230)].map((_, i) => [`data/${i}.txt`, `${i}\n`])));
+  const w = await workflow(cwd, changes, () => {
+    for (let i = 0; i < 210; i++) fs.rmSync(path.join(cwd, 'data', `${i}.txt`));
+    write(cwd, { 'data/229.txt': 'changed\n', ...Object.fromEntries([...Array(205)].map((_, i) => [`data/new${i}.txt`, 'n']))});
+  });
+  assert.deepEqual(w.rows.map((r) => [r.path.replace(/\\/g, '/'), r.status, r.count, r.restore]), [['data/', 'added', 205, 'can'], ['data/229.txt', 'modified', undefined, 'can'], ['data/', 'deleted', 210, 'can']]);
+  const row = w.rows.find((r) => r.status === 'deleted');
+  assert.deepEqual(await C.planRestore(changes, cwd, row), { files: 210, later: [], cannot: [] });
+  await restoreAll(changes, cwd, w.rows, { row });
+  assert.deepEqual([fs.readdirSync(path.join(cwd, 'data')).length, fs.readFileSync(path.join(cwd, 'data/7.txt'), 'utf8'), fs.readFileSync(path.join(cwd, 'data/229.txt'), 'utf8')], [230 + 205, '7\n', 'changed\n']);
+  assert.deepEqual(w.rows.map((r) => r.restore), ['can', 'can', 'done']);
+  // New ones changed since: found by size and time, no copy of each was kept.
+  write(cwd, { 'data/new3.txt': 'mine\n' });
+  assert.deepEqual((await C.planRestore(changes, cwd, w.rows[0])).later, ['data/new3.txt']);
+  await restoreAll(changes, cwd, w.rows, { anyway: ['data/new3.txt'] });
+  assert.equal(fs.readdirSync(path.join(cwd, 'data')).length, 230);
+  await C.undoRestore(changes, cwd, w.rows);
+  assert.equal(fs.readFileSync(path.join(cwd, 'data/new3.txt'), 'utf8'), 'mine\n');
+});
