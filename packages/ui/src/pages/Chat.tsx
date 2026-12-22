@@ -1479,6 +1479,8 @@ export function Chat({ id }: { id?: string }) {
   // A failure is said once: when a turn's error line already gives it whole, the end of the chat does not repeat it (the
   // record line 「工作流失敗」 says the state there; without that line, a note with the word does).
   const failure = run?.status === 'failed' ? run.error?.trim() : undefined;
+  // External actions known to be done.
+  const doneOutside = run?.sideEffects?.filter((e) => !e.unsure).length;
   const failureInTurn = !!run && !!failure && Object.values(run.agents).some((a) => !a.parentId && a.status === 'failed' && !!a.error && a.error.includes(failure));
   const failureLine = items.some((it) => it.type === 'divider' && it.line.tone === 'failed');
 
@@ -1773,7 +1775,7 @@ export function Chat({ id }: { id?: string }) {
                       ` 中斷時有 ${(run.waits ?? []).filter((w) => w.state === 'waiting').length} 個條件在等待：${(run.waits ?? []).filter((w) => w.state === 'waiting').map((w) => w.check.slice(0, 40)).join('、')}。接續時會交給 agent 用同一個 wait_id 繼續等，原本的逾時時間不變。`,
                       ` ${(run.waits ?? []).filter((w) => w.state === 'waiting').length} condition wait(s) were open; continuing hands them to the agents to keep waiting with the same wait_id and deadline.`,
                     )}
-                  {!!run.sideEffects?.length && t(` 已做過的 ${run.sideEffects.length} 個對外動作不會重做。`, ` The ${run.sideEffects.length} external action(s) already done will not be repeated.`)}
+                  {!!doneOutside && t(` 已做過的 ${doneOutside} 個對外動作不會重做。`, ` The ${doneOutside} external action(s) already done will not be repeated.`)}
                   {!!run.interruptedFrom && (
                     <div className="row gap" style={{ marginTop: 8 }}>
                       <button className="btn primary small" onClick={() => hub.call('workflows.resumeInterrupted', { id: run.id }).catch((e) => setError((e as Error).message))}>

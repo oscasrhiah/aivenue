@@ -5043,7 +5043,7 @@ test('停止時還沒回覆或太晚才允許的對外動作也列出；接續�
 });
 
 test('等你核准時 Aivenue 重新啟動：對外動作的卡片還在也按得動，允許後接續的 agent 直接通過，沒按就接回同一張；指令的核准卡和舊版存的卡片收掉；改送新訊息時移到清單', async () => {
-  for (const then of ['allow', 'allowed before', 'wait', 'old', 'message']) {
+  for (const then of ['allow', 'allowed before', 'wait', 'old', 'message', 'edited']) {
     const first = setup();
     const got = {};
     const cli = new AbortController();
@@ -5067,6 +5067,8 @@ test('等你核准時 Aivenue 重新啟動：對外動作的卡片還在也按�
     }
     const saved = structuredClone(first.orch.runs.get(id));
     assert.equal(saved.approvals.length, then === 'allowed before' ? 1 : 2);
+    // A standing permission is said in the conversation.
+    assert.equal(saved.log.filter((l) => l.chat && /^你允許了：.*推送：origin main，下次要求時會直接通過$/.test(l.text)).length, then === 'allowed before' ? 1 : 0);
     if (then === 'old') for (const a of saved.approvals) delete a.external;
     first.orch.d.store.saveNow(saved);
     first.orch.d.store.freeze([]);
@@ -5087,8 +5089,8 @@ test('等你核准時 Aivenue 重新啟動：對外動作的卡片還在也按�
     const run = orch.runs.get(id);
     const push = saved.approvals.find((a) => a.external)?.id;
     assert.deepEqual(run.approvals.map((a) => [a.id, a.abandoned]), push ? [[push, true]] : [], then);
-    if (then === 'message') {
-      const next = await settle(orch, orch.start(withSubs(first.cwd, { continueFrom: id })).id);
+    if (then === 'message' || then === 'edited') {
+      const next = await settle(orch, then === 'message' ? orch.start(withSubs(first.cwd, { continueFrom: id })).id : await orch.editAndResend(id, 'another goal'));
       assert.equal(next.status, 'completed', next.error);
       assert.deepEqual([run.approvals, run.deniedActions.map((d) => [d.kind, d.missed])], [[], [['push', 'unanswered']]]);
       continue;
@@ -5104,7 +5106,7 @@ test('等你核准時 Aivenue 重新啟動：對外動作的卡片還在也按�
   }
 });
 
-test('CLI 放棄等待卻沒有通知：寫明時限的，時限到之前就結束呼叫並告訴 agent 還沒有回覆；沒寫的，過了一分鐘又繼續說話才算不等了；同一個 agent 再問已允許過的動作，不會被告知不要做', async () => {
+test('CLI 放棄等待卻沒有通知：寫明時限的，時限到之前就結束呼叫並告訴 agent 還沒有回覆；沒寫的，過了一分鐘又繼續說話才算不等了；允許晚到、不確定 agent 有沒有收到的，再問時請它先確認有沒有做過，其餘照舊不重做', async () => {
   const ask = async (timeout, body) => {
     const { orch, cwd } = setup({ registry: { get: (id) => ({ ...spec(id), toolTimeoutSec: timeout }) } });
     fakeAgents(orch, {
@@ -5141,11 +5143,20 @@ test('CLI 放棄等待卻沒有通知：寫明時限的，時限到之前就結�
     speaks(a, 61_000);
     assert.match(await orSoon(call), /^No answer from the user yet/);
     assert.deepEqual(run.approvals.map((x) => x.abandoned), [true]);
-    // The answer went to a call nobody read any more: asked again, the agent is not told that it was done.
-    const again = o.callTool(secret, 'confirm_external_action', PUSH);
+    // Allowed while the call was surely read: done, also for the same agent (it may have been moved to another provider since).
+    const push = () => o.callTool(secret, 'confirm_external_action', PUSH);
+    const again = push();
     o.approve(run.id, run.approvals[0].id, 'allow');
     assert.match(await again, /^approved/);
-    assert.match(await o.callTool(secret, 'confirm_external_action', PUSH), /already allowed this[\s\S]*if that answer never reached you, do it now/);
+    assert.match(await push(), /^already done earlier[\s\S]*do not do it again/);
+    // Allowed after more than a minute, the connection still open: nobody can tell whether the CLI still read it.
+    const say = (details) => o.callTool(secret, 'confirm_external_action', { kind: 'comment', target: 'o/r#1', details });
+    const patient = say('Hi');
+    Date.now = () => real() + 61_000;
+    o.approve(run.id, run.approvals[0].id, 'allow');
+    assert.match(await patient.finally(() => (Date.now = real)), /^approved/);
+    assert.match(await say('Hi'), /^The user allowed this at [\s\S]*not known whether it was done[\s\S]*Check first/);
+    assert.match(await say('Hi'), /^already done earlier/, 'that answer was read');
   });
 });
 

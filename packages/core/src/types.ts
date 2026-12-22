@@ -1582,8 +1582,11 @@ export interface WorkflowRun {
   gpuLocks?: { gpus: number[]; agentId: string; since: number }[];
   /** Condition waits in progress (persisted, so a restart resumes them). */
   waits?: ConditionWait[];
-  /** Side-effect actions already done (approved external actions), so a resumed run does not repeat them. */
-  sideEffects?: { kind: string; target: string; details: string; agentId: string; ts: number }[];
+  /**
+   * Side-effect actions already done (approved external actions), so a resumed run does not repeat them. `unsure`: allowed
+   * when the agent's CLI may have given up on the call already, so it is not known whether it was done.
+   */
+  sideEffects?: { kind: string; target: string; details: string; agentId: string; ts: number; unsure?: boolean }[];
   /** The CI diagnosis Aivenue gathered with gh, when the request asked about failing GitHub PR checks (ciDiagnose.ts). */
   ci?: import('./ciDiagnose').CiDiagnosis;
   /** The unresolved PR review comments Aivenue read with gh, when the request asked to address them (prReviews.ts). */

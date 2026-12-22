@@ -72,7 +72,9 @@ function verificationBlock(v: Verification): string {
 }
 
 /** Actions already done in this workflow (or the one it resumes): never done twice. */
-export function doneEffectsBlock(effects: WorkflowRun['sideEffects']): string {
+export function doneEffectsBlock(all: WorkflowRun['sideEffects']): string {
+  // (One it is not sure about: confirm_external_action says so when it is asked for.)
+  const effects = all?.filter((e) => !e.unsure);
   if (!effects?.length) return '';
   return ['', 'ALREADY DONE IN THIS WORKFLOW (do not do these again; they changed something outside this computer):', ...effects.map((e) => `- ${e.kind} ${e.target}: ${e.details.slice(0, 200)}`)].join('\n');
 }

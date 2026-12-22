@@ -635,6 +635,7 @@ export class Orchestrator {
       const old = this.runs.get(config.replaces);
       if (old) {
         old.replacedBy = id;
+        this.closeApprovals(old);
         this.touch(old);
       }
     }
@@ -2099,9 +2100,12 @@ export class Orchestrator {
     const note = message?.trim() || undefined;
     this.removeCard(run, req.id);
     if (decision === 'always') this.allowAlways.set(run.id, (this.allowAlways.get(run.id) ?? new Set()).add(open.always));
-    this.log(run, allow ? L(`你允許了：${req.tool} ${req.summary}`, `You allowed: ${req.tool} ${req.summary}`) : L(`你拒絕了：${req.tool} ${req.summary}`, `You denied: ${req.tool} ${req.summary}`), allow ? 'info' : 'warn');
+    // A permission that stands until it is used is said in the conversation.
+    const late = allow && !!req.abandoned;
+    const said = `${req.tool} ${req.summary}`;
+    this.log(run, late ? L(`你允許了：${said}，下次要求時會直接通過`, `You allowed: ${said}; the next request for it goes through`) : allow ? L(`你允許了：${said}`, `You allowed: ${said}`) : L(`你拒絕了：${said}`, `You denied: ${said}`), allow ? 'info' : 'warn', late);
     for (const c of [...open.calls]) c.end({ allow, message: note });
-    if (allow && req.abandoned) {
+    if (late) {
       const x = req.external;
       if (x) run.config.preApproved = [...(run.config.preApproved ?? []), { ...x, late: { agentId: req.agentId, ts: now(), note } }];
       else this.allowedOnce.set(run.id, (this.allowedOnce.get(run.id) ?? new Set()).add(open.same));
@@ -2175,6 +2179,11 @@ export class Orchestrator {
     return sec > 0 ? sec : undefined;
   }
 
+  /** Whether the CLI may have given up on this call without saying so (many do after 60 s). */
+  private maybeUnread(info: AgentRunInfo, call: ToolCall): boolean {
+    return now() - call.since > (this.toolTimeout(info) ?? 60) * 1000 - 2000;
+  }
+
   /** How long a waiting tool holds one call of this agent: `margin` seconds less than its CLI allows (60 s when not known), at most 4 minutes. */
   private waitMs(info: Pick<AgentRunInfo, 'provider'>, margin = 10): number {
     return Math.max(1, Math.min(240, (this.toolTimeout(info) ?? 60) - margin)) * 1000;
@@ -2200,9 +2209,9 @@ export class Orchestrator {
     // The CLI gave up on this call, or the turn that made it was stopped (a message from the user, a pause): nobody reads
     // its result, so what waits for the agent stays for the next one.
     if (call.gone.aborted) return text;
-    // Nor does the agent read an approval (Claude Code itself does, as JSON) or the result of a call its CLI gave up on
-    // without saying so (many do after 60 s, e.g. when the user took longer to allow it): the next result carries it.
-    if (name === 'approval_prompt' || now() - call.since > (this.toolTimeout(info) ?? 60) * 1000 - 2000) return text;
+    // Nor does the agent read an approval (Claude Code itself does, as JSON), or perhaps the result of a call that took
+    // long (e.g. when the user took longer to allow it): the next result carries it.
+    if (name === 'approval_prompt' || this.maybeUnread(info, call)) return text;
     // Notices about its sub-agents ride along with the parent's next tool result.
     const notes = this.inbox.get(info.id);
     if (notes?.length) {
@@ -2522,16 +2531,20 @@ export class Orchestrator {
         const input = { command: kind, target: String(args.target ?? '').slice(0, 300), details: String(args.details ?? '').slice(0, 4000) };
         // A resumed or repeated turn must not push, publish or comment twice.
         const done = run.sideEffects?.find((e) => e.kind === kind && e.target === input.target && e.details === input.details);
-        const at = done && new Date(done.ts).toISOString();
-        // (The agent that was allowed it asks again: it knows whether it did it, and the answer may have been lost on the way.)
-        if (done && done.agentId === info.id) return `The user already allowed this when you asked at ${at}. If you did it then, do not do it again; if that answer never reached you, do it now, exactly as you described.`;
-        if (done) return `already done earlier in this workflow (${at}): do not do it again.`;
+        if (done) {
+          const at = new Date(done.ts).toISOString();
+          if (!done.unsure) return `already done earlier in this workflow (${at}): do not do it again.`;
+          // (This answer is read: from here on it counts as done.)
+          done.unsure = undefined;
+          this.touch(run);
+          return `The user allowed this at ${at}, but it is not known whether it was done: the CLI may have given up on that call before. Check first; do it only if it was not done, exactly as you described.`;
+        }
         const d = await this.requestApproval(run, info, 'external_action', input, call);
         if (d.gone) return d.message!;
         // (As the user allowed it; once, also when two calls waited for the same answer.)
         const { target, details } = d.allowed ?? input;
         if (d.allow && !run.sideEffects?.some((e) => e.kind === kind && e.target === target && e.details === details)) {
-          (run.sideEffects ??= []).push({ kind, target, details, agentId: info.id, ts: now() });
+          (run.sideEffects ??= []).push({ kind, target, details, agentId: info.id, ts: now(), ...(this.maybeUnread(info, call) ? { unsure: true } : {}) });
           this.touch(run);
         }
         if (!d.allow) {
