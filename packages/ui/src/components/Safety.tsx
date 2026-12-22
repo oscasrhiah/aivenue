@@ -47,6 +47,10 @@ export function useOpensDown(open: boolean, menu: RefObject<HTMLElement | null>,
     // (6 px from its button, 4 px from the edge.)
     setSide({ down, room: `${Math.max(120, Math.floor(down ? below : above) - 10)}px` });
   }, [open, again]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The entry in use had the focus before the list became shorter.
+  useLayoutEffect(() => {
+    if (side.room && menu.current?.contains(document.activeElement)) document.activeElement!.scrollIntoView({ block: 'nearest' });
+  }, [side]); // eslint-disable-line react-hooks/exhaustive-deps
   return side;
 }
 

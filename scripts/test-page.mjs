@@ -942,7 +942,7 @@ test('輸入框的控制項在 440 到 600 px 之間不會互相疊住，頁面�
 
 test('又窄又矮的側欄裡，權限、顧問、流程的選單都不會超出視窗上緣：放不下就在選單裡捲動，第一項看得到也按得到', onPage, async () => {
   const config = { plan: stage, implement: stage, subagents: { enabled: false, allowed: [], maxDepth: 1, maxConcurrent: 2 } };
-  const draft = { ...config, cwd: '/work/app', assignment: { mode: 'manual' }, advisor: { mode: 'cross', provider: 'claude' } };
+  const draft = { ...config, cwd: '/work/app', assignment: { mode: 'manual' }, advisor: { mode: 'cross', provider: 'claude' }, preset: 'c' };
   const p = await open({ vscode: true, runs: [], providers: PROVIDERS, presets: ['a', 'b', 'c'].map((id) => ({ id, name: `Preset ${id}`, config })), settings: { locale: 'en', theme: 'light', accent: '#3156c6', draft } }, { width: 290 });
   await p.width(290, 480);
   for (const button of ['.perm-btn', '.adv-btn', '.wf-btn']) {
@@ -950,6 +950,8 @@ test('又窄又矮的側欄裡，權限、顧問、流程的選單都不會超�
     await p.click(`.wf-pop ${button}`);
     await p.until("document.querySelectorAll('.wf-pop .perm-menu .perm-item').length > 2");
     if (button === '.wf-btn') await p.until("/Preset c/.test(document.querySelector('.flow-menu').textContent)");
+    // The entry the focus is on, whole (its top, when it is higher than the menu).
+    assert.equal(await p.until("(() => { const e = document.activeElement.closest('.perm-item'); if (!e) return; const m = e.closest('.flow-list, .perm-menu').getBoundingClientRect(), r = e.getBoundingClientRect(); return `${r.top >= m.top - 1} ${r.bottom <= m.bottom + 1 || r.height > m.height - 10}`; })()"), 'true true', button);
     // As the wheel or the arrow keys would: the first and the last entry brought into view.
     const seen = "(at) => { const all = [...document.querySelectorAll('.wf-pop .perm-menu .perm-item')]; const e = all.at(at); e.scrollIntoView({ block: 'nearest' }); const r = e.getBoundingClientRect(); return [Math.round(r.top) >= 0, Math.round(r.bottom) <= innerHeight, e.contains(document.elementFromPoint(r.x + r.width / 2, r.y + 12))].join(); }";
     assert.deepEqual([await p.at(`(${seen})(-1)`), await p.at(`(${seen})(0)`)], ['true,true,true', 'true,true,true'], button);
