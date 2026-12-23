@@ -437,6 +437,39 @@ test('「保留」做到一半停下（例如有檔案正被開著、紀錄存�
   fs.rmSync(p.dir, { recursive: true, force: true });
 });
 
+test('專案裡有你自己通往別的資料夾的連結：套用成不成、強制結束後放回原樣，連結都還在；連結後面的檔案不動，agent 的那一份另外放著並寫出位置', async () => {
+  const start = async () => {
+    const p = project({ 'a.txt': 'a\n' });
+    const data = path.join(p.dir, 'elsewhere');
+    write(data, { 'raw.csv': 'raw\n' });
+    linkTo(data, path.join(p.cwd, 'data'));
+    const isLink = () => !!fs.lstatSync(path.join(p.cwd, 'data'), { throwIfNoEntry: false })?.isSymbolicLink();
+    return { ...p, data, isLink, wt: await copyOf(p), left: path.join(p.dir, 'left') };
+  };
+  // Another file cannot be put in place.
+  const a = await start();
+  write(a.wt.path, { 'a.txt': 'agent\n', 'data/out.csv': 'o\n' });
+  const real = fs.promises.rename;
+  fs.promises.rename = (from, to) => (/a\.txt$/.test(to) ? Promise.reject(Object.assign(new Error('EBUSY'), { code: 'EBUSY' })) : real(from, to));
+  try {
+    await assert.rejects(C.applyWorktree(a.wt, undefined, a.left), /a\.txt/);
+  } finally {
+    fs.promises.rename = real;
+  }
+  assert.equal(a.isLink(), true);
+  // All in place but what stands behind the link.
+  const note = await C.applyWorktree(a.wt, undefined, a.left);
+  assert.match(note, /位於連結後面，所以沒有動：data\/out\.csv。agent 的那一份放在/);
+  assert.deepEqual([fs.readFileSync(path.join(a.cwd, 'a.txt'), 'utf8'), a.isLink(), filesIn(a.data), filesIn(a.left)], ['agent\n', true, { 'raw.csv': 'raw\n' }, { 'data/out.csv': 'o\n' }]);
+  // Put back at the next start, by a plan that names the link among the folders made.
+  const b = await start();
+  const stage = path.join(b.cwd, '.aivenue-0123456789ab');
+  write(stage, { '0123456789abcdef': 'o\n', 'plan.json': JSON.stringify({ copy: b.wt.path, steps: [{ path: 'data/out.csv', ready: '0123456789abcdef', size: 2, mtime: 1 }], dirs: ['data'] }) });
+  assert.deepEqual(await C.leftStages(b.wt, b.left), []);
+  assert.deepEqual([b.isLink(), filesIn(b.data), fs.existsSync(stage)], [true, { 'raw.csv': 'raw\n' }, false]);
+  for (const p of [a, b]) fs.rmSync(p.dir, { recursive: true, force: true });
+});
+
 test('Windows：專案裡有通往別的資料夾的連結，agent 改了連結後面的檔案：其他的照樣套用，那些另外放著並寫出來，連結後面的不動', { skip: process.platform !== 'win32' && 'git takes a junction for a folder only on Windows' }, async () => {
   const p = project({ 'app.py': 'one\n' });
   const data = path.join(p.dir, 'data');
@@ -468,7 +501,21 @@ test('agent 把專案裡的連結換成真的資料夾：連結拿掉，新的�
   fs.rmSync(p.dir, { recursive: true, force: true });
 });
 
-test('專案是從連結開啟的（例如 junction）：隔離副本裡的工作資料夾找得到，子資料夾也一樣；路徑很深的檔案也複製得過去', async () => {
+test('從連結開啟的專案（連結下面的子資料夾也一樣）：agent 工作的資料夾一定在副本裡，不會是你的專案；路徑很深的檔案也複製得過去', async () => {
+  // (Three folders down, with the link at the top: worked out from the two paths, the folder in the copy was the project itself.)
+  const q = project({ 'a.txt': 'a\n', 'pkg/b.txt': 'b\n' });
+  const app = path.join(q.dir, 'Documents', 'GitHub', 'app');
+  fs.mkdirSync(path.dirname(app), { recursive: true });
+  fs.renameSync(q.cwd, app);
+  linkTo(app, path.join(q.dir, 'via'));
+  const at = [];
+  for (const [n, [folder, has]] of [[path.join(q.dir, 'via'), 'a.txt'], [path.join(q.dir, 'via', 'pkg'), 'b.txt'], [app, 'a.txt'], [path.join(app, 'pkg'), 'b.txt']].entries()) {
+    const wt = await C.createWorktree(folder, path.join(q.dir, 'home'), `q${n}`);
+    at.push([path.relative(wt.path, wt.cwd), fs.existsSync(path.join(wt.cwd, has))]);
+  }
+  assert.deepEqual(at, [['', true], ['pkg', true], ['', true], ['pkg', true]]);
+  fs.rmSync(q.dir, { recursive: true, force: true });
+
   const deep = Array(process.platform === 'win32' ? Math.ceil((235 - os.tmpdir().length) / 21) : 3).fill('twenty-letters-here').join('/');
   const p = project({ 'a.txt': 'a\n', 'packages/app/b.txt': 'b\n' }, { 'core.longpaths': 'true' });
   write(p.cwd, { [`${deep}/c.txt`]: 'c\n' });

@@ -391,7 +391,8 @@ async function putBack(repo: string, stage: string, plan: Plan, left: string): P
   };
   // The other way round: what came goes, with the folders made for it (the empty ones), and what went comes back.
   for (const s of plan.steps.filter((x) => x.ready).reverse()) await back(s);
-  for (const d of [...plan.dirs].reverse()) await fsp.rmdir(path.join(repo, d)).catch(() => undefined);
+  // (Folders only: on Windows this would also remove a link of the user's own, whatever is behind it.)
+  for (const d of [...plan.dirs].reverse()) if ((await lstat(path.join(repo, d)))?.isDirectory()) await fsp.rmdir(path.join(repo, d)).catch(() => undefined);
   for (const s of plan.steps.filter((x) => !x.ready).reverse()) await back(s);
   return not.sort();
 }
