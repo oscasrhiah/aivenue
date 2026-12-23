@@ -86,11 +86,12 @@ const databaseOf = (p: string) => /^(.+)-(?:wal|shm|journal)$/.exec(p)?.[1];
  * applied and the files are named. Git's index is left alone, and everything is made ready beside the project's files
  * first: one that cannot be replaced (another program has it open) has all the others put back.
  *
- * `first` is called right before the first file is touched, `done` the moment the changes are there, before the copy
+ * `first` is called right before the first file is touched, and says which files it keeps as they are now, for 還原: the
+ * others are kept in `left`. `done` is called the moment the changes are there, before the copy
  * goes: what became of the copy is to be on record by then (`kept`: files of the agents that did not go over the user's
  * own). `left`: where files go that stay out of the project.
  */
-export async function applyChanges(wt: Worktree, done?: (note: string, kept: string[]) => void | Promise<void>, left = `${wt.path}-files`, first?: () => Promise<void>): Promise<string> {
+export async function applyChanges(wt: Worktree, done?: (note: string, kept: string[]) => void | Promise<void>, left = `${wt.path}-files`, first?: () => Promise<Set<string> | undefined>): Promise<string> {
   const eol = await readyToStore(wt);
   const staged = await stageAll(wt, eol, left);
   const raw = await git(wt.path, [...eol, 'diff', '--cached', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-ext-diff', wt.baseCommit]);
@@ -107,39 +108,47 @@ export async function applyChanges(wt: Worktree, done?: (note: string, kept: str
       // (Git, and whoever asks it for the project's files, does not see this folder.)
       await fsp.writeFile(path.join(stage, '.gitignore'), '*\n');
       await writePlan(stage, { copy: wt.path, steps: [], dirs: [] });
-      const { steps, kept } = await prepare(wt, eol, files, stage);
+      const { steps, kept, beyond } = await prepare(wt, eol, files, stage);
       const brought = await prepareExtra(wt, extra, stage, steps, kept);
       steps.sort((a, b) => (a.path < b.path ? -1 : 1));
       kept.sort();
       // Everything that can fail comes before the project is touched. What stays out is kept beside…
-      await copyAside(wt.path, [...kept, ...staged.submodules, ...staged.trees], left);
+      const gone = new Set(files.filter((c) => c.is === NONE).map((c) => c.path));
+      const there = beyond.filter((p) => !gone.has(p));
+      await copyAside(wt.path, [...kept, ...there, ...staged.submodules, ...staged.trees], left);
       // …and so is what stands outside the working folder: 還原 does not reach it, and git knows only what was committed.
       const top = path.relative(wt.path, wt.cwd).split(path.sep).filter(Boolean).join('/');
-      const outside = top ? steps.filter((s) => !s.path.startsWith(`${top}/`)) : [];
+      const isOutside = (s: Step) => !!top && !s.path.startsWith(`${top}/`);
+      const outside = steps.filter(isOutside);
       const was = path.join(left, 'project-before');
       await copyAside(wt.repo, outside.filter((s) => s.mine).map((s) => s.path), was);
       const tracked = new Set((await git(wt.repo, ['ls-files', '-z'])).split('\0'));
-      const lost = steps.filter((s) => !s.ready && !tracked.has(s.path) && !outside.includes(s)).map((s) => s.path);
-      await first?.();
+      // (Too big, or too many: 還原 could not bring these back.)
+      const safe = first && (await first());
+      const unkept = new Set(first ? steps.filter((s) => s.mine && !isOutside(s) && !safe?.has(s.path)).map((s) => s.path) : []);
+      await copyAside(wt.repo, [...unkept], was);
+      const lost = steps.filter((s) => !s.ready && !tracked.has(s.path) && !isOutside(s) && !unkept.has(s.path)).map((s) => s.path);
       // (What goes goes first: a file may take the place of a folder.)
       await swap(wt, stage, [...steps.filter((s) => !s.ready), ...steps.filter((s) => s.ready)], left);
       // The changes are in the user's project now; a copy that can't be removed yet must not make this look failed.
-      const aside = [...kept, ...staged.submodules, ...staged.trees, ...staged.opened];
-      const note = !steps.length && !aside.length && !staged.links.length
+      const aside = [...kept, ...there, ...staged.submodules, ...staged.trees, ...staged.opened];
+      const note = !steps.length && !aside.length && !beyond.length && !staged.links.length
         ? L('沒有需要套用的變更', 'Nothing to apply')
         : [
             steps.length ? L('已套用到你的專案（尚未 commit，可在 git 中檢視差異）', 'Applied to your project (uncommitted; review the diff in git)') : L('專案裡沒有檔案需要改', 'No file of your project had to be changed'),
             brought.length && L(`被 .gitignore 排除、git 看不到的 ${brought.length} 個檔案也帶過來了：${named(brought)}`, `${brought.length} file(s) that .gitignore leaves out, which git does not show, came along: ${named(brought)}`),
             lost.length && L(`你還沒加進 git 的檔案也刪除了：${named(lost)}。用「全部還原」拿得回來`, `Files of yours that are not in git were deleted too: ${named(lost)}. "Restore all" brings them back`),
             outside.length && L(`工作資料夾外面的 ${outside.length} 個檔案也改了，不在這份清單裡，「還原」不會動到：${named(outside.map((s) => s.path))}`, `${outside.length} file(s) outside the working folder changed too; they are not in this list, and restoring leaves them alone: ${named(outside.map((s) => s.path))}`),
-            outside.some((s) => s.mine) && L(`它們原本的內容放在 ${was}，刪除這段對話時一起刪除`, `What they held before is in ${was} until this chat is deleted`),
+            unkept.size && L(`有 ${unkept.size} 個檔案太大或太多，「還原」拿不回來：${named([...unkept])}`, `${unkept.size} file(s) are too big or too many for "Restore" to bring back: ${named([...unkept])}`),
+            (unkept.size || outside.some((s) => s.mine)) && L(`它們原本的內容放在 ${was}，刪除這段對話時一起刪除`, `What they held before is in ${was} until this chat is deleted`),
             kept.length && L(`被 .gitignore 排除的這些檔案，你的專案在那裡已經有自己的，所以沒有蓋掉：${named(kept)}`, `Of the files .gitignore leaves out, your project has its own in the place of these, so they were not replaced: ${named(kept)}`),
+            beyond.length && L(`這些檔案在你的專案裡位於連結後面，所以沒有動：${named(beyond)}`, `In your project these files lie behind a link to another folder, so they are as they were: ${named(beyond)}`),
             ...leftNote(staged, caches),
             aside.length && L(`agent 的那一份放在 ${left}，刪除這段對話時一起刪除`, `What the agents had there is in ${left} until this chat is deleted`),
           ]
             .filter(Boolean)
             .join(L('。', '. '));
-      await done?.(note, kept);
+      await done?.(note, [...kept, ...beyond]);
       return note;
     } finally {
       await dropStage(stage, wt.path);
@@ -154,10 +163,23 @@ export async function applyWorktree(...a: Parameters<typeof applyChanges>): Prom
   return said;
 }
 
-/** Looks at every changed file, and makes ready in `stage` what is to stand in the project. Changes nothing there. `kept`: those that stay out of it. */
-async function prepare(wt: Worktree, eol: string[], files: Changed[], stage: string): Promise<{ steps: Step[]; kept: string[] }> {
+/**
+ * Looks at every changed file, and makes ready in `stage` what is to stand in the project. Changes nothing there. What
+ * stays out of it: `kept`, where the user has a file of their own; `beyond`, behind a link of the user's own (on Windows
+ * git takes a junction for a folder, so the copy has those files), which nothing is written through.
+ */
+async function prepare(wt: Worktree, eol: string[], files: Changed[], stage: string): Promise<{ steps: Step[]; kept: string[]; beyond: string[] }> {
   const steps: Step[] = [];
   const kept: string[] = [];
+  const beyond: string[] = [];
+  const isLink = new Map<string, Promise<boolean>>();
+  const behindLink = async (p: string) => {
+    for (const d of above(p)) {
+      if (!isLink.has(d)) isLink.set(d, lstat(path.join(wt.repo, d)).then((st) => !!st?.isSymbolicLink()));
+      if (await isLink.get(d)) return true;
+    }
+    return false;
+  };
   const clash: string[] = [];
   // (Looked at before anything is read: one saved after that is seen as changed when its turn comes, see swap.)
   const stats = new Map<string, fs.Stats | undefined>();
@@ -175,6 +197,7 @@ async function prepare(wt: Worktree, eol: string[], files: Changed[], stage: str
   // (Renamed in upper or lower case only: what stands there under the new name is the old one, which goes.)
   const goes = new Set(files.filter((c) => c.is === NONE).map((c) => key(c.path)));
   await each(files, async (c) => {
+    if (await behindLink(c.path)) return void beyond.push(c.path);
     const [to, from] = [path.join(wt.repo, c.path), path.join(wt.path, c.path)];
     const [mine, theirs] = [stats.get(c.path), c.is === NONE ? undefined : await lstat(from)];
     let old: Buffer | undefined;
@@ -224,7 +247,7 @@ async function prepare(wt: Worktree, eol: string[], files: Changed[], stage: str
   });
   if (clash.length)
     throw new Error(L(`這段時間你也改了同樣的地方，所以沒有套用，專案裡的檔案都沒有動：${named(clash.sort())}。可以按「保留為 git 分支」，再自己合併。`, `You changed the same places meanwhile, so nothing was applied and no file of your project was touched: ${named(clash.sort())}. You can press "Keep as a git branch" and merge it yourself.`));
-  return { steps, kept };
+  return { steps, kept, beyond: beyond.sort() };
 }
 
 /**
@@ -348,8 +371,8 @@ async function putBack(repo: string, stage: string, plan: Plan, left: string): P
     const aside = path.join(stage, s.aside ?? '-');
     const [waits, had, now] = [s.ready && (await lstat(path.join(stage, s.ready))), await lstat(aside), await lstat(abs)];
     const lock = async () => void (s.locked && (await fsp.chmod(abs, 0o444).catch(() => undefined)));
-    // Not come to: what stands there is the user's.
-    if (s.ready ? waits && (now || !had) : !had) return lock();
+    // Not come to, or put back already (Aivenue was ended then, too): what stands there is the user's.
+    if (s.aside ? !had || (waits && now) : waits) return lock();
     try {
       if (now && (!s.ready || now.size !== s.size || now.mtimeMs !== s.mtime)) throw new Error('changed since');
       if (had) {
@@ -370,6 +393,9 @@ async function putBack(repo: string, stage: string, plan: Plan, left: string): P
   for (const s of plan.steps.filter((x) => !x.ready).reverse()) await back(s);
   return not.sort();
 }
+
+/** Whether a copy is being applied in this project, or was as Aivenue ended. */
+export const hasStages = async (repo: string): Promise<boolean> => (await fsp.readdir(repo).catch(() => [])).some((f) => STAGE.test(f));
 
 /**
  * Aivenue was ended while this copy was being applied: the project gets back what it had. Undefined: nothing of the kind

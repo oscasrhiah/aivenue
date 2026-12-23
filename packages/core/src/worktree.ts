@@ -17,6 +17,8 @@ const NO_HOOKS = path.join(os.tmpdir(), `aivenue-no-hooks-${randomBytes(8).toStr
  */
 export function safeGit(cwd: string, args: string[], opts: { timeoutMs?: number; input?: string; env?: Record<string, string>; encoding?: BufferEncoding } = {}): Promise<CaptureResult> {
   const harden = ['-c', 'core.fsmonitor=false', '-c', `core.hooksPath=${NO_HOOKS}`, '-c', 'diff.external=', '-c', 'core.pager=cat', '--no-pager'];
+  // (An isolated copy stands deeper than its project: a path that is fine there may be too long for git here.)
+  if (process.platform === 'win32') harden.unshift('-c', 'core.longpaths=true');
   return capture('git', [...harden, ...args], { cwd, timeoutMs: opts.timeoutMs ?? 120000, input: opts.input, encoding: opts.encoding, env: { GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', ...opts.env } });
 }
 
@@ -188,7 +190,8 @@ export async function createWorktree(cwd: string, dataDir: string, runId: string
     await git(wtPath, [...eol, 'add', '-A']);
     await commit(wtPath, 'Aivenue: starting point');
     const baseCommit = await git(wtPath, ['rev-parse', 'HEAD']);
-    const rel = path.relative(repo, path.resolve(cwd));
+    // (Asked of git: the folder may be opened through a link, and `repo` is the real one.)
+    const rel = await git(cwd, ['rev-parse', '--show-prefix']);
     return { cwd: path.join(wtPath, rel), path: wtPath, branch, baseCommit, repo, filters: await filtersOf(wtPath, repo) };
   } catch (e) {
     if (!taken) await removeWorktree({ repo, path: wtPath, branch }).catch(() => undefined);
@@ -390,9 +393,17 @@ export async function changedSubmodules(wt: Pick<Worktree, 'path' | 'baseCommit'
     const dir = path.join(wt.path, p);
     // (Asked there, with its own line ends and filters: with the project's, one only fetched can look changed.)
     const same = (await git(dir, ['rev-parse', '--verify', 'HEAD']).catch(() => '')) === began.get(p);
-    if (!same || (await git(dir, [...(await lineEnds(dir)), ...(await noFilters(dir)), 'status', '--porcelain', '--ignore-submodules=dirty']))) out.push(p);
+    if (!same || (await isTouched(dir))) out.push(p);
   }
   return out;
+}
+
+/** Whether something in this submodule is not as it was committed, also in the ones inside it. (Each is asked by itself: so no program that one of them names is run.) */
+async function isTouched(dir: string): Promise<boolean> {
+  if (await git(dir, [...(await lineEnds(dir)), ...(await noFilters(dir)), 'status', '--porcelain', '--ignore-submodules=dirty'])) return true;
+  const inner = (await git(dir, ['ls-files', '-s', '-z'])).split('\0').flatMap((l) => (l.startsWith('160000 ') ? [path.join(dir, l.slice(l.indexOf('\t') + 1))] : []));
+  for (const d of inner) if (fs.existsSync(path.join(d, '.git')) && (await isTouched(d))) return true;
+  return false;
 }
 
 /** Copies files (or folders) from `from` to `to`. */
@@ -446,7 +457,8 @@ export async function keepWorktree(wt: Worktree, done?: (note: string, branch: s
   await git(wt.path, ['update-ref', `refs/heads/${branch}`, 'HEAD']);
   const { extra, caches } = await extraFiles(wt, staged.trees);
   const aside = [...extra, ...staged.submodules, ...staged.trees];
-  await moveAway(wt, aside, left);
+  // (Copied: until it is on record that the result was kept, the copy holds all of it.)
+  await copyAside(wt.path, aside, left);
   // The result is on its branch now; a folder that can't be removed yet must not make this look failed.
   const note = [
     L(`已保留在分支 ${branch}，可以用 git merge 或 cherry-pick 取用`, `Kept on branch ${branch}; merge or cherry-pick it with git`),

@@ -108,7 +108,7 @@ import { CliPool } from './cliPool';
 import { agentLabel, agentResult, allNotes, contextBlock, formatTranscript, oneLine, overview, sharingOf, HANDOFF_NOTE, TRANSCRIPT_PAGE, roleName, conversationLog, logPage } from './context';
 import { agentsList, ANSWERS_PER_RUN, askable, describe, findAgent, mailBlock, MESSAGE_CHARS, MESSAGES_PER_AGENT, reachable, relation } from './agentMessages';
 import { codexCalls, codexContext, compactCodexThread, estimateTokens, opencodeModel } from './agentContext';
-import { applyChanges, leftStages } from './applyCopy';
+import { applyChanges, hasStages, leftStages } from './applyCopy';
 import { createWorktree, fromKept, gitStamp, isCopy, keepWorktree, keptApart, lineEnds, nextCopy, noFilters, removeFolder, removeLeftCopies, removeWorktree, safeGit } from './worktree';
 import { deleteNulFile, isNulFile } from './nulFiles';
 import * as P from './prompts';
@@ -617,6 +617,8 @@ export class Orchestrator {
     // Stopped by the user as Aivenue closed: what the end of a workflow does for its processes was not done.
     for (const r of this.runs.values()) if (r.status === 'cancelled' && r.stopAsked) this.endRunResources(r);
     setImmediate(() => void this.checkTakenPids());
+    // Ended in the middle of 套用: the project gets back what it had, before anybody works in it.
+    for (const r of this.runs.values()) if (r.worktree?.state === 'active') void this.putBackCut(r).catch(() => undefined);
     // After those that go on by themselves have (hub.ts): the others stay cut off, and list what they had changed.
     setTimeout(() => {
       void this.endCutOff().catch(() => undefined);
@@ -2413,6 +2415,7 @@ export class Orchestrator {
     const wt = run?.worktree;
     if (run && wt?.state === 'active') {
       await this.closeClis(run);
+      await this.putBackCut(run);
       await removeWorktree(wt);
     }
     return removeLeftCopies(this.d.dataDir, id, { cwd: wt?.origCwd ?? run?.config.cwd, known: wt?.path });
@@ -2424,7 +2427,7 @@ export class Orchestrator {
     for (const run of [...this.runs.values()]) {
       const wt = run.worktree;
       if (!wt || this.executions.has(run.id) || this.copyBusy.has(run.id)) continue;
-      if (wt.state === 'active') await this.putBackHalf(run);
+      if (wt.state === 'active') await this.putBackCut(run);
       if (wt.state === 'applied') await leftStages(wt);
       // (`at`: the user dealt with it. Without, it was found not to be whole, and may hold work.)
       if (wt.at && fs.existsSync(wt.path)) await (wt.state === 'kept' ? removeFolder(wt) : removeWorktree(wt));
@@ -4003,6 +4006,12 @@ export class Orchestrator {
   /** …and for files of its isolated copy that neither the project nor git could take: deleted with the conversation. */
   private leftDir = (run: WorkflowRun) => path.join(this.d.store.dirOf(run.id), 'left-in-copy', path.basename(run.worktree!.path));
 
+  /** putBackHalf, where there is something to put back: nobody starts to work in the project meanwhile. */
+  private async putBackCut(run: WorkflowRun): Promise<void> {
+    const wt = run.worktree!;
+    if (await hasStages(wt.repo)) await this.changing(wt.origCwd, () => this.putBackHalf(run));
+  }
+
   /** Aivenue was ended while the copy of this run was being applied: the project gets back what it had. */
   private async putBackHalf(run: WorkflowRun): Promise<void> {
     const not = await leftStages(run.worktree!, this.leftDir(run)).catch(() => undefined);
@@ -4047,7 +4056,11 @@ export class Orchestrator {
     const files = await copyChanges(wt, dir).then((all) => all.flatMap((f) => (f.from ? [f.from, f.path] : [f.path])).filter((p) => p.startsWith(below)), () => undefined);
     let after: ((rows: OutputFile[]) => Promise<void>) | undefined;
     // (Not kept: it is applied all the same, only without 還原.)
-    const before = async () => void (after = files && (await aroundApply(dir, cwd, [...new Set(files)].map((p) => p.slice(below.length))).catch(() => undefined)));
+    const before = async () => {
+      const got = files && (await aroundApply(dir, cwd, [...new Set(files)].map((p) => p.slice(below.length))).catch(() => undefined));
+      after = got?.after;
+      return got && new Set(got.kept.map((p) => below + p));
+    };
     return applyChanges(wt, async (note, kept) => {
       // (There stands the user's own file, which the agents did not change.)
       const own = new Set(kept);

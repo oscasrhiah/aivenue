@@ -11130,10 +11130,11 @@ test('保留的分支合併之後再接續：從專案現在的樣子做起，�
   }
 });
 
-test('套用到一半關閉 Aivenue：等它做完才結束；被強制結束的，下次啟動把專案放回原來的樣子並在對話裡說明', async () => {
+test('套用到一半關閉 Aivenue：等它做完才結束；被強制結束的，下次一啟動就把專案放回原來的樣子並在對話裡說明，馬上送訊息或刪除對話也一樣', async () => {
   const s = setup();
   gitProject(s.cwd);
-  fakeAgents(s.orch, { executor: [async (o, secret, a) => (fs.writeFileSync(path.join(a.cwd, 'a.txt'), 'agent'), await writesOne(o, secret, a))] });
+  const both = { executor: [async (o, secret, a) => (fs.writeFileSync(path.join(a.cwd, 'a.txt'), 'agent'), await writesOne(o, secret, a))] };
+  fakeAgents(s.orch, both);
   const run = async () => finished(s.orch, s.orch.start(config(s.cwd, { ...withoutPlan, isolation: 'worktree' })).id);
   const [killed, closed] = [await run(), await run()];
   const texts = () => ['a.txt', 'one.txt'].map((f) => fs.existsSync(path.join(s.cwd, f)) && fs.readFileSync(path.join(s.cwd, f), 'utf8'));
@@ -11149,23 +11150,45 @@ test('套用到一半關閉 Aivenue：等它做完才結束；被強制結束的
   // Ended with one of the two files in place.
   const nfs = createRequire(import.meta.url)('node:fs');
   const real = nfs.promises.rename;
-  let half;
-  const reached = new Promise((res) => (half = res));
-  nfs.promises.rename = (from, to) => (String(to).endsWith('one.txt') ? (half(), new Promise(() => {})) : real(from, to));
-  try {
-    void second.worktreeAction(killed.id, 'apply');
-    await reached;
-  } finally {
-    nfs.promises.rename = real;
+  for (const then of ['nothing', 'a message', 'deleted']) {
+    fakeAgents(second, both);
+    const r = then === 'nothing' ? killed : await finished(second, second.start(config(s.cwd, { ...withoutPlan, isolation: 'worktree' })).id);
+    // (The system frees the lock of a program that was ended; this one goes on living here.)
+    second.changing = (_cwd, fn) => fn();
+    let half;
+    let gone;
+    let cut;
+    const reached = new Promise((res) => (half = res));
+    nfs.promises.rename = (from, to) => (String(to).endsWith('one.txt') ? (half(), new Promise((_, rej) => (gone = rej))) : real(from, to));
+    try {
+      cut = second.worktreeAction(r.id, 'apply').catch((e) => e);
+      await Promise.race([reached, cut.then((e) => assert.fail(String(e)))]);
+    } finally {
+      nfs.promises.rename = real;
+    }
+    assert.deepEqual(texts(), ['agent', false], then);
+    second.d.store.freeze([]);
+    const { orch } = setup({ dir: s.dir });
+    second.d.store.frozen = false;
+    // (The page is not there sooner.)
+    await new Promise((res) => setTimeout(res, 50));
+    if (then === 'a message') {
+      let saw;
+      fakeAgents(orch, { executor: [async (o, secret, a) => ((saw = texts()), fs.writeFileSync(path.join(a.cwd, 'two.txt'), '2'), void (await o.callTool(secret, 'submit_work', { summary: 'done' })))] });
+      const next = await finished(orch, orch.start(config(s.cwd, withoutPlan)).id);
+      assert.deepEqual([saw, next.outputs.map((o) => o.path)], [['a', false], ['two.txt']]);
+    } else if (then === 'deleted') await orch.delete(r.id);
+    else {
+      await orch.sweep();
+      const again = orch.runs.get(r.id);
+      assert.equal(again.worktree.state, 'active');
+      assert.match(again.log.at(-1).text, /專案裡的檔案已經放回原來的樣子/);
+    }
+    assert.deepEqual([texts(), fs.readdirSync(s.cwd).filter((f) => f.startsWith('.aivenue'))], [['a', false], []], then);
+    // (Here the one that was cut off still stands in line for this project.)
+    gone(new Error('gone'));
+    await cut;
   }
-  assert.deepEqual(texts(), ['agent', false]);
-  second.d.store.freeze([]);
-  const { orch } = setup({ dir: s.dir });
-  await orch.sweep();
-  const again = orch.runs.get(killed.id);
-  assert.deepEqual([texts(), again.worktree.state], [['a', false], 'active']);
-  assert.match(again.log.at(-1).text, /專案裡的檔案已經放回原來的樣子/);
-  assert.deepEqual(fs.readdirSync(s.cwd).filter((f) => f.startsWith('.aivenue')), []);
 });
 
 test('桌面版和 VS Code 的 Aivenue 輪流改同一個資料夾的檔案：一邊正在套用或還原時，另一邊等它做完才動', { skip: process.platform === 'darwin' && 'there is no such lock on macOS' }, async () => {

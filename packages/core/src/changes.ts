@@ -890,13 +890,13 @@ export function recheck(dir: string, cwd: string, rows: OutputFile[]): Promise<b
 
 /**
  * An isolated copy is about to be applied: keeps the project's files it will change as they are before (`files`: their
- * paths in `cwd`). The function returned keeps them as they are after it: from then on that is what the message
- * changed, and 還原 brings the project back to how it was before the copy was applied.
+ * paths in `cwd`); `kept` are those it could. `after` keeps them as they are after it: from then on that is what the
+ * message changed, and 還原 brings the project back to how it was before the copy was applied.
  */
-export async function aroundApply(dir: string, cwd: string, files: string[]): Promise<(rows: OutputFile[]) => Promise<void>> {
+export async function aroundApply(dir: string, cwd: string, files: string[]): Promise<{ kept: string[]; after: (rows: OutputFile[]) => Promise<void> }> {
   const was = await inTurn(dir, () => keepFiles(dir, cwd, files, { bytes: MAX_KEPT, files: MAX_FILES }));
   const dirs = [...new Set(files.flatMap(above))].filter((d) => !fs.statSync(path.join(cwd, d), { throwIfNoEntry: false })?.isDirectory());
-  return (rows) =>
+  const after = (rows: OutputFile[]) =>
     inTurn(dir, async () => {
       const is = await keepFiles(dir, cwd, files, { bytes: MAX_KEPT, files: MAX_FILES });
       const changes: Change[] = [];
@@ -909,4 +909,5 @@ export async function aroundApply(dir: string, cwd: string, files: string[]): Pr
       markRows(rows, changes);
       await trim(dir);
     });
+  return { kept: files.filter((p) => !was.left[p]), after };
 }

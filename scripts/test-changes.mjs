@@ -10,7 +10,7 @@ import { test } from './lib/test-shard.mjs';
 
 // What a workflow changed, line by line (packages/core/src/changes.ts), with the real git on throwaway repositories.
 const bundled = await build({
-  stdin: { contents: `export * from './packages/core/src/changes'; export { applyWorktree, leftStages } from './packages/core/src/applyCopy'; export { createWorktree, gitStamp, keepWorktree, noFilters } from './packages/core/src/worktree'; export { diffSnapshots, snapshot } from './packages/core/src/outputs'; export { diffRows } from './packages/ui/src/diffRows';`, resolveDir: process.cwd() },
+  stdin: { contents: `export * from './packages/core/src/changes'; export { applyWorktree, leftStages } from './packages/core/src/applyCopy'; export { changedSubmodules, createWorktree, gitStamp, keepWorktree, noFilters } from './packages/core/src/worktree'; export { diffSnapshots, snapshot } from './packages/core/src/outputs'; export { diffRows } from './packages/ui/src/diffRows';`, resolveDir: process.cwd() },
   bundle: true,
   platform: 'node',
   format: 'cjs',
@@ -381,6 +381,15 @@ test('套用到一半 Aivenue 被強制結束：之後把專案放回原來的�
     // (Its own folder is in nobody's list meanwhile.)
     assert.deepEqual([[...C.snapshot(cwd).files.keys()].filter((f) => f.startsWith('.aivenue')), git(cwd, 'status', '--porcelain').includes('.aivenue')], [[], false]);
     if (touched) fs.appendFileSync(path.join(cwd, 'b.txt'), 'written after that\n');
+    else {
+      // (Ended once more while it was putting these back: what is back already is not said to have been changed.)
+      let came;
+      const there = new Promise((res) => (came = res));
+      fs.promises.rename = (from, to) => (String(to).endsWith('todo.md') ? (came(), new Promise(() => {})) : real(from, to));
+      void C.leftStages(wt, left);
+      await there;
+      fs.promises.rename = real;
+    }
     assert.deepEqual(await C.leftStages(wt, left), touched ? ['b.txt'] : []);
     if (touched) {
       assert.deepEqual([fs.readFileSync(path.join(cwd, 'b.txt'), 'utf8'), fs.readFileSync(path.join(left, 'b.txt'), 'utf8')], ['b\nagent\nwritten after that\n', 'b\n']);
@@ -396,6 +405,86 @@ test('套用到一半 Aivenue 被強制結束：之後把專案放回原來的�
     assert.deepEqual(filesIn(cwd), { 'a.txt': 'a\nmine\nagent\n', 'b.txt': 'b\nagent\n', 'new/deep/d.txt': 'd\n' });
     fs.rmSync(p.dir, { recursive: true, force: true });
   }
+});
+
+test('「還原」留不住的檔案（太大或太多）：套用前先把原本的內容另外放著，寫出位置，不會說「全部還原」拿得回來', async () => {
+  const p = project({ 'a.txt': 'a\n' });
+  write(p.cwd, { 'data.csv': 'hours of mine\n', 'days.csv': 'mine too\n', 'small.csv': 's\n' });
+  const wt = await copyOf(p);
+  for (const f of ['data.csv', 'small.csv']) fs.rmSync(path.join(wt.path, f));
+  write(wt.path, { 'days.csv': 'the agent wrote this\n' });
+  const left = path.join(p.dir, 'left');
+  const note = await C.applyWorktree(wt, undefined, left, async () => new Set(['small.csv']));
+  assert.match(note, /你還沒加進 git 的檔案也刪除了：small\.csv。用「全部還原」拿得回來/);
+  assert.match(note, /有 2 個檔案太大或太多，「還原」拿不回來：data\.csv、days\.csv。它們原本的內容放在 [^。]*project-before/);
+  assert.deepEqual(filesIn(path.join(left, 'project-before')), { 'data.csv': 'hours of mine\n', 'days.csv': 'mine too\n' });
+  assert.deepEqual(filesIn(p.cwd), { 'a.txt': 'a\n', 'days.csv': 'the agent wrote this\n' });
+  // Which those are: nothing over 200 MB is kept.
+  fs.writeFileSync(path.join(p.cwd, 'huge.bin'), '');
+  fs.truncateSync(path.join(p.cwd, 'huge.bin'), 201 * 1024 * 1024);
+  assert.deepEqual((await C.aroundApply(path.join(p.dir, 'changes'), p.cwd, ['a.txt', 'huge.bin', 'not-there.txt'])).kept, ['a.txt', 'not-there.txt']);
+  fs.rmSync(p.dir, { recursive: true, force: true });
+});
+
+test('「保留」做到一半停下（例如有檔案正被開著、紀錄存不進去）：成果還整份在副本裡，改按「套用」全部都會帶過來', async () => {
+  const p = project({ 'a.txt': 'a\n', '.gitignore': 'build/\n' });
+  const wt = await copyOf(p);
+  write(wt.path, { 'a.txt': 'agent\n', 'build/model.bin': 'weights\n', 'build/report.csv': 'r\n' });
+  const left = path.join(p.dir, 'left');
+  await assert.rejects(C.keepWorktree(wt, () => { throw new Error('ENOSPC'); }, left), /ENOSPC/);
+  assert.match(await C.applyWorktree(wt, undefined, left), /2 個檔案也帶過來了：build\/model\.bin、build\/report\.csv/);
+  assert.deepEqual(filesIn(p.cwd), { '.gitignore': 'build/\n', 'a.txt': 'agent\n', 'build/model.bin': 'weights\n', 'build/report.csv': 'r\n' });
+  fs.rmSync(p.dir, { recursive: true, force: true });
+});
+
+test('Windows：專案裡有通往別的資料夾的連結，agent 改了連結後面的檔案：其他的照樣套用，那些另外放著並寫出來，連結後面的不動', { skip: process.platform !== 'win32' && 'git takes a junction for a folder only on Windows' }, async () => {
+  const p = project({ 'app.py': 'one\n' });
+  const data = path.join(p.dir, 'data');
+  write(data, { 'clean.csv': 'mine\n', 'old.csv': 'o\n' });
+  fs.symlinkSync(data, path.join(p.cwd, 'data'), 'junction');
+  const wt = await copyOf(p);
+  write(wt.path, { 'app.py': 'two\n', 'data/clean.csv': 'agent\n', 'data/new.csv': 'n\n' });
+  fs.rmSync(path.join(wt.path, 'data/old.csv'));
+  const left = path.join(p.dir, 'left');
+  let kept;
+  const note = await C.applyWorktree(wt, (_note, k) => void (kept = k), left);
+  assert.match(note, /已套用到你的專案.*位於連結後面，所以沒有動：data\/clean\.csv、data\/new\.csv、data\/old\.csv。agent 的那一份放在/);
+  assert.deepEqual([fs.readFileSync(path.join(p.cwd, 'app.py'), 'utf8'), filesIn(data), filesIn(left), kept], ['two\n', { 'clean.csv': 'mine\n', 'old.csv': 'o\n' }, { 'data/clean.csv': 'agent\n', 'data/new.csv': 'n\n' }, ['data/clean.csv', 'data/new.csv', 'data/old.csv']]);
+  fs.rmSync(p.dir, { recursive: true, force: true });
+});
+
+test('專案是從連結開啟的（例如 junction）：隔離副本裡的工作資料夾找得到，子資料夾也一樣；路徑很深的檔案也複製得過去', async () => {
+  const deep = Array(process.platform === 'win32' ? Math.ceil((235 - os.tmpdir().length) / 21) : 3).fill('twenty-letters-here').join('/');
+  const p = project({ 'a.txt': 'a\n', 'packages/app/b.txt': 'b\n' }, { 'core.longpaths': 'true' });
+  write(p.cwd, { [`${deep}/c.txt`]: 'c\n' });
+  git(p.cwd, 'config', '--unset', 'core.longpaths');
+  const via = path.join(p.dir, 'via');
+  fs.symlinkSync(p.cwd, via, 'junction');
+  for (const [i, below] of ['', 'packages/app'].entries()) {
+    const wt = await C.createWorktree(path.join(via, below), path.join(p.dir, 'home', 'a-longer-folder-for-the-data-of-this-program'), `r${i}`);
+    assert.deepEqual([path.resolve(wt.cwd), fs.existsSync(wt.cwd)], [path.resolve(wt.path, below), true]);
+    assert.equal(fs.readFileSync(path.join(wt.path, deep, 'c.txt'), 'utf8'), 'c\n');
+    write(wt.cwd, { 'new.txt': 'n\n' });
+    await C.applyWorktree(wt, undefined, path.join(p.dir, 'left'));
+    assert.equal(fs.readFileSync(path.join(p.cwd, below, 'new.txt'), 'utf8'), 'n\n');
+  }
+  fs.rmSync(p.dir, { recursive: true, force: true });
+});
+
+test('子模組裡面的子模組，agent 改了還沒 commit：套用時說得出來，並另外放著', async () => {
+  const [inner, lib, top] = [project({ 'x.c': 'x\n' }), project({ 'l.c': 'l\n' }), project({ 'a.txt': 'a\n' })];
+  const add = (to, from, at) => (git(to.cwd, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', from.cwd, at), git(to.cwd, 'commit', '-q', '-m', 'with a submodule'));
+  add(lib, inner, 'inner');
+  add(top, lib, 'lib');
+  const wt = await copyOf(top);
+  git(wt.path, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'update', '--init', '--recursive');
+  write(wt.path, { 'a.txt': 'agent\n' });
+  const left = path.join(top.dir, 'left');
+  assert.deepEqual(await C.changedSubmodules(wt, ['lib']), []);
+  write(wt.path, { 'lib/inner/x.c': 'the agent changed this\n' });
+  assert.match(await C.applyWorktree(wt, undefined, left), /子模組裡的變更沒有帶過來：lib/);
+  assert.equal(fs.readFileSync(path.join(left, 'lib/inner/x.c'), 'utf8'), 'the agent changed this\n');
+  for (const p of [inner, lib, top]) fs.rmSync(p.dir, { recursive: true, force: true });
 });
 
 test('套用完，換下來的檔案正被別的程式開著：成果照樣都在，留下的暫存資料夾 git 看不到，之後啟動時清掉，不會把專案換回去', async () => {
@@ -597,7 +686,8 @@ test('檔名只改大小寫、檔案變成資料夾、資料夾變成檔案：�
   write(wt.path, { 'config/default.json': '{}\n', dir: 'a file now\n' });
   const { '.git': _link, ...want } = state(wt.path);
   const files = (await C.copyChanges(wt, changes)).flatMap((f) => (f.from ? [f.from, f.path] : [f.path]));
-  const after = await C.aroundApply(changes, cwd, files);
+  const { kept, after } = await C.aroundApply(changes, cwd, files);
+  assert.deepEqual(kept, files);
   await C.applyWorktree(wt);
   await after([]);
   assert.deepEqual(state(cwd), want);
