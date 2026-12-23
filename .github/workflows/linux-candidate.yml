@@ -65,10 +65,12 @@ jobs:
           node-version: 24
           cache: npm
 
-      - name: A virtual display and Electron's libraries
+      # (As on an Ubuntu desktop in Chinese: without the font a PDF has no Chinese in it, without the language `ps` writes "?".)
+      - name: A virtual display, Electron's libraries, a Chinese font and language
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb libnss3 libgtk-3-0t64 libgbm1 libasound2t64 libxss1 libxtst6
+          sudo apt-get install -y xvfb libnss3 libgtk-3-0t64 libgbm1 libasound2t64 libxss1 libxtst6 fonts-noto-cjk locales
+          sudo locale-gen zh_TW.UTF-8
 
       - run: npm ci
 

@@ -2629,6 +2629,9 @@ test('系統是中文時（Linux、macOS）：讀得到程式何時啟動，中�
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-語系-'));
   const script = path.join(dir, '下載資料.js');
   fs.writeFileSync(script, 'setTimeout(() => {}, 60000);');
+  // (Without that language on this computer `ps` writes the Chinese as "?": found by the rest of the folder's name.)
+  const has = execFileSync('locale', ['-a'], { encoding: 'utf8' }).includes('zh_TW');
+  const key = has ? path.basename(dir) : path.basename(dir).slice(-6);
   const child = spawn(process.execPath, [script], { stdio: 'ignore' });
   const was = { LC_ALL: process.env.LC_ALL, LANG: process.env.LANG, LC_TIME: process.env.LC_TIME };
   const set = (env) => Object.keys(was).forEach((k) => (env[k] === undefined ? delete process.env[k] : (process.env[k] = env[k])));
@@ -2639,10 +2642,9 @@ test('系統是中文時（Linux、macOS）：讀得到程式何時啟動，中�
       set(env);
       const info = await W.processInfo(child.pid);
       assert.ok(Math.abs(info.startedAt - Date.now()) < 60_000, `${JSON.stringify(env)}: ${info.startedAt}`);
-      const found = (await W.findProcesses(path.basename(dir))).find((r) => r.pid === child.pid);
+      const found = (await W.findProcesses(key)).find((r) => r.pid === child.pid);
       assert.ok(Math.abs(found?.startedAt - Date.now()) < 60_000, JSON.stringify(env));
-      // (Shown as "?" when this computer does not have the language at all.)
-      if (execFileSync('locale', ['-a'], { encoding: 'utf8' }).includes('zh_TW')) assert.ok(info.command.includes(script) && found.command.includes(script), info.command);
+      if (has) assert.ok(info.command.includes(script) && found.command.includes(script), info.command);
     }
   } finally {
     set(was);
