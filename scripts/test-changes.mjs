@@ -42,7 +42,8 @@ function project(files, config = {}) {
   const cwd = path.join(dir, 'proj');
   fs.mkdirSync(cwd);
   git(cwd, 'init', '-q');
-  for (const [k, v] of Object.entries({ 'core.autocrlf': 'false', ...config })) git(cwd, 'config', k, v);
+  // (After a commit git tidies up in the background: a lock of its own would come and go while a test lists .git.)
+  for (const [k, v] of Object.entries({ 'core.autocrlf': 'false', 'maintenance.auto': 'false', ...config })) git(cwd, 'config', k, v);
   old(cwd, files);
   git(cwd, 'add', '-A');
   git(cwd, 'commit', '-q', '-m', 'first');
