@@ -266,7 +266,12 @@ export interface Inside {
   fetched: string[];
   /** Further checkouts of the project itself (`git worktree add`). */
   trees: string[];
-  /** Links to other folders that git would walk into (Windows' junctions): what is behind them is not the copy's. */
+  /**
+   * Links to other folders that stay out. On Windows git would walk into them (junctions): what is behind is not the
+   * copy's. Elsewhere git stores a link as a file: only a new one where the project has a folder git does not hold (its
+   * data/, linked into the copy: `data/` in .gitignore does not leave a link out). On a branch it would have `git merge`
+   * delete that folder, for git takes what is ignored for expendable.
+   */
   links: string[];
   /** Of all these, what the index has as one entry for the folder. */
   entries: Set<string>;
@@ -297,11 +302,15 @@ export async function inside(wt: Pick<Worktree, 'path' | 'repo' | 'baseCommit'>)
   // Repositories git itself would enter, wherever they are (it lists one as a folder); and those it ignores, whose files come along.
   const all = new Set([...entries, ...others.split('\0').filter((p) => p.endsWith('/')).map((p) => p.slice(0, -1))]);
   const links: string[] = [];
+  const staysOut = (p: string) =>
+    process.platform === 'win32'
+      ? !tracked.has(p) && fs.statSync(path.join(wt.path, p), { throwIfNoEntry: false })?.isDirectory()
+      : fs.lstatSync(path.join(wt.repo, p), { throwIfNoEntry: false })?.isDirectory() && !base.split('\0').some((l) => !l.startsWith('160000 ') && `${l.slice(l.indexOf('\t') + 1)}/`.startsWith(`${p}/`));
   const walk = async (dir: string): Promise<void> => {
     for (const e of await fs.promises.readdir(path.join(wt.path, dir), { withFileTypes: true }).catch(() => [])) {
       const p = dir ? `${dir}/${e.name}` : e.name;
       if (e.name.toLowerCase() === '.git') dir && all.add(dir);
-      else if (e.isSymbolicLink()) process.platform === 'win32' && !tracked.has(p) && fs.statSync(path.join(wt.path, p), { throwIfNoEntry: false })?.isDirectory() && links.push(p);
+      else if (e.isSymbolicLink()) staysOut(p) && links.push(p);
       // (What is inside a submodule is its own affair.)
       else if (e.isDirectory() && !SKIP.has(e.name) && !began.has(p)) await walk(p);
     }

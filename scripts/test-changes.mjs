@@ -321,12 +321,13 @@ test('副本裡通往別的資料夾的連結：套用、保留、移除副本�
     const before = [lib.cwd, path.join(p.cwd, 'vendor'), path.join(p.cwd, 'cache')].map(print);
     const listed = (await C.copyChanges(wt, p.changes)).map((f) => f.path);
     if (win) assert.deepEqual(listed, ['a.txt']);
+    else assert.ok(!listed.some((f) => f === 'cache' || f === 'vendor'), String(listed));
     const left = path.join(p.dir, 'left');
     const note = await C[action](wt, undefined, left);
     assert.match(note, /worktree）沒有帶過來：\.work\/side/);
     if (win) assert.match(note, /通往別的資料夾的連結沒有帶過來：(?=.*cache)(?=.*shared-lib)(?=.*vendor)/);
     // (Elsewhere a link is a file of its own to git: a new one comes along, but not in the place of a folder of yours.)
-    else if (action === 'applyWorktree') assert.match(note, /通往別的資料夾的連結沒有帶過來：cache、vendor/);
+    else assert.match(note, /通往別的資料夾的連結沒有帶過來：cache、vendor/);
     assert.deepEqual([lib.cwd, path.join(p.cwd, 'vendor'), path.join(p.cwd, 'cache')].map(print), before, action);
     assert.equal(git(lib.cwd, 'log', '--oneline').trim().split('\n').length, 1);
     assert.equal(fs.readFileSync(path.join(left, '.work/side/a.txt'), 'utf8'), 'not committed there\n');
@@ -355,6 +356,25 @@ test('agent 在副本裡把 node_modules 連回你的專案（Linux、macOS）�
   await assert.rejects(C.applyWorktree(again), /沒有套用/);
   assert.deepEqual(['a.txt', 'docs/x.md', 'docs/mine.local'].map((f) => fs.readFileSync(path.join(p.cwd, f), 'utf8')), ['agent\n', 'x\n', 'mine\n']);
   fs.rmSync(p.dir, { recursive: true, force: true });
+});
+
+test('保留成分支：agent 在副本裡把 data 連回你的專案（Linux、macOS）：連結不進分支，合併之後你被忽略的 data 還在；agent 自己 commit 了那個連結也一樣', { skip: process.platform === 'win32' && 'git takes a junction for a folder' }, async () => {
+  for (const committed of [false, true]) {
+    const p = project({ 'a.txt': 'one\n', '.gitignore': 'data/\n' });
+    write(p.cwd, { 'data/set.csv': 'mine\n' });
+    const wt = await copyOf(p);
+    write(wt.path, { 'a.txt': 'agent\n' });
+    linkTo(path.join(p.cwd, 'data'), path.join(wt.path, 'data'));
+    if (committed) {
+      git(wt.path, 'add', '-A');
+      git(wt.path, 'commit', '-q', '-m', 'by the agent');
+    }
+    assert.deepEqual((await C.copyChanges(wt, p.changes)).map((f) => f.path), ['a.txt']);
+    assert.match(await C.keepWorktree(wt, undefined, path.join(p.dir, 'left')), /通往別的資料夾的連結沒有帶過來：data/);
+    git(p.cwd, 'merge', '-q', 'aivenue/r1');
+    assert.deepEqual(['a.txt', 'data/set.csv'].map((f) => fs.readFileSync(path.join(p.cwd, f), 'utf8')), ['agent\n', 'mine\n']);
+    fs.rmSync(p.dir, { recursive: true, force: true });
+  }
 });
 
 test('套用不會弄壞你的資料庫：你已經有同名的 SQLite 檔案時，agent 那一份連同旁邊的 -wal、-shm 都另外放著；你的資料庫還有沒寫進去的內容時不換掉它', async () => {
