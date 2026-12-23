@@ -325,12 +325,36 @@ test('副本裡通往別的資料夾的連結：套用、保留、移除副本�
     const note = await C[action](wt, undefined, left);
     assert.match(note, /worktree）沒有帶過來：\.work\/side/);
     if (win) assert.match(note, /通往別的資料夾的連結沒有帶過來：(?=.*cache)(?=.*shared-lib)(?=.*vendor)/);
+    // (Elsewhere a link is a file of its own to git: a new one comes along, but not in the place of a folder of yours.)
+    else if (action === 'applyWorktree') assert.match(note, /通往別的資料夾的連結沒有帶過來：cache、vendor/);
     assert.deepEqual([lib.cwd, path.join(p.cwd, 'vendor'), path.join(p.cwd, 'cache')].map(print), before, action);
     assert.equal(git(lib.cwd, 'log', '--oneline').trim().split('\n').length, 1);
     assert.equal(fs.readFileSync(path.join(left, '.work/side/a.txt'), 'utf8'), 'not committed there\n');
     assert.deepEqual([fs.existsSync(wt.path), fs.existsSync(path.join(p.cwd, '.work'))], [false, false]);
     for (const d of [lib, sub, p]) fs.rmSync(d.dir, { recursive: true, force: true });
   }
+});
+
+test('agent 在副本裡把 node_modules 連回你的專案（Linux、macOS）：套用照樣成功，你的資料夾不動，說明寫出那個連結沒有帶過來；agent 用連結換掉你還有別的檔案的資料夾時不套用，什麼都不動', { skip: process.platform === 'win32' && 'git takes a junction for a folder' }, async () => {
+  const p = project({ 'a.txt': 'one\n', 'docs/x.md': 'x\n', '.gitignore': 'node_modules/\n*.local\n' });
+  write(p.cwd, { 'node_modules/dep/index.js': 'dep\n' });
+  const wt = await copyOf(p);
+  write(wt.path, { 'a.txt': 'agent\n' });
+  linkTo(path.join(p.cwd, 'node_modules'), path.join(wt.path, 'node_modules'));
+  const note = await C.applyWorktree(wt, undefined, path.join(p.dir, 'left'));
+  assert.match(note, /已套用到你的專案.*通往別的資料夾的連結沒有帶過來：node_modules/);
+  assert.equal(fs.readFileSync(path.join(p.cwd, 'a.txt'), 'utf8'), 'agent\n');
+  assert.ok(fs.lstatSync(path.join(p.cwd, 'node_modules')).isDirectory());
+  assert.equal(fs.readFileSync(path.join(p.cwd, 'node_modules/dep/index.js'), 'utf8'), 'dep\n');
+  // A folder of git's replaced by a link, where the user keeps a file git does not see: never half of it.
+  write(p.cwd, { 'docs/mine.local': 'mine\n' });
+  const again = await C.createWorktree(p.cwd, path.join(p.dir, 'home'), 'r2');
+  write(again.path, { 'a.txt': 'agent 2\n' });
+  fs.rmSync(path.join(again.path, 'docs'), { recursive: true });
+  linkTo(p.dir, path.join(again.path, 'docs'));
+  await assert.rejects(C.applyWorktree(again), /沒有套用/);
+  assert.deepEqual(['a.txt', 'docs/x.md', 'docs/mine.local'].map((f) => fs.readFileSync(path.join(p.cwd, f), 'utf8')), ['agent\n', 'x\n', 'mine\n']);
+  fs.rmSync(p.dir, { recursive: true, force: true });
 });
 
 test('套用不會弄壞你的資料庫：你已經有同名的 SQLite 檔案時，agent 那一份連同旁邊的 -wal、-shm 都另外放著；你的資料庫還有沒寫進去的內容時不換掉它', async () => {

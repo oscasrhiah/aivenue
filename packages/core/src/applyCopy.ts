@@ -108,7 +108,8 @@ export async function applyChanges(wt: Worktree, done?: (note: string, kept: str
       // (Git, and whoever asks it for the project's files, does not see this folder.)
       await fsp.writeFile(path.join(stage, '.gitignore'), '*\n');
       await writePlan(stage, { copy: wt.path, steps: [], dirs: [] });
-      const { steps, kept, beyond } = await prepare(wt, eol, files, stage);
+      const { steps, kept, beyond, links } = await prepare(wt, eol, files, stage);
+      staged.links.push(...links);
       const brought = await prepareExtra(wt, extra, stage, steps, kept);
       steps.sort((a, b) => (a.path < b.path ? -1 : 1));
       kept.sort();
@@ -166,12 +167,15 @@ export async function applyWorktree(...a: Parameters<typeof applyChanges>): Prom
 /**
  * Looks at every changed file, and makes ready in `stage` what is to stand in the project. Changes nothing there. What
  * stays out of it: `kept`, where the user has a file of their own; `beyond`, behind a link of the user's own (on Windows
- * git takes a junction for a folder, so the copy has those files), which nothing is written through.
+ * git takes a junction for a folder, so the copy has those files), which nothing is written through; `links`, new links of
+ * the agents' where the project has a folder (its node_modules, linked into the copy: `node_modules/` in .gitignore does
+ * not leave a link out).
  */
-async function prepare(wt: Worktree, eol: string[], files: Changed[], stage: string): Promise<{ steps: Step[]; kept: string[]; beyond: string[] }> {
+async function prepare(wt: Worktree, eol: string[], files: Changed[], stage: string): Promise<{ steps: Step[]; kept: string[]; beyond: string[]; links: string[] }> {
   const steps: Step[] = [];
   const kept: string[] = [];
   const beyond: string[] = [];
+  const links: string[] = [];
   const isLink = new Map<string, Promise<boolean>>();
   const behindLink = async (p: string) => {
     for (const d of above(p)) {
@@ -226,6 +230,8 @@ async function prepare(wt: Worktree, eol: string[], files: Changed[], stage: str
     const place = async (over?: fs.Stats) => void steps.push({ path: c.path, mine: over, ready: await stageFile(from, stage, over, c) });
     if (c.was === NONE) {
       // (A folder the agents replaced by a file: its own files go first, see swap.)
+      // (Where the agents took files of git's out of that folder, the link is to replace it: swap sees whether it can.)
+      if (mine?.isDirectory() && theirs.isSymbolicLink() && ![...goes].some((g) => g.startsWith(`${key(c.path)}/`))) return void links.push(c.path);
       if (!mine || mine.isDirectory() || goes.has(key(c.path))) return place();
       const same = mine.isFile() && theirs.isFile() && (mine.size > BIG || theirs.size > BIG ? await alike(from, to) : asLike(await fsp.readFile(from), await fsp.readFile(to)).equals(await fsp.readFile(to)));
       if (!same) (ignored.has(c.path) ? kept : clash).push(c.path);
@@ -249,7 +255,7 @@ async function prepare(wt: Worktree, eol: string[], files: Changed[], stage: str
   });
   if (clash.length)
     throw new Error(L(`這段時間你也改了同樣的地方，所以沒有套用，專案裡的檔案都沒有動：${named(clash.sort())}。可以按「保留為 git 分支」，再自己合併。`, `You changed the same places meanwhile, so nothing was applied and no file of your project was touched: ${named(clash.sort())}. You can press "Keep as a git branch" and merge it yourself.`));
-  return { steps, kept, beyond: beyond.sort() };
+  return { steps, kept, beyond: beyond.sort(), links: links.sort() };
 }
 
 /**
