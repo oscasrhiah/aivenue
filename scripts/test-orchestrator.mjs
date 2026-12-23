@@ -3989,22 +3989,24 @@ const spawnChild = async (o, secret, task = 'read the docs') => JSON.parse(await
 /** Stopped while it works: the model had answered. */
 const stoppedTurn = async (a, sessionId = 'p1') => (a.signal.aborted || (await new Promise((res) => a.signal.addEventListener('abort', res))), { lastSeq: 1, exitCode: 1, sessionId, resumed: false, answered: true, finalText: '', error: 'Cancelled' });
 
-test('實作者停著等它的子 agent（在等你回答，或等額度重置）時按「立即重新派發」：馬上用新的設定重來', async () => {
+test('實作者停著等它的子 agent（在等你回答，或等額度重置），或在等背景程序時按「立即重新派發」：馬上用新的設定重來', async () => {
   const on = [];
   const again = async (o, secret, a) => (on.push(a.spec.id), void (await o.callTool(secret, 'submit_work', { summary: 'done' })));
   const waits = async (o, secret, a) => (on.push(a.spec.id), await o.callTool(secret, 'wait_subagent', { subagent_id: await spawnChild(o, secret), timeout_sec: 1 }), stoppedTurn(a));
-  for (const why of ['the user', 'a reset']) {
+  for (const why of ['the user', 'a reset', 'a job']) {
     on.length = 0;
     let s;
     if (why === 'a reset') s = await waitingChild([waits, again], { ids: ['fake', 'fake2', 'fake3'] });
     else {
       const x = setup({ resumable: true, ids: ['fake', 'fake2', 'fake3'] });
-      fakeAgents(x.orch, { executor: [waits, again], subagent: [async (o, secret, a) => (await o.callTool(secret, 'ask_user', { question: 'Which port?', options: ['8080'] }), stoppedTurn(a))] });
+      const job = waitTurn(x.cwd, 60_000);
+      const first = why === 'a job' ? async (o, secret, a) => (on.push(a.spec.id), job(o, secret, a)) : waits;
+      fakeAgents(x.orch, { executor: [first, again], subagent: [async (o, secret, a) => (await o.callTool(secret, 'ask_user', { question: 'Which port?', options: ['8080'] }), stoppedTurn(a))] });
       const id = x.orch.start(config(x.cwd, { ...noPlan, implement: { enabled: true, author: { provider: 'fake2' }, reviewer: null, maxRounds: 1, humanGate: false }, subagents: { enabled: true, allowed: ['fake'], maxDepth: 1, maxConcurrent: 3 } })).id;
       const r = x.orch.runs.get(id);
       s = { ...x, id, r, main: () => Object.values(r.agents).find((a) => a.role === 'executor') };
     }
-    await until(() => s.main()?.status === 'paused');
+    await until(() => (why === 'a job' ? /PID/.test(s.main()?.waiting ?? '') : s.main()?.status === 'paused'));
     s.orch.updateConfig(s.id, { implement: { author: { provider: 'fake3' } } }, true);
     await until(() => on.length === 2, 4000);
     assert.deepEqual(on, ['fake2', 'fake3'], why);
@@ -4129,24 +4131,40 @@ test('按「繼續」時寫的話，agent 用 reply_user 回覆得了，回覆�
   assert.equal(r.log.filter((l) => l.chat && /回覆你：Only the page changes\./.test(l.text)).length, 1);
 });
 
-test('按「繼續」時寫了話，agent 還沒回覆，你又送出改變需求的訊息：它的回覆算在那則訊息上，計畫者照樣更新計畫', async () => {
-  const { orch, cwd } = setup({ resumable: true });
-  const cut = async (_o, _s, a) => stoppedTurn(a, 's1');
-  const calls = fakeAgents(orch, {
-    planner: [defaults.planner, { ...defaults.planner, args: { ...defaults.planner.args, summary: 'with Postgres' } }],
-    executor: [cut, cut, async (o, secret, a) => (await o.callTool(secret, 'reply_user', { text: 'Postgres then.', changes_plan: true }), stoppedTurn(a, 's1')), defaults.executor],
-  });
-  const id = orch.start(config(cwd, { verify: undefined, plan: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false }, implement: { enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false } })).id;
-  const r = orch.runs.get(id);
-  const main = () => Object.values(r.agents).find((a) => a.role === 'executor');
-  await until(() => main()?.status === 'running');
-  orch.pause(id);
-  await until(() => main().status === 'paused');
-  orch.resume(id, 'write the comments in English');
-  await until(() => calls.filter((c) => c === 'executor').length === 2);
-  await orch.interject(id, 'use Postgres instead of SQLite');
-  assert.equal((await settle(orch, id)).status, 'completed', r.error);
-  assert.deepEqual([r.userMessages[0].replies.map((x) => x.text), r.plan.summary, calls.filter((c) => c === 'planner').length], [['Postgres then.'], 'with Postgres', 2]);
+test('按「繼續」時寫了話、又送出改變計畫的訊息，先後都一樣：agent 的回覆算在訊息底下，計畫者更新計畫；它被停下前先說過一句話也一樣；只寫了話時，回覆照樣另起一行', async () => {
+  for (const how of ['words first', 'message first', 'message first, it spoke', 'only words']) {
+    const { orch, cwd } = setup({ resumable: true });
+    const turns = [];
+    const cut = async (_o, _s, a) => stoppedTurn(a);
+    const spoke = async (_o, _s, a) => (a.onEvent({ seq: 1, ts: Date.now(), kind: 'message', text: 'I will switch to Postgres.' }, false), stoppedTurn(a));
+    const finish = async (o, secret) => void (await o.callTool(secret, 'submit_work', { summary: 'done' }));
+    // Does what the answer says: ends its turn for the new plan, or goes on.
+    const answers = async (o, secret, a) => (/stop here/.test(await o.callTool(secret, 'reply_user', { text: 'Got it.', changes_plan: how !== 'only words' })) ? stoppedTurn(a) : finish(o, secret));
+    const steps = how === 'only words' ? [cut, answers] : [cut, how.endsWith('spoke') ? spoke : cut, answers, finish];
+    fakeAgents(orch, {
+      planner: [defaults.planner, { ...defaults.planner, args: { ...defaults.planner.args, summary: 'plan v2' } }],
+      executor: steps.map((step) => (o, secret, a) => (turns.push(a.prompt), step(o, secret, a))),
+    });
+    const only = (over) => ({ enabled: true, author: { provider: 'fake' }, reviewer: null, maxRounds: 1, humanGate: false, ...over });
+    const id = orch.start(config(cwd, { verify: undefined, plan: only(), implement: only() })).id;
+    const r = orch.runs.get(id);
+    const says = {
+      words: async () => {
+        orch.pause(id);
+        await until(() => Object.values(r.agents).some((a) => a.role === 'executor' && a.status === 'paused'));
+        orch.resume(id, 'write the comments in English');
+      },
+      message: () => orch.interject(id, 'use Postgres instead of SQLite'),
+    };
+    for (const [i, what] of (how === 'only words' ? ['words'] : how === 'words first' ? ['words', 'message'] : ['message', 'words']).entries()) {
+      await until(() => turns.length === i + 1);
+      await says[what]();
+    }
+    assert.equal((await settle(orch, id)).status, 'completed', how + ': ' + r.error);
+    const lines = r.log.filter((l) => l.chat && /回覆你：|answers you:/.test(l.text)).length;
+    if (how === 'only words') assert.deepEqual([lines, r.plan.summary], [1, 'plan'], how);
+    else assert.deepEqual([lines, r.userMessages[0].replies?.at(-1)?.text, r.userMessages[0].planUpdated, r.plan.summary], [0, 'Got it.', true, 'plan v2'], how);
+  }
 });
 
 test('按「繼續」時或在詢問裡寫的話，和送出的訊息一樣留著：審查者、下一輪、重新啟動後和下一則訊息的 agent 都知道；同一份提示裡只有一次，已經在對話裡讀過的 agent 不會再收到', async () => {

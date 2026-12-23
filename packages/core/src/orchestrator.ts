@@ -3316,7 +3316,8 @@ export class Orchestrator {
         const text = String(args.text ?? '').trim().slice(0, 1000);
         if (!text) throw new Error('text is required');
         const msgs = run.userMessages ?? [];
-        const open = (x: NonNullable<WorkflowRun['userMessages']>[number]) => x.deliveredTo?.includes(info.id) && !x.replies?.some((r) => r.agentId === info.id);
+        // (What it said before it called this tool was only taken for its answer, see autoReply.)
+        const open = (x: NonNullable<WorkflowRun['userMessages']>[number]) => !x.replies?.some((r) => r.agentId === info.id && !r.auto);
         // (Those words stand in the conversation already; so does the answer then. But told a message beside them, it answers that.)
         const told = [...(this.telling.get(info.id) ?? []), ...(this.toldIn.get(info.sessionId ?? '') ?? [])];
         const asked = msgs.some((x) => x.text && open(x) && told.some((t) => t.includes(x.text.slice(0, 200))));
@@ -3326,7 +3327,7 @@ export class Orchestrator {
           return 'Answer shown to the user. Now follow what they wrote and continue your task.';
         }
         // The newest message this agent got and has not answered yet.
-        const m = [...msgs].reverse().find(open) ?? msgs[msgs.length - 1];
+        const m = [...msgs].reverse().find((x) => x.deliveredTo?.includes(info.id) && open(x)) ?? msgs[msgs.length - 1];
         if (!m) throw new Error('There is no message from the user to answer');
         const changesPlan = args.changes_plan === true;
         (m.replies ??= []).push({ agentId: info.id, who: `${this.providerName(info.provider)} · ${roleLabel(info.role)}`, text, ts: now(), changesPlan });
@@ -7551,7 +7552,7 @@ export class Orchestrator {
    * meanwhile; undefined when the workflow or the agent was stopped first.
    */
   private async awaitJobs(run: WorkflowRun, info: AgentRunInfo, called: () => boolean): Promise<{ jobs: TrackedProcess[]; details: ProcessDetail[] } | undefined> {
-    const stopped = () => this.aborted(run) || this.stoppedByUser.has(info.id) || !!this.agentAborts.get(info.id)?.signal.aborted;
+    const stopped = () => this.aborted(run) || this.stoppedByUser.has(info.id) || this.redispatch.has(info.id) || !!this.agentAborts.get(info.id)?.signal.aborted;
     this.jobWaits.add(info.id);
     try {
       for (;;) {
@@ -7615,7 +7616,7 @@ export class Orchestrator {
         const ended = await this.awaitJobs(run, info, called);
         // (Stopped: that it was waiting is not its result.)
         if (!ended) {
-          if (this.stoppedByUser.has(info.id)) res = { ...res, error: L('已停止', 'Stopped') };
+          if (this.stoppedByUser.has(info.id) || this.redispatch.has(info.id)) res = { ...res, error: L('已停止', 'Stopped') };
           break;
         }
         if (!ended.jobs.length) continue;
