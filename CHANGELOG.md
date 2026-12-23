@@ -2,7 +2,7 @@
 
 本檔記錄 Aivenue 每個版本的主要變更。格式參考 [Keep a Changelog](https://keepachangelog.com/zh-TW/1.1.0/)，版本號遵循 [Semantic Versioning](https://semver.org/lang/zh-TW/)。
 
-## 未發布
+## 0.4.4 - 2026-12-23
 
 ### 升級前先知道
 
