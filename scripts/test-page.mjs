@@ -1336,8 +1336,9 @@ test('290 px 的側欄裡，檔案清單和檔案視窗的標題都寫出整個�
   assert.deepEqual(await p.until("((e) => e && [e.textContent, e.scrollWidth <= e.clientWidth, document.documentElement.scrollWidth <= innerWidth])(document.querySelector('.out-path'))"), [name, true, true]);
   await p.at("[...document.querySelectorAll('.out-row button')].find((b) => b.textContent === '看差異').click()");
   await p.until("[...document.querySelectorAll('.dialog-foot button')].some((b) => b.textContent === '還原')");
-  // Every line of it ends inside the title, and the title before the close button.
-  assert.deepEqual(await p.at("(() => { const h = document.querySelector('.dialog-title'); const box = h.getBoundingClientRect(); const text = document.createRange(); text.selectNodeContents(h); return [h.textContent, [...text.getClientRects()].every((r) => r.right <= box.right + 0.5 && r.bottom <= box.bottom + 0.5), box.right <= document.querySelector('.dialog-head .icon-btn').getBoundingClientRect().left]; })()"), [name, true, true]);
+  // Every line of it ends inside the title, and the title before the close button. (A font for Chinese has letters taller
+  // than the line: what they stand out by is not cut off text.)
+  assert.deepEqual(await p.at("(() => { const h = document.querySelector('.dialog-title'); const box = h.getBoundingClientRect(); const text = document.createRange(); text.selectNodeContents(h); return [h.textContent, [...text.getClientRects()].every((r) => r.right <= box.right + 0.5 && r.bottom <= box.bottom + 0.5 + Math.max(0, (r.height - parseFloat(getComputedStyle(h).lineHeight)) / 2)), box.right <= document.querySelector('.dialog-head .icon-btn').getBoundingClientRect().left]; })()"), [name, true, true]);
 });
 
 test('290 px 的側欄裡，對話紀錄的一行、隔離副本處理後的說明有很長、沒有空格的名稱（另一段對話的標題、路徑），對話也不會左右捲動', onPage, async () => {

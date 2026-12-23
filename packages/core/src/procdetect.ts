@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
+import { englishDates } from './endProcesses';
 
 const run = promisify(execFile);
 
@@ -431,7 +432,7 @@ export async function processInfo(pid: number): Promise<{ command: string; start
       // (Another account's program does not show its command line, only when it started.)
       return when ? { command, startedAt: Date.parse(when) || undefined } : undefined;
     }
-    const { stdout } = await run('ps', ['-o', 'lstart=,args=', '-p', String(id)], { encoding: 'utf8', timeout: 15000 });
+    const { stdout } = await run('ps', ['-o', 'lstart=,args=', '-p', String(id)], { encoding: 'utf8', timeout: 15000, env: englishDates() });
     const m = /^\s*(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$/.exec(stdout.trim());
     return m ? { command: m[2], startedAt: Date.parse(m[1]) || undefined } : stdout.trim() ? { command: stdout.trim() } : undefined;
   } catch {
@@ -505,7 +506,7 @@ export async function findProcesses(key: string): Promise<{ pid: number; command
         if (Number(pid) && rest.join('\t')) rows.push({ pid: Number(pid), command: rest.join('\t'), startedAt: Date.parse(when) || undefined });
       }
     } else {
-      const { stdout: out } = await run('ps', ['-eo', 'pid=,lstart=,args='], { encoding: 'utf8', timeout: 15000, maxBuffer: 32 * 1024 * 1024 });
+      const { stdout: out } = await run('ps', ['-eo', 'pid=,lstart=,args='], { encoding: 'utf8', timeout: 15000, maxBuffer: 32 * 1024 * 1024, env: englishDates() });
       for (const l of out.split('\n')) {
         const m = /^\s*(\d+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$/.exec(l);
         if (m) rows.push({ pid: Number(m[1]), command: m[3], startedAt: Date.parse(m[2]) || undefined });

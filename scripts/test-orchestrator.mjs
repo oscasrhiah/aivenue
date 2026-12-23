@@ -9686,10 +9686,11 @@ test('停止後馬上刪除對話：收尾的步驟不會把它的紀錄寫回�
   });
   const id = orch.start(withSubs(cwd)).id;
   await ready;
-  orch.cancel(id);
-  await settle(orch, id);
+  // (Taken before the stop: on a fast computer the last steps are over before one could look.)
   const ending = orch.executions.get(id);
-  assert.ok(ending, 'it still finishes up');
+  assert.ok(ending, 'it is at work');
+  orch.cancel(id);
+  while (['running', 'paused'].includes(orch.runs.get(id).status)) await new Promise((res) => setImmediate(res));
   orch.delete(id);
   assert.ok(!orch.runs.has(id));
   await ending;

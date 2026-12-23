@@ -26,6 +26,15 @@ export interface System {
   alive(pid: number): boolean;
 }
 
+/**
+ * The environment for a `ps` whose start times are read: it writes them in the system's language (「三 12月 23 …」), which
+ * Date.parse does not know. Only the dates: with LC_ALL=C it would also write every "?" for a Chinese path.
+ */
+export function englishDates(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const { LC_ALL, ...rest } = env;
+  return { ...rest, ...(LC_ALL ? { LC_CTYPE: LC_ALL } : {}), LC_TIME: 'C' };
+}
+
 /** `ps`'s columns pid, ppid, pgid, stat and lstart. One that has ended and only waits to be collected (Z) is left out. */
 export function parseRows(out: string): ProcRow[] {
   const rows: ProcRow[] = [];
@@ -40,7 +49,7 @@ const system: System = {
   rows() {
     try {
       const columns = ['pid', 'ppid', 'pgid', 'stat', 'lstart'].flatMap((c) => ['-o', `${c}=`]);
-      return parseRows(execFileSync('ps', ['-e', ...columns], { encoding: 'utf8', timeout: 5000, maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, LC_ALL: 'C' } }));
+      return parseRows(execFileSync('ps', ['-e', ...columns], { encoding: 'utf8', timeout: 5000, maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'], env: englishDates() }));
     } catch {
       return undefined;
     }

@@ -71,7 +71,7 @@ const bundled = await build({
       export * as End from './packages/core/src/endProcesses';
       export { spawnCli } from './packages/core/src/proc';
       export { killPid } from './packages/core/src/resources';
-      export { startMark } from './packages/core/src/procdetect';
+      export { findProcesses, processInfo, startMark } from './packages/core/src/procdetect';
       export * as P from './packages/core/src/prompts';`,
     resolveDir: process.cwd(),
   },
@@ -2625,6 +2625,32 @@ function repoIn(dir) {
   return { repo, git };
 }
 
+test('系統是中文時（Linux、macOS）：讀得到程式何時啟動，中文的路徑和參數也照原樣，不會變成問號', { skip: process.platform === 'win32' && 'ps is for Linux and macOS' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-語系-'));
+  const script = path.join(dir, '下載資料.js');
+  fs.writeFileSync(script, 'setTimeout(() => {}, 60000);');
+  const child = spawn(process.execPath, [script], { stdio: 'ignore' });
+  const was = { LC_ALL: process.env.LC_ALL, LANG: process.env.LANG, LC_TIME: process.env.LC_TIME };
+  const set = (env) => Object.keys(was).forEach((k) => (env[k] === undefined ? delete process.env[k] : (process.env[k] = env[k])));
+  try {
+    await new Promise((res) => child.once('spawn', res));
+    // As a desktop sets it, and as a terminal may. (Without that language on this computer, `ps` writes English anyway.)
+    for (const env of [{ LANG: 'zh_TW.UTF-8' }, { LC_ALL: 'zh_TW.UTF-8' }, { LANG: 'C.UTF-8', LC_TIME: 'zh_TW.UTF-8' }]) {
+      set(env);
+      const info = await W.processInfo(child.pid);
+      assert.ok(Math.abs(info.startedAt - Date.now()) < 60_000, `${JSON.stringify(env)}: ${info.startedAt}`);
+      const found = (await W.findProcesses(path.basename(dir))).find((r) => r.pid === child.pid);
+      assert.ok(Math.abs(found?.startedAt - Date.now()) < 60_000, JSON.stringify(env));
+      // (Shown as "?" when this computer does not have the language at all.)
+      if (execFileSync('locale', ['-a'], { encoding: 'utf8' }).includes('zh_TW')) assert.ok(info.command.includes(script) && found.command.includes(script), info.command);
+    }
+  } finally {
+    set(was);
+    child.kill('SIGKILL');
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('隔離副本建立到一半失敗：副本資料夾、git 裡的登記和分支都清掉；同名的分支原本就在時不動它', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aivenue-half-'));
   const { repo, git } = repoIn(dir);
@@ -2634,7 +2660,8 @@ test('隔離副本建立到一半失敗：副本資料夾、git 裡的登記和�
   git('config', 'filter.broken.required', 'true');
   fs.writeFileSync(path.join(repo, '.gitattributes'), '*.bad filter=broken\n');
   fs.writeFileSync(path.join(repo, 'x.bad'), 'x');
-  await assert.rejects(W.Copy.createWorktree(repo, home, 'r1'), /git add: .*filter/s);
+  // (Git says it in the system's language; its file name is the same in each.)
+  await assert.rejects(W.Copy.createWorktree(repo, home, 'r1'), /git add: .*x\.bad/s);
   assert.equal(fs.existsSync(path.join(home, 'worktrees', 'r1')), false);
   assert.equal(git('branch', '--list', 'aivenue/*'), '');
   assert.equal(git('worktree', 'list').trim().split('\n').length, 1);
@@ -2642,7 +2669,7 @@ test('隔離副本建立到一半失敗：副本資料夾、git 裡的登記和�
   // A branch of that name with an earlier result: the copy cannot be made, and the branch is not this call's to delete.
   fs.rmSync(path.join(repo, 'x.bad'));
   git('branch', 'aivenue/r2');
-  await assert.rejects(W.Copy.createWorktree(repo, home, 'r2'), /already exists/);
+  await assert.rejects(W.Copy.createWorktree(repo, home, 'r2'), /git worktree: .*aivenue\/r2/s);
   assert.match(git('branch', '--list', 'aivenue/*'), /aivenue\/r2/);
   fs.rmSync(dir, { recursive: true, force: true });
 });

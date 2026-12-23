@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { englishDates } from './endProcesses';
 import { L } from './i18n';
 
 /**
@@ -95,7 +96,7 @@ function startedAt(pid: number, timeout: number): number | undefined {
     const out =
       process.platform === 'win32'
         ? execFileSync('powershell', ['-NoProfile', '-Command', `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${Math.round(pid)}"; if ($p) { $p.CreationDate.ToUniversalTime().ToString('o') }`], { encoding: 'utf8', timeout, windowsHide: true })
-        : execFileSync('ps', ['-o', 'lstart=', '-p', String(Math.round(pid))], { encoding: 'utf8', timeout });
+        : execFileSync('ps', ['-o', 'lstart=', '-p', String(Math.round(pid))], { encoding: 'utf8', timeout, env: englishDates() });
     return Date.parse(out.trim()) || undefined;
   } catch {
     return undefined;
