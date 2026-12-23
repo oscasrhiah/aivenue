@@ -3841,17 +3841,18 @@ export class Orchestrator {
       this.log(run, note, 'info', true);
       this.saveNow(run, true);
     };
-    const ready = async () => {
-      await this.closeClis(run);
-      await this.putBackHalf(run);
-    };
     try {
       if (action === 'apply') {
-        const said = await this.changing(wt.origCwd, () => ready().then(() => this.applyCopy(run, w, done('applied'))));
+        const said = await this.changing(wt.origCwd, async () => {
+          await this.closeClis(run);
+          await this.putBackHalf(run);
+          return this.applyCopy(run, w, done('applied'));
+        });
         await removeWorktree(w).catch(() => undefined);
         return said;
       }
-      await ready();
+      await this.closeClis(run);
+      await this.putBackCut(run);
       if (action === 'keep') return await keepWorktree(w, done('kept'), this.leftDir(run));
       const note = L('已捨棄隔離副本', 'Isolated copy discarded');
       done('discarded')(note);
