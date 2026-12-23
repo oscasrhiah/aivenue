@@ -13,9 +13,9 @@
 
 ### 示範影片
 
-https://github.com/user-attachments/assets/52121552-f158-4b92-a55a-004743efcdad
+https://github.com/user-attachments/assets/9f1fcebc-7c48-4eb6-9f4d-b324500db749
 
-<p align="center"><sub>影片約 1 分鐘，畫面加速播放：輸入任務 → Antigravity 額度用完、自動改由 Claude 寫計畫 → Codex 審查退回 2 個問題 → 第二輪通過 → Claude 實作並平行派出 OpenCode、Antigravity 兩個子 agent → 審查者失敗時自動換 Codex 驗收 → 完成。</sub></p>
+<p align="center"><sub>影片約 1 分鐘，用 0.4.4 真實執行一個範例專案（全程約 20 分鐘，已剪輯並加速）：輸入任務 → Codex 寫計畫 → OpenCode 搭配本地的 Qwen 審查 → Codex 實作，並派出兩個子 agent 分別寫說明和測試、互相傳訊息確認 → 測試全過，審查者仍實測抓到金額會讓資料檔讀不回來的錯誤，退回 5 個問題 → 修正後再審通過 → 看結果、改了哪幾行和分工圖。</sub></p>
 
 ---
 
