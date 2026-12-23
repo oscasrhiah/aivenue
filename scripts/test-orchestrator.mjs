@@ -1307,7 +1307,7 @@ test('背景啟動找不到 PID：登記無關或已結束的程序不能抵銷�
 
 // Git for Windows' bash, where the product looks for it.
 const gitBash = process.platform === 'win32' ? [process.env.CLAUDE_CODE_GIT_BASH_PATH, path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git', 'bin', 'bash.exe')].find((f) => f && fs.existsSync(f)) : undefined;
-test('Windows：Git Bash 的 $! 是它自己的編號，登記時換成真正的 PID：列出來的是那個工作，停得掉；比這段對話還早開始的程式不會被當成它的工作', { exclusive: true, skip: !gitBash }, async () => {
+test('Windows：Git Bash 的 $! 是它自己的編號，登記時換成真正的 PID：列出來的是那個工作，停得掉；比這段對話還早開始的程式不會被當成它的工作', { exclusive: true, skip: (process.platform !== 'win32' && 'Windows only') || (!gitBash && 'no Git Bash') }, async () => {
   const { orch, cwd } = setup();
   const tick = path.join(cwd, 'tick.txt');
   fs.writeFileSync(path.join(cwd, 'aivenue-tick-job.js'), "setInterval(() => require('fs').writeFileSync('tick.txt', String(Date.now())), 100); setTimeout(() => process.exit(), 60000);");

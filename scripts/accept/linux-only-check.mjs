@@ -5,7 +5,7 @@
 import * as fs from 'node:fs';
 
 /** Reasons that are right on Linux. */
-const FINE = [/^Windows only/, /^only Windows /, /PowerShell/, /gno snapshot is not in this checkout/];
+const FINE = [/^Windows only/, /^only Windows /, / only on Windows$/, /PowerShell/, /gno snapshot is not in this checkout/];
 /** What the owner's computers without Linux could never run: each must be seen to have passed. */
 const MUST = [
   ['who may read the files with keys', /^Linux：放金鑰的暫存資料夾與檔案/],

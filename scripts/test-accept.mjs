@@ -554,6 +554,19 @@ test('驗收讀 npm test 的紀錄：先印出來的測試檔有一個失敗，�
   assert.deepEqual([only.status, only.stdout.match(/FAIL.*/g)], [0, null], only.stdout);
   const same = spawnSync(process.execPath, [path.join(ACCEPT, 'compare-runs.mjs'), direct, npm], { encoding: 'utf8' });
   assert.equal(same.status, 0, same.stdout);
+  // Skipped on Linux: every reason the tests give for being Windows' own is known, and each gives one. Anything else is said.
+  const log = fs.readFileSync(npm, 'utf8');
+  const judge = (...why) => {
+    fs.writeFileSync(npm, `${why.map((w, i) => `﹣ skipped ${i} (0.1ms) # ${w}`).join('\n')}\n${log}`);
+    return spawnSync(process.execPath, [path.join(ACCEPT, 'linux-only-check.mjs'), npm], { encoding: 'utf8' }).stdout.match(/FAIL.*/g);
+  };
+  const tests = fs.readdirSync('scripts').filter((f) => /^test-.*\.mjs$/.test(f)).map((f) => fs.readFileSync(path.join('scripts', f), 'utf8')).join('\n');
+  const skips = [...tests.matchAll(/^test\(.*\{ skip: \(?process\.platform !== 'win32'(?: && '([^']+)')?/gm)].map((m) => m[1] ?? 'SKIP');
+  assert.ok(skips.length > 5, `${skips.length} found`);
+  assert.deepEqual(tests.match(/^test\(.*\{.*\bskip: ![\w.]+ \}/gm), null, 'a test that is skipped without a reason');
+  assert.equal(judge(...skips), null);
+  assert.equal(judge('SKIP', 'no browser here').length, 2);
+  fs.writeFileSync(npm, log);
   // One that did not run is still said, and so is one that failed in only one of them.
   fs.writeFileSync(npm, fs.readFileSync(npm, 'utf8').replace(`✔ ${must[2]}`, `✖ ${must[2]}`));
   assert.match(spawnSync(process.execPath, [path.join(ACCEPT, 'linux-only-check.mjs'), npm], { encoding: 'utf8' }).stdout, /FAIL {2}ran and passed: stopping an agent/);
