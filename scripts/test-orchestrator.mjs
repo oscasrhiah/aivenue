@@ -3438,29 +3438,31 @@ test('用量上限的問題還開著時，在設定裡把角色換給別的帳�
   }
 });
 
-test('「審查通過後先問我」：審查者在等額度重置、或被你停下之後把審查者拿掉，這個階段做完照樣先問你，計畫和實作都一樣', async () => {
-  for (const [key, role, asks] of [['plan', 'plan_reviewer', /^計畫階段已完成（未設定審查者）。請確認結果/], ['implement', 'code_reviewer', /^實作階段已完成（未設定審查者）。請確認結果/]]) {
-    for (const how of ['waits for its quota', 'stopped']) {
-      const { windows } = quota(how === 'stopped' ? 1 : 100);
-      const { orch, cwd } = setup({ windows });
-      const stage = (k) => ({ enabled: k === key || k === 'implement', author: { provider: 'fake2' }, reviewer: k === key ? { provider: 'fake' } : null, maxRounds: 3, humanGate: k === key });
-      const calls = fakeAgents(orch, { [role]: [how === 'stopped' ? async (_o, _s, a) => stoppedTurn(a) : { error: LIMIT }] });
-      const id = orch.start(config(cwd, { verify: undefined, plan: stage('plan'), implement: stage('implement') })).id;
+test('審查者在等額度重置、停在用量上限，或被你停止時，在設定裡拿掉它：勾了「審查通過後先問我」的階段照樣先問你才過，計畫和實作都一樣；選「視為通過」的不再問', async () => {
+  for (const key of ['plan', 'implement']) {
+    for (const how of ['quota', 'cap', 'stopped', 'accept']) {
+      const about = key + ', ' + how;
+      const { orch, cwd } = setup({ windows: quota({ cap: 85, stopped: 5 }[how] ?? 100).windows, caps: how === 'cap' ? { fake: { '300:': 80 } } : {} });
+      const reviewer = key === 'plan' ? 'plan_reviewer' : 'code_reviewer';
+      const calls = fakeAgents(orch, { [reviewer]: [how === 'stopped' ? async (_o, _s, a) => stoppedTurn(a) : { error: LIMIT }] });
+      const stage = (asks) => ({ enabled: true, author: { provider: 'fake2' }, reviewer: asks ? { provider: 'fake' } : null, maxRounds: 3, humanGate: asks });
+      const id = orch.start(config(cwd, { verify: undefined, plan: key === 'plan' ? stage(true) : noPlan.plan, implement: stage(key === 'implement') })).id;
       const r = orch.runs.get(id);
-      if (how === 'stopped') orch.stopAgent(id, (await until(() => Object.values(r.agents).find((a) => a.role === role && a.status === 'running'))).id);
-      const asked = (await waitPending(orch, id)).pending.id;
-      if (how === 'stopped') {
-        orch.updateConfig(id, { [key]: { reviewer: null } });
-        orch.decide(id, asked, 'retry');
-      } else {
-        orch.decide(id, asked, 'wait');
+      if (how === 'stopped') orch.stopAgent(id, (await until(() => Object.values(r.agents).find((a) => a.role === reviewer && a.status === 'running'))).id);
+      await waitPending(orch, id);
+      if (how === 'quota' || how === 'cap') {
+        orch.decide(id, r.pending.id, 'wait');
         await until(() => r.pending?.auto);
-        orch.updateConfig(id, { [key]: { reviewer: null } });
       }
-      await until(() => r.pending && !r.pending.auto && r.pending.id !== asked);
-      assert.match(r.pending.message, asks, `${key}, ${how}`);
-      assert.equal(calls.at(-1), role, 'nobody went on without the user');
-      orch.cancel(id);
+      if (how !== 'accept') orch.updateConfig(id, { [key]: { reviewer: null } });
+      if (how === 'stopped') orch.decide(id, r.pending.id, 'retry');
+      if (how !== 'accept') {
+        await settle(orch, id);
+        assert.match(r.pending?.message ?? r.status, /未設定審查者.*請確認結果|no reviewer.*check the result/, about);
+        assert.ok(key === 'implement' || !calls.includes('executor'), about + ': nobody implements before the answer');
+      }
+      orch.decide(id, r.pending.id, how === 'accept' ? 'accept' : 'continue');
+      assert.equal((await settle(orch, id)).status, 'completed', about + ': ' + (r.pending?.message ?? r.error));
     }
   }
 });
@@ -4008,7 +4010,7 @@ test('實作者停著等它的子 agent（在等你回答，或等額度重置�
     }
     await until(() => (why === 'a job' ? /PID/.test(s.main()?.waiting ?? '') : s.main()?.status === 'paused'));
     s.orch.updateConfig(s.id, { implement: { author: { provider: 'fake3' } } }, true);
-    await until(() => on.length === 2, 4000);
+    await until(() => on.length === 2);
     assert.deepEqual(on, ['fake2', 'fake3'], why);
     s.orch.cancel(s.id);
   }

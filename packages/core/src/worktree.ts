@@ -192,7 +192,7 @@ export async function createWorktree(cwd: string, dataDir: string, runId: string
     const baseCommit = await git(wtPath, ['rev-parse', 'HEAD']);
     // (Asked of git: the folder may be opened through a link, and `repo` is the real one.)
     const rel = await git(cwd, ['rev-parse', '--show-prefix']);
-    return { cwd: path.join(wtPath, rel), path: wtPath, branch, baseCommit, repo, filters: await filtersOf(wtPath, repo) };
+    return { cwd: path.resolve(wtPath, rel), path: wtPath, branch, baseCommit, repo, filters: await filtersOf(wtPath, repo) };
   } catch (e) {
     if (!taken) await removeWorktree({ repo, path: wtPath, branch }).catch(() => undefined);
     throw e;

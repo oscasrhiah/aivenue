@@ -175,6 +175,8 @@ async function prepare(wt: Worktree, eol: string[], files: Changed[], stage: str
   const isLink = new Map<string, Promise<boolean>>();
   const behindLink = async (p: string) => {
     for (const d of above(p)) {
+      // (A link the agents took away: a folder comes in its place.)
+      if (goes.has(key(d))) continue;
       if (!isLink.has(d)) isLink.set(d, lstat(path.join(wt.repo, d)).then((st) => !!st?.isSymbolicLink()));
       if (await isLink.get(d)) return true;
     }

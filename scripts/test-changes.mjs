@@ -453,6 +453,21 @@ test('Windows：專案裡有通往別的資料夾的連結，agent 改了連結�
   fs.rmSync(p.dir, { recursive: true, force: true });
 });
 
+test('agent 把專案裡的連結換成真的資料夾：連結拿掉，新的檔案照樣套用，連結原本通往的地方不動', { skip: process.platform === 'win32' && 'git takes a junction for a folder on Windows' }, async () => {
+  const p = project({ 'a.txt': 'a\n' });
+  const data = path.join(p.dir, 'data');
+  write(data, { 'mine.csv': 'mine\n' });
+  fs.symlinkSync(data, path.join(p.cwd, 'data'));
+  git(p.cwd, 'add', '-A');
+  git(p.cwd, 'commit', '-q', '-m', 'a link');
+  const wt = await copyOf(p);
+  fs.unlinkSync(path.join(wt.path, 'data'));
+  write(wt.path, { 'data/x.csv': 'agent\n' });
+  await C.applyWorktree(wt, undefined, path.join(p.dir, 'left'));
+  assert.deepEqual([fs.lstatSync(path.join(p.cwd, 'data')).isDirectory(), fs.readFileSync(path.join(p.cwd, 'data/x.csv'), 'utf8'), filesIn(data)], [true, 'agent\n', { 'mine.csv': 'mine\n' }]);
+  fs.rmSync(p.dir, { recursive: true, force: true });
+});
+
 test('專案是從連結開啟的（例如 junction）：隔離副本裡的工作資料夾找得到，子資料夾也一樣；路徑很深的檔案也複製得過去', async () => {
   const deep = Array(process.platform === 'win32' ? Math.ceil((235 - os.tmpdir().length) / 21) : 3).fill('twenty-letters-here').join('/');
   const p = project({ 'a.txt': 'a\n', 'packages/app/b.txt': 'b\n' }, { 'core.longpaths': 'true' });
@@ -462,7 +477,7 @@ test('專案是從連結開啟的（例如 junction）：隔離副本裡的工�
   fs.symlinkSync(p.cwd, via, 'junction');
   for (const [i, below] of ['', 'packages/app'].entries()) {
     const wt = await C.createWorktree(path.join(via, below), path.join(p.dir, 'home', 'a-longer-folder-for-the-data-of-this-program'), `r${i}`);
-    assert.deepEqual([path.resolve(wt.cwd), fs.existsSync(wt.cwd)], [path.resolve(wt.path, below), true]);
+    assert.deepEqual([wt.cwd, fs.existsSync(wt.cwd)], [path.resolve(wt.path, below), true]);
     assert.equal(fs.readFileSync(path.join(wt.path, deep, 'c.txt'), 'utf8'), 'c\n');
     write(wt.cwd, { 'new.txt': 'n\n' });
     await C.applyWorktree(wt, undefined, path.join(p.dir, 'left'));
